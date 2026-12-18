@@ -660,8 +660,8 @@ pub struct Qwen4SlotStateGpu {
         std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for DDTree + Twig hybrid tree verify (`T in 8..=24`):
     /// keyed by `(cfg_key, slot_uid, tree_nodes, tree_mode)`.
-    pub tree_verify_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
+    pub(crate) tree_verify_graphs:
+        super::graphs::LruGraphCache<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     /// Grouped per-slot speculative drafter state (DFlash2 KV ring).
@@ -903,7 +903,7 @@ impl Qwen4SlotStateGpu {
             decode_graphs: std::collections::HashMap::new(),
             sampled_decode_graphs: std::collections::HashMap::new(),
             verify_graphs: std::collections::HashMap::new(),
-            tree_verify_graphs: std::collections::HashMap::new(),
+            tree_verify_graphs: super::graphs::LruGraphCache::new(),
             graph_captures: 0,
             graph_replays: 0,
             spec: Qwen4SpecSlotState::new(),

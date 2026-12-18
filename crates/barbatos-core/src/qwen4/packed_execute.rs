@@ -10,8 +10,8 @@ use barbatos_loader::ModelPack;
 use super::forward::ForwardChunkOpts;
 use super::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use super::graphs::{
-    cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
-    qwen4_graphs_enabled, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
+    cuda_free_vram_bytes, graph_capture_min_free_bytes, has_free_vram_bytes, qwen4_graphs_enabled,
+    QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
 };
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
@@ -464,7 +464,7 @@ impl Qwen4Executor {
         let shape = GraphShape::new(GraphBank::Verify, b_len, total_rows, true);
         let mut ran_via_graph = false;
         if use_graph {
-            if let Some(graph) = self.packed_spec_graphs.get(&graph_key) {
+            if let Some(graph) = self.packed_spec_graphs.get_touch(&graph_key) {
                 graph.launch(&self.stream)?;
                 self.graph_probe.hit(shape);
                 self.batch_graph_replays += 1;
@@ -516,13 +516,16 @@ impl Qwen4Executor {
                     match exec {
                         Ok(exec) => {
                             let before_insert = self.packed_spec_graphs.len().saturating_add(1);
-                            evict_one_prefer_pred(
-                                &mut self.packed_spec_graphs,
+                            self.packed_spec_graphs.evict_lru_for_insert(
+                                &graph_key,
                                 QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
-                                |_| false,
                             );
                             exec.launch(&self.stream)?;
-                            self.packed_spec_graphs.insert(graph_key, exec);
+                            self.packed_spec_graphs.insert_mru(
+                                graph_key,
+                                exec,
+                                QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
+                            );
                             self.graph_probe.filled(
                                 shape,
                                 measurement,

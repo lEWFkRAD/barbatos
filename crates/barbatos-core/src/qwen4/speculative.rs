@@ -794,7 +794,7 @@ impl Qwen4Executor {
         // 4. Launch tree verify (+ folded greedy accept & commits) via CUDA Graph or eager fallback.
         let mut ran_via_graph = false;
         if use_verify_graph {
-            if let Some(graph) = slot.tree_verify_graphs.get(&gkey) {
+            if let Some(graph) = slot.tree_verify_graphs.get_touch(&gkey) {
                 graph.launch(&self.stream)?;
                 self.graph_probe.hit(shape);
                 slot.graph_replays += 1;
@@ -820,13 +820,16 @@ impl Qwen4Executor {
                     match graph {
                         Ok(graph) => {
                             let before_insert = slot.tree_verify_graphs.len().saturating_add(1);
-                            evict_one_prefer_pred(
-                                &mut slot.tree_verify_graphs,
+                            slot.tree_verify_graphs.evict_lru_for_insert(
+                                &gkey,
                                 QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
-                                |_| true,
                             );
                             graph.launch(&self.stream)?;
-                            slot.tree_verify_graphs.insert(gkey, graph);
+                            slot.tree_verify_graphs.insert_mru(
+                                gkey,
+                                graph,
+                                QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+                            );
                             self.graph_probe.filled(
                                 shape,
                                 measurement,
@@ -3021,7 +3024,7 @@ impl Qwen4Executor {
         let shape = GraphShape::new(GraphBank::Verify, b_len, k_steps, use_rejection);
         let mut ran_via_graph = false;
         if use_graph {
-            if let Some(graph) = self.batch_spec_graphs.get(&graph_key) {
+            if let Some(graph) = self.batch_spec_graphs.get_touch(&graph_key) {
                 graph.launch(&self.stream)?;
                 self.graph_probe.hit(shape);
                 self.batch_graph_replays += 1;
@@ -3080,10 +3083,11 @@ impl Qwen4Executor {
                     cap_res?;
                     match exec {
                         Ok(exec) => {
+                            let cap = max_batch_spec_graph_cache();
                             let before_insert = self.batch_spec_graphs.len().saturating_add(1);
-                            evict_one_prefer_pred(
-                                &mut self.batch_spec_graphs,
-                                max_batch_spec_graph_cache(),
+                            self.batch_spec_graphs.evict_lru_prefer_pred(
+                                &graph_key,
+                                cap,
                                 // K=3 or K=2 is a steady-state graph at wide B, not a tail.
                                 |k| {
                                     k.1 != 1 + super::batch_draft_limit(
@@ -3093,7 +3097,7 @@ impl Qwen4Executor {
                                 },
                             );
                             exec.launch(&self.stream)?;
-                            self.batch_spec_graphs.insert(graph_key, exec);
+                            self.batch_spec_graphs.insert_mru(graph_key, exec, cap);
                             self.graph_probe.filled(
                                 shape,
                                 measurement,

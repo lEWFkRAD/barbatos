@@ -97,6 +97,20 @@ pub(crate) fn parse_default_false_trimmed_1_true_on(raw: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
+/// Tri-state toggle that falls back to `auto_default` when unset or unrecognized.
+#[inline]
+fn parse_tristate_default(raw: Option<&str>, auto_default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
+            true
+        }
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => {
+            false
+        }
+        _ => auto_default,
+    }
+}
+
 #[inline]
 pub(crate) fn parse_gdn_fuse_conv(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "false" | "FALSE" | "False"))
@@ -256,6 +270,10 @@ pub struct Qwen4RuntimeConfig {
     pub nvfp4_dense: bool,
     /// `BARBATOS_QWEN4_NVFP4_LM_HEAD` (`on_linux && == "1"`).
     pub nvfp4_lm_head: bool,
+    /// `BARBATOS_QWEN4_PREFILL_FP4` (`on_linux && == "1"`): Blackwell `mxf4nvf4` MoE prefill TC.
+    pub prefill_fp4: bool,
+    /// `BARBATOS_QWEN4_MOE_FP4_DECODE` (`on_linux && == "1"`): Blackwell `mxf4nvf4` MoE decode TC.
+    pub moe_fp4_decode: bool,
     /// `BARBATOS_QWEN4_GDN_FUSE_CONV` (default `true`).
     pub gdn_fuse_conv: bool,
     /// `BARBATOS_QWEN4_FUSED_MOE_ROUTER` combined with `BARBATOS_DISABLE_MOE_MMA` / `BARBATOS_MOE_MMA`.
@@ -381,7 +399,8 @@ impl Qwen4RuntimeConfig {
             parse_default_true_0_false(get("BARBATOS_QWEN4_ZERO_SYNC_SPEC").as_deref());
         let conf_trim = is_eq_one(get("BARBATOS_QWEN4_CONF_TRIM").as_deref());
         let learned_draft = is_eq_one(get("BARBATOS_QWEN4_LEARNED_DRAFT").as_deref());
-        let draft_lru = is_eq_one(get("BARBATOS_QWEN4_DRAFT_LRU").as_deref());
+        let draft_lru =
+            parse_default_true_0_false_off(get("BARBATOS_QWEN4_DRAFT_LRU").as_deref());
         let batch_drafts_override = get("BARBATOS_QWEN4_BATCH_DRAFTS")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|d| d.min(QWEN4_BATCH_SPEC_MAX_K - 1));
@@ -401,14 +420,45 @@ impl Qwen4RuntimeConfig {
             }
         });
 
-        let verify_hc32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_HC32").as_deref());
-        let verify_shexp32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_SHEXP32").as_deref());
-        let verify_head32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_HEAD32").as_deref());
-        let verify_gemm32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref());
-        let verify_bf16_32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref());
+        // Auto-enable 25..=32 single-pass verify fast paths on Linux whenever K=8 or SPEC16/24
+        // can emit 25..=32 verify rows, avoiding the 24-row fallback cliff (still opt-out via =0).
+        let auto_verify32 =
+            on_linux && (batch_spec_k8 || batch_spec_max_b >= super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED);
+        let verify_hc32 = parse_tristate_default(
+            get("BARBATOS_QWEN4_VERIFY_HC32").as_deref(),
+            auto_verify32,
+        );
+        let verify_shexp32 = parse_tristate_default(
+            get("BARBATOS_QWEN4_VERIFY_SHEXP32").as_deref(),
+            auto_verify32,
+        );
+        let verify_head32 = parse_tristate_default(
+            get("BARBATOS_QWEN4_VERIFY_HEAD32").as_deref(),
+            auto_verify32,
+        );
+        let verify_gemm32 = parse_tristate_default(
+            get("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref(),
+            auto_verify32,
+        );
+        let verify_bf16_32 = parse_tristate_default(
+            get("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref(),
+            auto_verify32,
+        );
         let gdn_state_fp16 = on_linux && is_eq_one(get("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref());
+        // Packed nonuniform verify GDN kernels only support FP32 recurrent state slabs; guard
+        // against combining PACKED_VERIFY=1 with GDN_STATE_FP16=1 so state is never misread.
+        let packed_verify = if packed_verify && gdn_state_fp16 {
+            tracing::warn!(
+                "BARBATOS_QWEN4_PACKED_VERIFY=1 is incompatible with BARBATOS_QWEN4_GDN_STATE_FP16=1; disabling packed_verify"
+            );
+            false
+        } else {
+            packed_verify
+        };
         let nvfp4_dense = on_linux && is_eq_one(get("BARBATOS_QWEN4_NVFP4_DENSE").as_deref());
         let nvfp4_lm_head = on_linux && is_eq_one(get("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref());
+        let prefill_fp4 = on_linux && is_eq_one(get("BARBATOS_QWEN4_PREFILL_FP4").as_deref());
+        let moe_fp4_decode = on_linux && is_eq_one(get("BARBATOS_QWEN4_MOE_FP4_DECODE").as_deref());
         let gdn_fuse_conv = parse_gdn_fuse_conv(get("BARBATOS_QWEN4_GDN_FUSE_CONV").as_deref());
         let fused_moe_router = {
             let router_on =
@@ -556,6 +606,8 @@ impl Qwen4RuntimeConfig {
             gdn_state_fp16,
             nvfp4_dense,
             nvfp4_lm_head,
+            prefill_fp4,
+            moe_fp4_decode,
             gdn_fuse_conv,
             fused_moe_router,
             fused_pen_argmax,
@@ -627,7 +679,7 @@ impl Qwen4RuntimeConfig {
             "qwen4_runtime_config: batch_cap={} max_slots={} slots_override={:?} prefill_chunk={:?} \
              default_passes={:?} loop_adaptive_blend={} | \
              spec(max_b={} k8={} mixed={} packed={} tree={:?}/{} reject={} on_dev={} overlap_tap={} zero_sync={} conf_trim={} learned={} lru={} batch_drafts={:?} disable_spec={} disable_batch={} disable_lookup={}) | \
-             kernels(hc32={} shexp32={} head32={} gemm32={} bf16_32={} gdn_fp16={} nvfp4_dense={} nvfp4_head={} gdn_fuse_conv={} fused_moe={} fused_pen={}) | \
+             kernels(hc32={} shexp32={} head32={} gemm32={} bf16_32={} gdn_fp16={} nvfp4_dense={} nvfp4_head={} prefill_fp4={} moe_fp4={} gdn_fuse_conv={} fused_moe={} fused_pen={}) | \
              graphs(enabled={} piggy={} max_batch={} prewarm={} probe={} prof={} batch_prof={}) | \
              mem(paged_kv={} lazy_ssm={} idle_s={} prefix_max={} prefix_min_mib={}) | \
              sched(async={} spin_us={} bg_bypass={} iso_zero={} bg_defer={} piggy_disabled={} chunks={}/{} strides={}/{}) | \
@@ -663,6 +715,8 @@ impl Qwen4RuntimeConfig {
             self.gdn_state_fp16,
             self.nvfp4_dense,
             self.nvfp4_lm_head,
+            self.prefill_fp4,
+            self.moe_fp4_decode,
             self.gdn_fuse_conv,
             self.fused_moe_router,
             self.fused_pen_argmax,
@@ -869,7 +923,7 @@ mod tests {
         assert!(cfg.zero_sync_spec);
         assert!(!cfg.conf_trim);
         assert!(!cfg.learned_draft);
-        assert!(!cfg.draft_lru);
+        assert!(cfg.draft_lru);
         assert_eq!(cfg.batch_drafts_override, None);
         assert_eq!(cfg.tree_spec_mode, TreeSpecMode::Off);
         assert_eq!(cfg.tree_spec_nodes, 16);
@@ -877,14 +931,17 @@ mod tests {
         assert!(cfg.piggyback_df2);
         assert_eq!(cfg.dflash2_dir, None);
 
-        assert!(!cfg.verify_hc32);
-        assert!(!cfg.verify_shexp32);
-        assert!(!cfg.verify_head32);
-        assert!(!cfg.verify_gemm32);
-        assert!(!cfg.verify_bf16_32);
+        // Linux default has batch_spec_k8=true, which auto-enables verify_*32 fast paths.
+        assert!(cfg.verify_hc32);
+        assert!(cfg.verify_shexp32);
+        assert!(cfg.verify_head32);
+        assert!(cfg.verify_gemm32);
+        assert!(cfg.verify_bf16_32);
         assert!(!cfg.gdn_state_fp16);
         assert!(!cfg.nvfp4_dense);
         assert!(!cfg.nvfp4_lm_head);
+        assert!(!cfg.prefill_fp4);
+        assert!(!cfg.moe_fp4_decode);
         assert!(cfg.gdn_fuse_conv);
         assert!(cfg.fused_moe_router);
         assert!(cfg.fused_pen_argmax);
@@ -940,6 +997,8 @@ mod tests {
                 ("BARBATOS_QWEN4_GDN_STATE_FP16", "1"),
                 ("BARBATOS_QWEN4_NVFP4_DENSE", "1"),
                 ("BARBATOS_QWEN4_NVFP4_LM_HEAD", "1"),
+                ("BARBATOS_QWEN4_PREFILL_FP4", "1"),
+                ("BARBATOS_QWEN4_MOE_FP4_DECODE", "1"),
                 ("BARBATOS_QWEN4_TREE_SPEC", "1"),
             ],
         );
@@ -1001,6 +1060,8 @@ mod tests {
                 ("BARBATOS_QWEN4_GDN_STATE_FP16", "1"),
                 ("BARBATOS_QWEN4_NVFP4_DENSE", "1"),
                 ("BARBATOS_QWEN4_NVFP4_LM_HEAD", "1"),
+                ("BARBATOS_QWEN4_PREFILL_FP4", "1"),
+                ("BARBATOS_QWEN4_MOE_FP4_DECODE", "1"),
                 ("BARBATOS_QWEN4_GDN_FUSE_CONV", " False "),
                 ("BARBATOS_QWEN4_FUSED_MOE_ROUTER", "0"),
                 ("BARBATOS_QWEN4_FUSED_PEN_ARGMAX", "false"),
@@ -1050,7 +1111,8 @@ mod tests {
         assert_eq!(cfg.batch_spec_max_b, 24);
         assert!(!cfg.batch_spec_k8);
         assert!(cfg.mixed_spec);
-        assert!(cfg.packed_verify);
+        // PACKED_VERIFY=1 is automatically disabled when GDN_STATE_FP16=1 is also set.
+        assert!(!cfg.packed_verify);
         assert!(!cfg.spec_rejection);
         assert!(!cfg.on_device_accept);
         assert!(!cfg.overlap_tap_commit);
@@ -1073,6 +1135,8 @@ mod tests {
         assert!(cfg.gdn_state_fp16);
         assert!(cfg.nvfp4_dense);
         assert!(cfg.nvfp4_lm_head);
+        assert!(cfg.prefill_fp4);
+        assert!(cfg.moe_fp4_decode);
         assert!(!cfg.gdn_fuse_conv);
         assert!(!cfg.fused_moe_router);
         assert!(!cfg.fused_pen_argmax);
@@ -1158,5 +1222,48 @@ mod tests {
         assert!(summary.contains("max_slots=32"));
         assert!(summary.contains("paged_kv=true"));
         assert!(summary.contains("tir(enabled=true"));
+    }
+
+    #[test]
+    fn verify32_auto_enable_and_opt_out_and_packed_fp16_guard() {
+        // Explicit opt-out of K=8 without SPEC16 leaves verify32 off unless requested.
+        let legacy = cfg_from(true, false, true, &[("BARBATOS_QWEN4_BATCH_SPEC_K8", "0")]);
+        assert!(!legacy.verify_hc32);
+        assert!(!legacy.verify_bf16_32);
+
+        // SPEC16 without K=8 still auto-enables all 5 verify32 paths.
+        let spec16 = cfg_from(
+            true,
+            false,
+            true,
+            &[
+                ("BARBATOS_QWEN4_BATCH_SPEC_K8", "0"),
+                ("BARBATOS_QWEN4_WIDE_SPEC_BATCH", "1"),
+                ("BARBATOS_QWEN4_SPEC16", "1"),
+                ("BARBATOS_QWEN4_VERIFY_BF16_32", "0"),
+                ("BARBATOS_QWEN4_DRAFT_LRU", "0"),
+            ],
+        );
+        assert!(spec16.verify_hc32);
+        assert!(spec16.verify_shexp32);
+        assert!(spec16.verify_head32);
+        assert!(spec16.verify_gemm32);
+        assert!(!spec16.verify_bf16_32);
+        assert!(!spec16.draft_lru);
+
+        // PACKED_VERIFY works alone, but is disabled when combined with GDN_STATE_FP16=1.
+        let packed_only = cfg_from(true, false, true, &[("BARBATOS_QWEN4_PACKED_VERIFY", "1")]);
+        assert!(packed_only.packed_verify);
+        let conflict = cfg_from(
+            true,
+            false,
+            true,
+            &[
+                ("BARBATOS_QWEN4_PACKED_VERIFY", "1"),
+                ("BARBATOS_QWEN4_GDN_STATE_FP16", "1"),
+            ],
+        );
+        assert!(conflict.gdn_state_fp16);
+        assert!(!conflict.packed_verify);
     }
 }

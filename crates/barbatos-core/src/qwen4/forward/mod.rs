@@ -264,10 +264,11 @@ mod graphed_piggyback_tests {
     }
 
     #[test]
-    fn graphed_piggyback_buckets_accept_only_aligned_128_and_256() {
+    fn graphed_piggyback_buckets_accept_aligned_128_256_and_512() {
         for b in 1..=24usize {
             assert!(is_graphed_piggyback_bucket(128 - b, b), "M=128 B={b}");
             assert!(is_graphed_piggyback_bucket(256 - b, b), "M=256 B={b}");
+            assert!(is_graphed_piggyback_bucket(512 - b, b), "M=512 B={b}");
         }
         assert!(!is_graphed_piggyback_bucket(0, 128));
         assert!(!is_graphed_piggyback_bucket(8, 120));
@@ -276,7 +277,8 @@ mod graphed_piggyback_tests {
         assert!(!is_graphed_piggyback_bucket(120, 7));
         assert!(!is_graphed_piggyback_bucket(120, 9));
         assert!(!is_graphed_piggyback_bucket(240, 15));
-        assert!(!is_graphed_piggyback_bucket(500, 12));
+        assert!(is_graphed_piggyback_bucket(500, 12));
+        assert!(!is_graphed_piggyback_bucket(500, 13));
     }
 
     #[test]
