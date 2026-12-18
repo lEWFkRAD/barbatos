@@ -4,9 +4,9 @@ set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 
 pid=$(systemctl --user show barbatos -p MainPID --value)
-active=$(systemctl --user is-active barbatos)
+active=$(systemctl --user is-active barbatos || true)
 restarts=$(systemctl --user show barbatos -p NRestarts --value)
-door=$(systemctl --user is-active basalt-door-8010)
+door=$(systemctl --user is-active basalt-door-8010 || true)
 
 if [[ "$active" != "active" || "$pid" == "0" ]]; then
   echo "LIVE_INACTIVE barbatos=$active pid=$pid door=$door" >&2
@@ -40,4 +40,12 @@ journalctl --user _PID="$pid" -o cat -g 'df2_max_batch=|Standalone Qwen4 ready:|
     '
 
 exe_hash=$(sha256sum "$rel" | cut -d' ' -f1)
+if [[ "${1:-}" == "--smoke" ]]; then
+  # Verify unauthenticated admin endpoint is denied (401/403).
+  code=$(curl -sS --noproxy '*' -m4 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8012/v1/hidden -H 'content-type: application/json' -d '{"prompt":"hi"}')
+  if [[ "$code" != "401" && "$code" != "403" ]]; then
+    echo "SMOKE_FAIL: unauthenticated /v1/hidden returned HTTP $code (expected 401/403)" >&2
+    exit 3
+  fi
+fi
 echo "LIVE_OK sha=$sha pid=$pid active=$active door=$door restarts=$restarts exe_hash=$exe_hash"

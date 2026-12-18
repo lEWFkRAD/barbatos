@@ -7,6 +7,7 @@ links = "barbatos_cuda"
 [features]
 default = ["inkling2"]
 inkling2 = []
+cpu-stub = []
 
 [dependencies]
 thiserror.workspace = true

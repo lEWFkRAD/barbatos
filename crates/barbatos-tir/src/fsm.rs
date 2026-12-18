@@ -1499,7 +1499,7 @@ fn resolve_path_best_effort(path: &Path, cwd: Option<&str>) -> PathBuf {
 
 fn path_within_allowed_roots(raw: &str, cwd: Option<&str>, allowed_roots: &[PathBuf]) -> bool {
     if allowed_roots.is_empty() {
-        return true;
+        return false;
     }
     let candidate = resolve_path_best_effort(Path::new(raw), cwd);
     allowed_roots
@@ -1515,7 +1515,7 @@ fn worker_params_within_allowed_roots(
     allowed_roots: &[PathBuf],
 ) -> bool {
     if allowed_roots.is_empty() {
-        return true;
+        return false;
     }
     let cwd = params
         .get("cwd")

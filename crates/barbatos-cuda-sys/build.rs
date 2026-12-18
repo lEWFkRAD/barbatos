@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "cpu-stub", allow(dead_code, unused_imports))]
 use std::env;
 #[cfg(not(target_os = "macos"))]
 use std::path::Path;
@@ -5,23 +6,167 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    #[cfg(target_os = "macos")]
+    #[cfg(feature = "cpu-stub")]
+    {
+        build_cpu_stub();
+    }
+
+    #[cfg(all(not(feature = "cpu-stub"), target_os = "macos"))]
     {
         build_metal();
-        return;
     }
 
-    #[cfg(all(not(target_os = "macos"), target_env = "msvc"))]
+    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), target_env = "msvc"))]
     {
         build_cuda_msvc();
-        return;
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_env = "msvc")))]
-    build_cuda_unix();
+    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), not(target_env = "msvc")))]
+    {
+        build_cuda_unix();
+    }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(feature = "cpu-stub")]
+fn build_cpu_stub() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let include_dir = workspace_root.join("cuda").join("include");
+    let header_path = include_dir.join("barbatos_cuda.h");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-changed={}", header_path.display());
+
+    let header = std::fs::read_to_string(&header_path).expect("read barbatos_cuda.h");
+    let mut cpp = String::with_capacity(32 * 1024);
+    cpp.push_str("#include <cstddef>\n#include <cstdint>\n#include \"barbatos_cuda.h\"\n\n");
+    cpp.push_str("extern \"C\" {\n");
+
+    // Collect every C-ABI `barbatos_*` prototype from `barbatos_cuda.h` (handles multi-line decls).
+    let mut stmt = String::new();
+    let mut in_block_comment = false;
+    for raw_line in header.lines() {
+        let mut line = raw_line;
+        if in_block_comment {
+            if let Some(end) = line.find("*/") {
+                line = &line[end + 2..];
+                in_block_comment = false;
+            } else {
+                continue;
+            }
+        }
+        if let Some(start) = line.find("/*") {
+            if let Some(end) = line[start + 2..].find("*/") {
+                let before = &line[..start];
+                let after = &line[start + 2 + end + 2..];
+                if after.trim().is_empty() {
+                    line = before;
+                }
+            } else {
+                line = &line[..start];
+                in_block_comment = true;
+            }
+        }
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code.is_empty()
+            || code.starts_with('#')
+            || code == "extern \"C\" {"
+            || code == "}"
+            || code.starts_with("typedef ")
+            || code.starts_with("struct ")
+        {
+            if code.ends_with(';') {
+                stmt.clear();
+            }
+            continue;
+        }
+        if !stmt.is_empty() {
+            stmt.push(' ');
+        }
+        stmt.push_str(code);
+        if !code.ends_with(';') {
+            continue;
+        }
+        let decl = stmt.trim().trim_end_matches(';').trim().to_string();
+        stmt.clear();
+
+        // Only emit definitions for top-level `barbatos_*` function declarations.
+        let Some(lparen) = decl.find('(') else {
+            continue;
+        };
+        let prefix = decl[..lparen].trim();
+        let Some(fn_name) = prefix.split_whitespace().last() else {
+            continue;
+        };
+        let fn_name_clean = fn_name.trim_start_matches('*');
+        if !fn_name_clean.starts_with("barbatos_") || decl.contains("static ") || decl.contains("inline ") {
+            continue;
+        }
+        let ret_type = prefix[..prefix.len() - fn_name_clean.len()].trim();
+        let body = if ret_type == "void" {
+            "{}"
+        } else if ret_type.contains('*') {
+            if ret_type.contains("char") {
+                "{ return \"cpu-stub: CUDA unavailable\"; }"
+            } else {
+                "{ return nullptr; }"
+            }
+        } else if fn_name_clean == "barbatos_cuda_device_count"
+            || fn_name_clean == "barbatos_cuda_set_device"
+        {
+            "{ return 0; }"
+        } else if ret_type == "int" {
+            "{ return -1; }"
+        } else {
+            "{ return 0; }"
+        };
+        cpp.push_str(&decl);
+        cpp.push(' ');
+        cpp.push_str(body);
+        cpp.push('\n');
+    }
+    cpp.push_str("} // extern \"C\"\n");
+
+    let stub_cpp = out_dir.join("barbatos_cpu_stub.cpp");
+    let stub_obj = out_dir.join("barbatos_cpu_stub.o");
+    let lib_path = out_dir.join("libbarbatos_cuda.a");
+    let write_stub = std::fs::read_to_string(&stub_cpp)
+        .map(|old| old != cpp)
+        .unwrap_or(true);
+    if write_stub {
+        std::fs::write(&stub_cpp, &cpp).expect("write barbatos_cpu_stub.cpp");
+    }
+    if write_stub || !stub_obj.exists() || !lib_path.exists() {
+        let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+        let status = Command::new(&cxx)
+            .args([
+                "-std=c++20",
+                "-O2",
+                "-fPIC",
+                "-Wno-unused-parameter",
+                "-I",
+                include_dir.to_str().unwrap(),
+                "-c",
+                stub_cpp.to_str().unwrap(),
+                "-o",
+                stub_obj.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke c++ for barbatos-cuda-sys cpu-stub");
+        assert!(status.success(), "c++ failed compiling barbatos_cpu_stub.cpp");
+
+        let _ = std::fs::remove_file(&lib_path);
+        let status = Command::new("ar")
+            .args(["crs", lib_path.to_str().unwrap(), stub_obj.to_str().unwrap()])
+            .status()
+            .expect("invoke ar for barbatos-cuda-sys cpu-stub");
+        assert!(status.success(), "ar failed archiving cpu-stub");
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=barbatos_cuda");
+}
+
+#[cfg(all(not(feature = "cpu-stub"), target_os = "macos"))]
 fn build_metal() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
