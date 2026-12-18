@@ -21,7 +21,7 @@
 //!    over the temporal dim (the reference sums both temporal Conv2D
 //!    slices over the same frame, `build_inp_temporal_merge`).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 use super::vision::Qwen4VisionConfig;
 
@@ -99,10 +99,10 @@ impl Qwen4ImagePreprocessor {
     /// crate sniffs the format from the bytes, as stb_image does for
     /// the reference).
     pub fn preprocess_image_bytes(&self, bytes: &[u8]) -> Result<PreprocessedImage> {
-        let img = image::load_from_memory(bytes).context("decoding image")?;
+        let img = ImageDecodeBudget::default().decode(bytes)?;
         let (w, h) = (img.width() as usize, img.height() as usize);
         check_pixel_count(w, h)?;
-        let rgb = img.to_rgb8();
+        let rgb = img;
         self.preprocess_rgb8(rgb.as_raw(), w, h)
     }
 
@@ -879,5 +879,121 @@ mod tests {
             pre.resized_width,
             pre.resized_height
         );
+    }
+}
+/// Share one budget across all images in a request, before acquiring a slot.
+#[derive(Default)]
+pub struct ImageDecodeBudget {
+    pixels: u64,
+    bytes: u64,
+    encoded: usize,
+    count: usize,
+}
+impl ImageDecodeBudget {
+    pub fn decode(&mut self, data: &[u8]) -> Result<image::RgbImage> {
+        use image::{ImageDecoder, ImageFormat, ImageReader};
+        let format = image::guess_format(data).ok();
+        let codec = match format {
+            Some(ImageFormat::Png) => "png",
+            Some(ImageFormat::Jpeg) => "jpeg",
+            _ => "unknown",
+        };
+        let bucket = match data.len() {
+            0..=65535 => "lt64KiB",
+            65536..=1048575 => "lt1MiB",
+            _ => "ge1MiB",
+        };
+        let index = self.count;
+        let err = |cause: &str| {
+            anyhow::anyhow!("invalid image[{index}] codec={codec} bucket={bucket} cause={cause}")
+        };
+        if index >= 16 || data.len() > 20 << 20 || self.encoded + data.len() > 40 << 20 {
+            return Err(err("input_limit"));
+        }
+        let format = format
+            .filter(|_| codec != "unknown")
+            .ok_or_else(|| err("unsupported"))?;
+        let mut reader = ImageReader::with_format(std::io::Cursor::new(data), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(256 << 20);
+        reader.limits(limits);
+        let sanitize = |e: image::ImageError| {
+            err(match e {
+                image::ImageError::Limits(_) => "limit",
+                image::ImageError::IoError(ref io)
+                    if io.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    "truncated"
+                }
+                _ => "decode",
+            })
+        };
+        let decoder = reader.into_decoder().map_err(sanitize)?;
+        let (w, h) = decoder.dimensions();
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels == 0 || pixels > (32 << 20) - self.pixels {
+            return Err(err("pixel_limit"));
+        }
+        // Charge both native raster and RGB conversion before allocating either.
+        let bytes = decoder.total_bytes().saturating_add(3 * pixels);
+        if bytes > (256 << 20) - self.bytes {
+            return Err(err("byte_limit"));
+        }
+        let rgb = image::DynamicImage::from_decoder(decoder)
+            .map_err(sanitize)?
+            .into_rgb8();
+        self.pixels += pixels;
+        self.bytes += bytes;
+        self.encoded += data.len();
+        self.count += 1;
+        Ok(rgb)
+    }
+}
+#[cfg(test)]
+mod decode_budget_tests {
+    use super::*;
+    #[test]
+    fn malformed_signatures() {
+        for (data, codec) in [
+            (b"\x89PNG\r\n\x1a\nprivate".as_slice(), "png"),
+            (b"\xff\xd8\xffprivate".as_slice(), "jpeg"),
+        ] {
+            let e = ImageDecodeBudget::default()
+                .decode(data)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(codec) && e.contains("bucket=lt64KiB") && !e.contains("private"));
+        }
+    }
+    #[test]
+    fn aggregate_limits() {
+        for fmt in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(1, 1).write_to(&mut buf, fmt).unwrap();
+            let data = buf.get_ref();
+            let mut b = ImageDecodeBudget {
+                pixels: (32 << 20) - 2,
+                ..Default::default()
+            };
+            b.decode(data).unwrap();
+            b.decode(data).unwrap();
+            assert!(b
+                .decode(data)
+                .unwrap_err()
+                .to_string()
+                .contains("pixel_limit"));
+            let mut b = ImageDecodeBudget {
+                bytes: (256 << 20) - 6,
+                ..Default::default()
+            };
+            b.decode(data).unwrap();
+            assert!(b
+                .decode(data)
+                .unwrap_err()
+                .to_string()
+                .contains("byte_limit"));
+        }
     }
 }

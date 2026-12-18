@@ -41,9 +41,12 @@ pub const READONLY_WORKER_METHODS: &[&str] = &[
     "kb_recall",
     "sys_probe",
     "cua_inspect",
+    "sight_pointer",
+    "sight_read_region",
     "sandbox_diff",
     "ws_read",
     "ws_stat",
+    "ws_sqlite",
 ];
 
 /// Read configurable max batch size from `BARBATOS_TIR_MAX_BATCH_SIZE` (default 8, clamped 1..=32).
@@ -861,6 +864,24 @@ mod tests {
         Arc::new(TirWorkerClient::new(
             TirWorkerConfig::new(sock).with_max_pool_size(8),
         ))
+    }
+
+    #[test]
+    fn readonly_worker_methods_include_sight_and_ws_sqlite() {
+        for m in [
+            "sight_pointer",
+            "sight_read_region",
+            "ws_sqlite",
+            "fs_inspect",
+            "kb_recall",
+        ] {
+            assert!(
+                READONLY_WORKER_METHODS.contains(&m),
+                "READONLY_WORKER_METHODS missing {m}"
+            );
+        }
+        assert!(!READONLY_WORKER_METHODS.contains(&"sandbox_shell"));
+        assert!(!READONLY_WORKER_METHODS.contains(&"sandbox_test"));
     }
 
     #[test]

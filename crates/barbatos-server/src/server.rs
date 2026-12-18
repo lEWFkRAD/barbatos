@@ -14,7 +14,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream};
 use barbatos_core::qwen4::ResponseFormatSpec;
 use barbatos_core::{
     BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4PeerRuntime,
@@ -23,6 +22,7 @@ use barbatos_core::{
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_rsi::OverlayId;
 use barbatos_tir::{AuthDecision, TirMode, TirSecurityGate};
+use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
@@ -284,9 +284,15 @@ impl StandaloneQwen4State {
     pub fn gpu_vram_mib(&self) -> (f64, f64) {
         if let Ok((free, total)) = barbatos_cuda_sys::mem_info(self.gpu_info.device_id) {
             let used = total.saturating_sub(free);
-            return (used as f64 / (1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0));
+            return (
+                used as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0),
+            );
         }
-        (0.0, self.gpu_info.total_vram_bytes as f64 / (1024.0 * 1024.0))
+        (
+            0.0,
+            self.gpu_info.total_vram_bytes as f64 / (1024.0 * 1024.0),
+        )
     }
 }
 
@@ -379,7 +385,10 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
         .route("/v1/rsi/overlays/load", post(load_overlay))
         .route("/v1/rsi/overlays/rollback", post(rollback_overlay))
         .route("/v1/rsi/overlays/:id/promote", post(promote_overlay))
-        .route("/v1/rsi/overlays/:id/pin", post(pin_overlay).delete(unpin_overlay))
+        .route(
+            "/v1/rsi/overlays/:id/pin",
+            post(pin_overlay).delete(unpin_overlay),
+        )
         .route("/v1/rsi/overlays/:id", delete(unload_overlay));
 
     inference_routes.merge(control_routes).with_state(state)
@@ -479,7 +488,9 @@ fn is_security_relevant_header(norm: &str) -> bool {
 /// Never silently drops non-UTF-8 security-relevant headers: fails closed immediately if any
 /// `host`, `origin`, `sec-fetch-site`, `x-basalt-*`, or forwarding header (after `_` -> `-`)
 /// has a non-UTF-8 value.
-fn extract_auth_header_pairs(headers: &HeaderMap) -> std::result::Result<Vec<(&str, &str)>, &'static str> {
+fn extract_auth_header_pairs(
+    headers: &HeaderMap,
+) -> std::result::Result<Vec<(&str, &str)>, &'static str> {
     let mut pairs = Vec::with_capacity(headers.len());
     for (k, v) in headers.iter() {
         let raw_name = k.as_str();
@@ -506,7 +517,8 @@ fn is_strict_loopback_host(raw: &str) -> bool {
             Some((addr, after)) => {
                 if !after.is_empty() {
                     match after.strip_prefix(':') {
-                        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {}
+                        Some(port)
+                            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {}
                         _ => return false,
                     }
                 }
@@ -1116,17 +1128,18 @@ async fn kv_telemetry(
         }
         ServerBackend::Engine(engine) => {
             let eng = Arc::clone(engine);
-            let (kv, vram) = tokio::task::spawn_blocking(move || (eng.kv_telemetry(), eng.gpu_vram_mib()))
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, "kv_telemetry blocking task failed");
-                    openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "internal_error",
-                        "failed to query KV telemetry",
-                    )
-                })?;
+            let (kv, vram) =
+                tokio::task::spawn_blocking(move || (eng.kv_telemetry(), eng.gpu_vram_mib()))
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "kv_telemetry blocking task failed");
+                        openai_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            "internal_error",
+                            "failed to query KV telemetry",
+                        )
+                    })?;
             Ok(Json(json!({
                 "kv": kv,
                 "gpu_vram_mib": vram,
@@ -1440,25 +1453,26 @@ async fn hidden_probe(
     let probe_ids = tokens.clone();
     let qp_for_probe = Arc::clone(&qp);
     let t0 = Instant::now();
-    let summary = tokio::task::spawn_blocking(move || qp_for_probe.probe_hidden_tokens(&probe_ids, k))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "hidden_probe blocking task failed");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "internal_error",
-                "hidden probe task failed",
-            )
-        })?
-        .map_err(|e| {
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "probe_failed",
-                e.to_string(),
-            )
-        })?;
+    let summary =
+        tokio::task::spawn_blocking(move || qp_for_probe.probe_hidden_tokens(&probe_ids, k))
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "hidden_probe blocking task failed");
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "internal_error",
+                    "hidden probe task failed",
+                )
+            })?
+            .map_err(|e| {
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "probe_failed",
+                    e.to_string(),
+                )
+            })?;
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let top: Vec<Value> = summary
         .token_ids
@@ -1528,9 +1542,13 @@ async fn list_overlays(
                     "failed to list RSI overlays",
                 )
             })?;
-        Ok(Json(json!({ "overlays": overlays, "qwen4_overlays": qwen4_overlays })))
+        Ok(Json(
+            json!({ "overlays": overlays, "qwen4_overlays": qwen4_overlays }),
+        ))
     } else {
-        Ok(Json(json!({ "overlays": qwen4_overlays, "qwen4_overlays": qwen4_overlays })))
+        Ok(Json(
+            json!({ "overlays": qwen4_overlays, "qwen4_overlays": qwen4_overlays }),
+        ))
     }
 }
 
@@ -1603,7 +1621,9 @@ async fn load_overlay(
     })?;
 
     match res {
-        Ok((info, target_model)) => Ok(Json(json!({ "ok": true, "model": target_model, "overlay": info }))),
+        Ok((info, target_model)) => Ok(Json(
+            json!({ "ok": true, "model": target_model, "overlay": info }),
+        )),
         Err((status, code, msg)) => Err(openai_error(status, "invalid_request_error", code, msg)),
     }
 }
@@ -1636,7 +1656,9 @@ async fn promote_overlay(
                 )
             })?;
         return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "promoted": id }))),
+            Ok(()) => Ok(Json(
+                json!({ "ok": true, "model": "qwen4-35b-a3b", "promoted": id }),
+            )),
             Err(e) => {
                 tracing::warn!(error = %e, id, "promote Qwen4 overlay failed");
                 Err(openai_error(
@@ -1685,7 +1707,9 @@ async fn rollback_overlay(
         if let Some(qp) = st.backend.qwen4_peer() {
             qp.rollback_rsi_to_base();
         }
-        return Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "active_overlay": 0 })));
+        return Ok(Json(
+            json!({ "ok": true, "model": "qwen4-35b-a3b", "active_overlay": 0 }),
+        ));
     }
     let eng = require_engine(&st)?;
     tokio::task::spawn_blocking(move || eng.rollback_rsi_to_base())
@@ -1737,7 +1761,9 @@ async fn pin_overlay(
                 )
             })?;
         return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "pinned": id, "holder": body.holder }))),
+            Ok(()) => Ok(Json(
+                json!({ "ok": true, "model": "qwen4-35b-a3b", "pinned": id, "holder": body.holder }),
+            )),
             Err(e) => {
                 tracing::warn!(error = %e, id, "pin Qwen4 overlay failed");
                 Err(openai_error(
@@ -1763,7 +1789,9 @@ async fn pin_overlay(
             )
         })?;
     match res {
-        Ok(()) => Ok(Json(json!({ "ok": true, "pinned": id, "holder": body.holder }))),
+        Ok(()) => Ok(Json(
+            json!({ "ok": true, "pinned": id, "holder": body.holder }),
+        )),
         Err(e) => {
             tracing::warn!(error = %e, id, "pin_overlay failed");
             Err(openai_error(
@@ -1795,32 +1823,38 @@ async fn unpin_overlay(
             ));
         };
         let holder = body.holder.clone();
-        let removed = tokio::task::spawn_blocking(move || qp.unpin_rsi_overlay(OverlayId(id), &holder))
+        let removed =
+            tokio::task::spawn_blocking(move || qp.unpin_rsi_overlay(OverlayId(id), &holder))
+                .await
+                .map_err(|_| {
+                    openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "internal_error",
+                        "internal error unpinning Qwen4 RSI overlay",
+                    )
+                })?;
+        return Ok(Json(
+            json!({ "ok": true, "model": "qwen4-35b-a3b", "unpinned": id, "holder": body.holder, "removed": removed }),
+        ));
+    }
+    let eng = require_engine(&st)?;
+    let holder = body.holder.clone();
+    let removed =
+        tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(OverlayId(id), &holder))
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                tracing::error!(error = %e, id, "unpin_overlay blocking task failed");
                 openai_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     "internal_error",
-                    "internal error unpinning Qwen4 RSI overlay",
+                    "internal error unpinning RSI overlay",
                 )
             })?;
-        return Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unpinned": id, "holder": body.holder, "removed": removed })));
-    }
-    let eng = require_engine(&st)?;
-    let holder = body.holder.clone();
-    let removed = tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(OverlayId(id), &holder))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, id, "unpin_overlay blocking task failed");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "internal_error",
-                "internal error unpinning RSI overlay",
-            )
-        })?;
-    Ok(Json(json!({ "ok": true, "unpinned": id, "holder": body.holder, "removed": removed })))
+    Ok(Json(
+        json!({ "ok": true, "unpinned": id, "holder": body.holder, "removed": removed }),
+    ))
 }
 
 async fn unload_overlay(
@@ -1851,7 +1885,9 @@ async fn unload_overlay(
                 )
             })?;
         return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unloaded": id }))),
+            Ok(()) => Ok(Json(
+                json!({ "ok": true, "model": "qwen4-35b-a3b", "unloaded": id }),
+            )),
             Err(e) => {
                 tracing::warn!(error = %e, id, "unload Qwen4 overlay failed");
                 Err(openai_error(
@@ -2030,6 +2066,8 @@ struct ChatCompletionReq {
     reasoning_effort: Option<String>,
     #[serde(default)]
     reasoning_budget_tokens: Option<usize>,
+    #[serde(default)]
+    reasoning_budget: Option<Value>,
     #[serde(default, alias = "passes")]
     loop_passes: Option<usize>,
     #[serde(default)]
@@ -2040,12 +2078,17 @@ struct ChatCompletionReq {
     response_format: Option<Value>,
 }
 
-fn parse_response_format(val: Option<&Value>) -> std::result::Result<Option<ResponseFormatSpec>, (&'static str, String)> {
+fn parse_response_format(
+    val: Option<&Value>,
+) -> std::result::Result<Option<ResponseFormatSpec>, (&'static str, String)> {
     let Some(v) = val else {
         return Ok(None);
     };
     let Some(ty) = v.get("type").and_then(|t| t.as_str()) else {
-        return Err(("invalid_response_format", "response_format.type must be a string".to_string()));
+        return Err((
+            "invalid_response_format",
+            "response_format.type must be a string".to_string(),
+        ));
     };
     match ty {
         "text" => Ok(Some(ResponseFormatSpec::Text)),
@@ -2071,7 +2114,9 @@ fn parse_response_format(val: Option<&Value>) -> std::result::Result<Option<Resp
     }
 }
 
-fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'static str, String)> {
+fn validate_chat_request(
+    req: &ChatCompletionReq,
+) -> std::result::Result<(), (&'static str, String)> {
     if req.messages.is_empty() {
         return Err(("empty_messages", "messages must not be empty".to_string()));
     }
@@ -2149,13 +2194,80 @@ fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'
     }
     Ok(())
 }
+// Internal terminal reasons never enter assistant deltas.
+fn generation_failure(e: &anyhow::Error) -> EngineEvent {
+    let reason = if e.is::<barbatos_core::qwen4::generate::ContextOverflow>() {
+        "context_length_exceeded"
+    } else {
+        "error"
+    };
+    EngineEvent::Done {
+        finish_reason: reason.into(),
+    }
+}
+fn failure_response(reason: &str) -> Option<(StatusCode, Json<Value>)> {
+    Some(match reason {
+        "context_length_exceeded" => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            reason,
+            "Prompt exceeds the maximum context length",
+        ),
+        "error" => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "generation_error",
+            "Generation failed",
+        ),
+        _ => return None,
+    })
+}
+async fn first_event(
+    rx: &mut mpsc::UnboundedReceiver<EngineEvent>,
+) -> std::result::Result<EngineEvent, (StatusCode, Json<Value>)> {
+    let ev = rx
+        .recv()
+        .await
+        .ok_or_else(|| failure_response("error").unwrap())?;
+    if let EngineEvent::Done { finish_reason } = &ev {
+        if let Some(err) = failure_response(finish_reason) {
+            return Err(err);
+        }
+    }
+    Ok(ev)
+}
 
 async fn chat_completions(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<AppState>,
-    Json(mut req): Json<ChatCompletionReq>,
+    body: std::result::Result<Json<ChatCompletionReq>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match body {
+        Ok(v) => v,
+        Err(e) => {
+            let status = e.status();
+            if status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::BAD_REQUEST {
+                let image = e.body_text().to_ascii_lowercase().contains("image");
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    if image {
+                        "invalid_image"
+                    } else {
+                        "invalid_request"
+                    },
+                    if image {
+                        "Invalid image input"
+                    } else {
+                        "Invalid chat request"
+                    },
+                )
+                .into_response();
+            }
+            return e.into_response();
+        }
+    };
     if let Err((code, msg)) = validate_chat_request(&req) {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
             .into_response();
@@ -2332,6 +2444,18 @@ async fn chat_completions(
                 .qwen4_peer()
                 .map(|peer| peer.has_vision_tower())
                 .unwrap_or(false);
+    let mut budget = barbatos_core::qwen4::vision_preprocess::ImageDecodeBudget::default();
+    for image in messages.iter().flat_map(|m| &m.images) {
+        if let Err(e) = budget.decode(&image.data) {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_image",
+                &e.to_string(),
+            )
+            .into_response();
+        }
+    }
     if !vision_capable {
         downgrade_vision_messages(&mut messages);
     }
@@ -2380,16 +2504,10 @@ async fn chat_completions(
             match res {
                 Ok(Ok(_ledger)) => {}
                 Ok(Err(e)) => {
-                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[barbatos dual-barycenter error: {e}]")));
-                    let _ = tx_err.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
-                    });
+                    let _ = tx_err.send(generation_failure(&e));
                 }
                 Err(e) => {
-                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[barbatos join error: {e}]")));
-                    let _ = tx_err.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
-                    });
+                    let _ = tx_err.send(generation_failure(&e.into()));
                 }
             }
         });
@@ -2436,7 +2554,9 @@ async fn chat_completions(
                 .map(|m| m == TirMode::Off)
                 .unwrap_or(false);
             let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+                .map(|v| {
+                    v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off")
+                })
                 .unwrap_or(true);
             // Wave C strict token-level grammar masking (`BARBATOS_QWEN4_GRAMMAR=1` or header
             // `x-barbatos-grammar: strict`). Kept opt-in so high-concurrency background callers
@@ -2446,10 +2566,16 @@ async fn chat_completions(
                 || headers
                     .get("x-barbatos-grammar")
                     .and_then(|v| v.to_str().ok())
-                    .map(|v| v.eq_ignore_ascii_case("strict") || v == "1" || v.eq_ignore_ascii_case("true"))
+                    .map(|v| {
+                        v.eq_ignore_ascii_case("strict")
+                            || v == "1"
+                            || v.eq_ignore_ascii_case("true")
+                    })
                     .unwrap_or(false);
             let parsed_response_format = if strict_grammar {
-                parse_response_format(req.response_format.as_ref()).ok().flatten()
+                parse_response_format(req.response_format.as_ref())
+                    .ok()
+                    .flatten()
             } else {
                 None
             };
@@ -2460,7 +2586,10 @@ async fn chat_completions(
                 readonly_only: turn_req.tir_readonly,
                 call_depth: 0,
                 calc_enabled: env_tir_enabled && !explicit_tir_off,
-                reasoning_budget_tokens: turn_req.reasoning_budget_tokens,
+                reasoning_budget_tokens: turn_req.reasoning_budget_tokens.or_else(|| {
+                    (req.reasoning_budget.as_ref().and_then(Value::as_i64) == Some(-1))
+                        .then_some(usize::MAX)
+                }),
                 stop_sequences,
                 overlay_tag: turn_req.overlay_tag.clone(),
                 priority: turn_req.priority,
@@ -2504,9 +2633,11 @@ async fn chat_completions(
                                 return;
                             }
                             if is_reasoning {
-                                let _ = tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
+                                let _ =
+                                    tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
                             } else {
-                                let _ = tx_stream.send(EngineEvent::ContentDelta(delta.to_string()));
+                                let _ =
+                                    tx_stream.send(EngineEvent::ContentDelta(delta.to_string()));
                             }
                         },
                         |name, args| {
@@ -2541,7 +2672,17 @@ async fn chat_completions(
                     return;
                 }
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls, truncated))) => {
+                    Ok(Ok((
+                        ntok,
+                        tps,
+                        passes,
+                        prompt_toks,
+                        cached_toks,
+                        tir_hops,
+                        loop_mode,
+                        has_tool_calls,
+                        truncated,
+                    ))) => {
                         let hit_max_tokens = max_tok > 0 && ntok >= max_tok;
                         let finish_reason = if has_tool_calls {
                             "tool_calls".to_string()
@@ -2566,17 +2707,11 @@ async fn chat_completions(
                     }
                     Ok(Err(e)) => {
                         tracing::error!(error = %e, "barbatos qwen4 generation error");
-                        let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos qwen4 error: {e}]")));
-                        let _ = tx.send(EngineEvent::Done {
-                            finish_reason: "error".to_string(),
-                        });
+                        let _ = tx.send(generation_failure(&e));
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "barbatos qwen4 join error");
-                        let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos join error: {e}]")));
-                        let _ = tx.send(EngineEvent::Done {
-                            finish_reason: "error".to_string(),
-                        });
+                        let _ = tx.send(generation_failure(&e.into()));
                     }
                 }
             });
@@ -2585,16 +2720,15 @@ async fn chat_completions(
             tokio::spawn(async move {
                 if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
                     tracing::error!(error = %e, "barbatos engine error");
-                    let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
-                    let _ = tx.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
-                    });
+                    let _ = tx.send(generation_failure(&e));
                 }
             });
         }
     } else {
         let mut turn_req = turn_req;
-        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor")) && st.backend.qwen4_peer().is_some() {
+        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor"))
+            && st.backend.qwen4_peer().is_some()
+        {
             const DUAL_HINT: &str = "\n[Barbatos Twin-Reactor active: you are Motor A (Inkling 2 Mini) co-resident with Motor B (Looped Qwen4-35B-A3B). For tricky math, verification, or independent second opinions, you may call native zero-HTTP TIR tools `motor_consult(query, budget_tokens)` or `motor_delegate(subproblem, budget_tokens)`. Answer seamlessly as one unified assistant.]";
             if let Some(sys) = turn_req.messages.iter_mut().find(|m| m.role == "system") {
                 let c = sys.content.get_or_insert_with(String::new);
@@ -2619,16 +2753,19 @@ async fn chat_completions(
         let eng = Arc::clone(st.backend.engine().unwrap());
         tokio::spawn(async move {
             if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
-                let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
-                let _ = tx.send(EngineEvent::Done {
-                    finish_reason: "error".to_string(),
-                });
+                let _ = tx.send(generation_failure(&e));
             }
         });
     }
 
     if is_stream {
-        let sse_stream = build_sse_stream(rx, req_id, model_id, created, include_usage);
+        // Wait for actual engine output before committing HTTP 200.
+        let first = match first_event(&mut rx).await {
+            Ok(ev) => ev,
+            Err(err) => return err.into_response(),
+        };
+        let sse_stream =
+            build_sse_stream(rx, Some(first), req_id, model_id, created, include_usage);
         let resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)))
             .into_response();
@@ -2638,7 +2775,7 @@ async fn chat_completions(
         let mut content = String::new();
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut token_logprobs: Vec<Value> = Vec::new();
-        let mut finish_reason = "stop".to_string();
+        let mut finish_reason = "error".to_string();
         let mut usage = json!({});
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -2677,6 +2814,9 @@ async fn chat_completions(
                     break;
                 }
             }
+        }
+        if let Some(err) = failure_response(&finish_reason) {
+            return err.into_response();
         }
         let content_val = if content.is_empty() && !tool_calls.is_empty() {
             Value::Null
@@ -2724,6 +2864,7 @@ enum SseStreamState {
 
 struct SseFoldState {
     rx: mpsc::UnboundedReceiver<EngineEvent>,
+    first: Option<EngineEvent>,
     state: SseStreamState,
     next_tc_idx: usize,
     emitted_role: bool,
@@ -2733,6 +2874,7 @@ struct SseFoldState {
 
 fn build_sse_stream(
     rx: mpsc::UnboundedReceiver<EngineEvent>,
+    first: Option<EngineEvent>,
     req_id: String,
     model_id: String,
     created: u64,
@@ -2740,6 +2882,7 @@ fn build_sse_stream(
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> {
     let init = SseFoldState {
         rx,
+        first,
         state: SseStreamState::Streaming,
         next_tc_idx: 0,
         emitted_role: false,
@@ -2773,162 +2916,153 @@ fn build_sse_stream(
                         Some((Ok(Event::default().data("[DONE]")), st))
                     }
                 }
-                SseStreamState::Streaming => {
-                    while let Some(ev) = st.rx.recv().await {
-                        match ev {
-                            EngineEvent::ReasoningDelta(text) => {
-                                let delta = if !st.emitted_role {
-                                    st.emitted_role = true;
-                                    json!({ "role": "assistant", "reasoning_content": text })
-                                } else {
-                                    json!({ "reasoning_content": text })
-                                };
-                                let payload = json!({
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": delta,
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                return Some((Ok(Event::default().data(payload.to_string())), st));
-                            }
-                            EngineEvent::ContentDelta(text) => {
-                                let delta = if !st.emitted_role {
-                                    st.emitted_role = true;
-                                    json!({ "role": "assistant", "content": text })
-                                } else {
-                                    json!({ "content": text })
-                                };
-                                let payload = json!({
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": delta,
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                return Some((Ok(Event::default().data(payload.to_string())), st));
-                            }
-                            EngineEvent::ToolCall(mut tc) => {
-                                if let Some(obj) = tc.as_object_mut() {
-                                    obj.entry("index".to_string())
-                                        .or_insert_with(|| json!(st.next_tc_idx));
-                                }
-                                st.next_tc_idx += 1;
-                                let delta = if !st.emitted_role {
-                                    st.emitted_role = true;
-                                    json!({ "role": "assistant", "tool_calls": [tc] })
-                                } else {
-                                    json!({ "tool_calls": [tc] })
-                                };
-                                let payload = json!({
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": delta,
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                return Some((Ok(Event::default().data(payload.to_string())), st));
-                            }
-                            EngineEvent::TokenLogprob(lp) => {
-                                let payload = json!({
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": {},
-                                        "logprobs": { "content": [lp] },
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                return Some((Ok(Event::default().data(payload.to_string())), st));
-                            }
-                            EngineEvent::Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                cached_prompt_tokens,
-                                decode_tps,
-                                tir_hops,
-                                kv_rollbacks,
-                                kv_folds,
-                                loop_passes,
-                                overlay_id,
-                                loop_mode,
-                            } => {
-                                if st.include_usage {
-                                    st.pending_usage = Some(json!({
-                                        "prompt_tokens": prompt_tokens,
-                                        "completion_tokens": completion_tokens,
-                                        "total_tokens": prompt_tokens + completion_tokens,
-                                        "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
-                                        "barbatos_decode_tps": decode_tps,
-                                        "barbatos_tir_hops": tir_hops,
-                                        "barbatos_kv_rollbacks": kv_rollbacks,
-                                        "barbatos_kv_folds": kv_folds,
-                                        "barbatos_loop_passes": loop_passes,
-                                        "barbatos_overlay_id": overlay_id,
-                                        "barbatos_loop_mode": loop_mode,
-                                    }));
-                                }
-                            }
-                            EngineEvent::Done { finish_reason } => {
-                                let delta = if !st.emitted_role {
-                                    st.emitted_role = true;
-                                    json!({ "role": "assistant" })
-                                } else {
-                                    json!({})
-                                };
-                                let payload = json!({
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": delta,
-                                        "finish_reason": finish_reason
-                                    }]
-                                });
-                                st.state = if st.include_usage && st.pending_usage.is_some() {
-                                    SseStreamState::EmitUsageThenDone
-                                } else {
-                                    SseStreamState::EmitDoneSentinel
-                                };
-                                return Some((Ok(Event::default().data(payload.to_string())), st));
-                            }
-                        }
-                    }
-
-                    if st.include_usage {
-                        if let Some(usage) = st.pending_usage.take() {
+                SseStreamState::Streaming => loop {
+                    let ev = match st.first.take() {
+                        Some(ev) => ev,
+                        None => st.rx.recv().await.unwrap_or_else(|| EngineEvent::Done {
+                            finish_reason: "error".into(),
+                        }),
+                    };
+                    match ev {
+                        EngineEvent::ReasoningDelta(text) => {
+                            let delta = if !st.emitted_role {
+                                st.emitted_role = true;
+                                json!({ "role": "assistant", "reasoning_content": text })
+                            } else {
+                                json!({ "reasoning_content": text })
+                            };
                             let payload = json!({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id,
-                                "choices": [],
-                                "usage": usage,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": Value::Null
+                                }]
                             });
-                            st.state = SseStreamState::EmitDoneSentinel;
+                            return Some((Ok(Event::default().data(payload.to_string())), st));
+                        }
+                        EngineEvent::ContentDelta(text) => {
+                            let delta = if !st.emitted_role {
+                                st.emitted_role = true;
+                                json!({ "role": "assistant", "content": text })
+                            } else {
+                                json!({ "content": text })
+                            };
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            return Some((Ok(Event::default().data(payload.to_string())), st));
+                        }
+                        EngineEvent::ToolCall(mut tc) => {
+                            if let Some(obj) = tc.as_object_mut() {
+                                obj.entry("index".to_string())
+                                    .or_insert_with(|| json!(st.next_tc_idx));
+                            }
+                            st.next_tc_idx += 1;
+                            let delta = if !st.emitted_role {
+                                st.emitted_role = true;
+                                json!({ "role": "assistant", "tool_calls": [tc] })
+                            } else {
+                                json!({ "tool_calls": [tc] })
+                            };
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            return Some((Ok(Event::default().data(payload.to_string())), st));
+                        }
+                        EngineEvent::TokenLogprob(lp) => {
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "logprobs": { "content": [lp] },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            return Some((Ok(Event::default().data(payload.to_string())), st));
+                        }
+                        EngineEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_prompt_tokens,
+                            decode_tps,
+                            tir_hops,
+                            kv_rollbacks,
+                            kv_folds,
+                            loop_passes,
+                            overlay_id,
+                            loop_mode,
+                        } => {
+                            if st.include_usage {
+                                st.pending_usage = Some(json!({
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens,
+                                    "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
+                                    "barbatos_decode_tps": decode_tps,
+                                    "barbatos_tir_hops": tir_hops,
+                                    "barbatos_kv_rollbacks": kv_rollbacks,
+                                    "barbatos_kv_folds": kv_folds,
+                                    "barbatos_loop_passes": loop_passes,
+                                    "barbatos_overlay_id": overlay_id,
+                                    "barbatos_loop_mode": loop_mode,
+                                }));
+                            }
+                        }
+                        EngineEvent::Done { finish_reason } => {
+                            if let Some((_, Json(payload))) = failure_response(&finish_reason) {
+                                st.state = SseStreamState::EmitDoneSentinel;
+                                return Some((Ok(Event::default().data(payload.to_string())), st));
+                            }
+                            let delta = if !st.emitted_role {
+                                st.emitted_role = true;
+                                json!({ "role": "assistant" })
+                            } else {
+                                json!({})
+                            };
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": finish_reason
+                                }]
+                            });
+                            st.state = if st.include_usage && st.pending_usage.is_some() {
+                                SseStreamState::EmitUsageThenDone
+                            } else {
+                                SseStreamState::EmitDoneSentinel
+                            };
                             return Some((Ok(Event::default().data(payload.to_string())), st));
                         }
                     }
-                    st.state = SseStreamState::Closed;
-                    Some((Ok(Event::default().data("[DONE]")), st))
-                }
+                },
             }
         }
     })
@@ -2945,6 +3079,7 @@ mod tests {
     ) -> Vec<String> {
         let sse = Sse::new(build_sse_stream(
             rx,
+            None,
             "chatcmpl-test123".to_string(),
             "Inkling 2 Mini".to_string(),
             1_700_000_000,
@@ -3008,7 +3143,10 @@ mod tests {
 
         let f0: Value = serde_json::from_str(&frames[0]).unwrap();
         assert_eq!(f0["choices"][0]["delta"]["role"], "assistant");
-        assert_eq!(f0["choices"][0]["delta"]["reasoning_content"], "Thinking step 1.");
+        assert_eq!(
+            f0["choices"][0]["delta"]["reasoning_content"],
+            "Thinking step 1."
+        );
         assert!(f0["choices"][0]["finish_reason"].is_null());
 
         let f1: Value = serde_json::from_str(&frames[1]).unwrap();
@@ -3044,7 +3182,8 @@ mod tests {
     #[tokio::test]
     async fn sse_respects_include_usage_false() {
         let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(EngineEvent::ContentDelta("ok".to_string())).unwrap();
+        tx.send(EngineEvent::ContentDelta("ok".to_string()))
+            .unwrap();
         tx.send(EngineEvent::Usage {
             prompt_tokens: 10,
             completion_tokens: 1,
@@ -3081,11 +3220,36 @@ mod tests {
         drop(tx);
 
         let frames = collect_sse_data_frames(rx).await;
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 3);
         let f0: Value = serde_json::from_str(&frames[0]).unwrap();
         assert_eq!(f0["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(f0["choices"][0]["delta"]["content"], "partial");
-        assert_eq!(frames[1], "[DONE]");
+        assert!(frames[1].contains("generation_error"));
+        assert_eq!(frames[2], "[DONE]");
+    }
+    #[tokio::test]
+    async fn overflow_before_and_after_headers() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            tx.send(EngineEvent::Done {
+                finish_reason: "context_length_exceeded".into(),
+            })
+            .unwrap();
+        }
+        let Err((status, Json(body))) = first_event(&mut rx).await else {
+            panic!()
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        let frames = collect_sse_data_frames(rx).await;
+        assert_eq!(frames, vec![body.to_string(), "[DONE]".to_string()]);
+    }
+    #[test]
+    fn nonstream_failure_is_not_a_completion() {
+        let (status, Json(body)) = failure_response("error").unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.get("choices").is_none());
+        assert_eq!(body["error"]["type"], "server_error");
     }
 
     #[test]
@@ -3280,13 +3444,34 @@ mod tests {
     #[test]
     fn resolves_qwen4_fast_passes_override_from_model_body_and_headers() {
         let empty = HeaderMap::new();
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", None, &empty), None);
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &empty), Some(1));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-fast", None, &empty), Some(1));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-t1", None, &empty), Some(1));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-base", None, &empty), Some(1));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-t2", None, &empty), Some(2));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-t3", None, &empty), Some(3));
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b", None, &empty),
+            None
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &empty),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-fast", None, &empty),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-t1", None, &empty),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-base", None, &empty),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-t2", None, &empty),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-t3", None, &empty),
+            Some(3)
+        );
 
         // Body takes precedence over headers and model alias, clamped to 1..=3
         let mut hdrs = HeaderMap::new();
@@ -3294,17 +3479,32 @@ mod tests {
             HeaderName::from_static("x-barbatos-loop-passes"),
             HeaderValue::from_static("2"),
         );
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &hdrs), Some(2));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", Some(3), &hdrs), Some(3));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", Some(0), &empty), Some(1));
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", Some(9), &empty), Some(3));
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &hdrs),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b-fast", Some(3), &hdrs),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b", Some(0), &empty),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b", Some(9), &empty),
+            Some(3)
+        );
 
         let mut mode_hdrs = HeaderMap::new();
         mode_hdrs.insert(
             HeaderName::from_static("x-barbatos-loop-mode"),
             HeaderValue::from_static("pass1"),
         );
-        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", None, &mode_hdrs), Some(1));
+        assert_eq!(
+            resolve_qwen4_passes_override("qwen4-35b-a3b", None, &mode_hdrs),
+            Some(1)
+        );
 
         // Verify JSON body deserialization for both `loop_passes` and `passes` alias
         let req1: ChatCompletionReq = serde_json::from_value(json!({
@@ -3329,7 +3529,10 @@ mod tests {
         assert_eq!(resolve_max_tokens(None), 16_384);
         assert_eq!(resolve_max_tokens(Some(64)), 64);
         assert_eq!(resolve_max_tokens(Some(8192)), 8192);
-        assert_eq!(resolve_max_tokens(Some(999_999)), MAX_COMPLETION_TOKENS_LIMIT);
+        assert_eq!(
+            resolve_max_tokens(Some(999_999)),
+            MAX_COMPLETION_TOKENS_LIMIT
+        );
         assert_eq!(MAX_CHAT_BODY_BYTES, 32 * 1024 * 1024);
     }
 
@@ -3472,14 +3675,35 @@ mod tests {
             assert!(v.get(key).is_some(), "missing bucket {key}");
             assert!(v[key].get("steps").and_then(|x| x.as_u64()).is_some());
             assert!(v[key].get("accepted").and_then(|x| x.as_u64()).is_some());
-            assert!(v[key].get("mean_accept_len").and_then(|x| x.as_f64()).is_some());
+            assert!(v[key]
+                .get("mean_accept_len")
+                .and_then(|x| x.as_f64())
+                .is_some());
         }
-        assert_eq!(v["b1"], json!({"steps": 1, "accepted": 5, "mean_accept_len": 5.0}));
-        assert_eq!(v["b2_6"], json!({"steps": 1, "accepted": 3, "mean_accept_len": 3.0}));
-        assert_eq!(v["b7_8"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
-        assert_eq!(v["b9_12"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
-        assert_eq!(v["b13_16"], json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0}));
-        assert_eq!(v["b17_24"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+        assert_eq!(
+            v["b1"],
+            json!({"steps": 1, "accepted": 5, "mean_accept_len": 5.0})
+        );
+        assert_eq!(
+            v["b2_6"],
+            json!({"steps": 1, "accepted": 3, "mean_accept_len": 3.0})
+        );
+        assert_eq!(
+            v["b7_8"],
+            json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0})
+        );
+        assert_eq!(
+            v["b9_12"],
+            json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0})
+        );
+        assert_eq!(
+            v["b13_16"],
+            json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0})
+        );
+        assert_eq!(
+            v["b17_24"],
+            json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0})
+        );
     }
 
     #[test]
