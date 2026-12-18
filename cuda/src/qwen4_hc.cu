@@ -2192,6 +2192,9 @@ __global__ void __launch_bounds__(256, 2) qwen4_hc_up_q8_mix_preq_kernel(
                 }
             }
         }
+        if (b0 == 0) {
+            barbatos_pdl_wait();
+        }
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int lr = p * 32 + w_r_loc;
@@ -2296,6 +2299,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_hc_up_q8_mix_preq_kernel(
             }
         }
     }
+    barbatos_pdl_launch_dependents();
 }
 
 }  // namespace
@@ -2759,9 +2763,13 @@ int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     if (rows <= 0 || h_dim <= 0) return 0;
     if (lowrank <= 0 || (lowrank & 127) != 0) return (int32_t)cudaErrorInvalidValue;
     dim3 grid((unsigned)((h_dim + 15) / 16), (unsigned)((rows + 127) / 128));
-    qwen4_hc_up_q8_mix_preq_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_hc_up_q8_mix_preq_kernel,
+        grid,
+        dim3(256),
+        0,
+        stream,
         (const uint8_t*)up_q8_soa, (const HcSmemQ8_1*)z_q8_1, h_norm, mixed_out, rows, h_dim, lowrank);
-    return (int32_t)cudaGetLastError();
 }
 
 }  // extern "C"
