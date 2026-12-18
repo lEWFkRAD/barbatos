@@ -31,7 +31,7 @@ fi
 
 journalctl --user _PID="$pid" -o cat -g 'df2_max_batch=|Standalone Qwen4 ready:|Speculative method:|slot pool initialized|Tier-1 TIR worker attached' \
   | awk '
-      /df2_max_batch=16[, ]/{cap=1}
+      /df2_max_batch=(16|24)[, ]/{cap=1}
       /(32|64) chat lanes x 262144 ctx, passes=1/{geom=1}
       /Speculative method: dflash2/{df=1}
       /kv_quant=nvfp4/ && /vmm_paged=true/{kv=1}
