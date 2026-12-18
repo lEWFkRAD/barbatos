@@ -66,5 +66,8 @@ jobs:
       - name: Run MOD-19 installer unit tests
         run: python3 -m unittest tests/test_mod19_installer.py -v
 
+      - name: Verify Metal FFI link parity
+        run: python3 scripts/check_metal_ffi_parity.py
+
       - name: Validate deploy shell scripts
         run: bash -n deploy/barbatos-start.sh deploy/verify-live.sh
