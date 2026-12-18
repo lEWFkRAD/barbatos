@@ -22,7 +22,7 @@ impl Qwen4PeerRuntime {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn run_decode_loop<F, G, L, C>(
         &self,
-        mut prepared: PreparedTurn<'_>,
+        prepared: &mut PreparedTurn<'_>,
         mut next: u32,
         mut next_topk: Option<TopKLogitSummary>,
         active_passes: usize,
@@ -104,7 +104,7 @@ impl Qwen4PeerRuntime {
             Vec::with_capacity((prompt_ids.len() - h_start).saturating_add(max_tokens));
         history_init.extend_from_slice(&prompt_ids[h_start..]);
         slot.prompt_lookup_index.sync_history(&history_init);
-        let stop_sequences = prepared.stop_sequences;
+        let stop_sequences = &prepared.stop_sequences;
         let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut ps = StreamParseState {
             out_ids: Vec::with_capacity(max_tokens),
@@ -1091,22 +1091,26 @@ impl Qwen4PeerRuntime {
                             let _pause = DecodePauseGuard::pause(self);
                             let boundary_tok = self.tokenizer.im_end_id;
                             let keep_len = ti + 1;
-                            let rollback = if allow_mid_tir_rollback
-                                && keep_len < res.n_committed
-                                && self.mid_spec_rollback_available(slot, keep_len)
-                            {
-                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                            let need_mid_rb = keep_len < res.n_committed;
+                            let rolled_back = if allow_mid_tir_rollback && need_mid_rb {
+                                self.try_apply_mid_spec_rollback_now(
+                                    slot,
+                                    res.pos0,
+                                    res.prev_ple_ctx,
+                                    &res.verified_block[..keep_len],
+                                    passes_override,
+                                )?
                             } else {
-                                None
+                                false
                             };
-                            let (marker, tool_out, call_cnt, rb_consumed) = self
+                            let (marker, tool_out, call_cnt, _rb_consumed) = self
                                 .execute_qwen4_tir_step(
                                     tir_batch,
                                     slot,
                                     parent_slot_idx,
                                     boundary_tok,
                                     true,
-                                    rollback,
+                                    None,
                                     passes_override,
                                     active_passes,
                                     sampling,
@@ -1125,21 +1129,29 @@ impl Qwen4PeerRuntime {
                                 &tool_out,
                                 post_tir_think_disabled,
                             );
-                            let injection_pos = (if rb_consumed { None } else { rollback })
-                                .map_or(slot.pos, |(base, _, kept)| {
-                                    base.saturating_add(kept.len())
-                                });
+                            // If mid-block rollback was unavailable (e.g. tree/batched spec),
+                            // `slot` already committed `boundary_tok`; skip duplicating delta_ids[0].
+                            let feed_ids: &[u32] = if need_mid_rb && !rolled_back && delta_ids.len() > 1 {
+                                tracing::warn!(
+                                    keep_len,
+                                    n_committed = res.n_committed,
+                                    "mid-spec TIR rollback unavailable on stop boundary; skipping duplicate boundary token"
+                                );
+                                &delta_ids[1..]
+                            } else {
+                                &delta_ids
+                            };
                             if is_cancelled() {
                                 break 'gen_loop;
                             }
-                            require_room(injection_pos, delta_ids.len(), slot.max_ctx)?;
-                            ps.history_ids.extend_from_slice(&delta_ids);
+                            require_room(slot.pos, feed_ids.len(), slot.max_ctx)?;
+                            ps.history_ids.extend_from_slice(feed_ids);
                             next = self.prefill_tir_delta_and_sample(
                                 slot,
-                                &delta_ids,
+                                feed_ids,
                                 passes_override,
                                 sampling,
-                                if rb_consumed { None } else { rollback },
+                                None,
                                 overlay_opt,
                                 is_background,
                             )?;
@@ -1182,7 +1194,13 @@ impl Qwen4PeerRuntime {
                                 let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
                                 if keep_len < res.n_committed
-                                    && !self.mid_spec_rollback_available(slot, keep_len)
+                                    && !self.try_apply_mid_spec_rollback_now(
+                                        slot,
+                                        res.pos0,
+                                        res.prev_ple_ctx,
+                                        &res.verified_block[..keep_len],
+                                        passes_override,
+                                    )?
                                 {
                                     // This block (tree/batched spec) cannot be
                                     // rolled back; the rescue is optional, so
@@ -1190,24 +1208,11 @@ impl Qwen4PeerRuntime {
                                     // the generation on a rejected rollback.
                                     break 'gen_loop;
                                 }
-                                let rollback = if keep_len < res.n_committed {
-                                    Some((
-                                        res.pos0,
-                                        res.prev_ple_ctx,
-                                        &res.verified_block[..keep_len],
-                                    ))
-                                } else {
-                                    None
-                                };
-                                let injection_pos = (rollback)
-                                    .map_or(slot.pos, |(base, _, kept)| {
-                                        base.saturating_add(kept.len())
-                                    });
                                 if is_cancelled() {
                                     break 'gen_loop;
                                 }
                                 let charge = rescue_ids.len();
-                                if rescue_ids.len() >= slot.max_ctx.saturating_sub(injection_pos)
+                                if rescue_ids.len() >= slot.max_ctx.saturating_sub(slot.pos)
                                     || charge >= max_tokens.saturating_sub(ps.step_toks)
                                 {
                                     ps.hit_loop_stop = true;
@@ -1220,7 +1225,7 @@ impl Qwen4PeerRuntime {
                                     &rescue_ids,
                                     passes_override,
                                     no_empty_stop_sampling,
-                                    rollback,
+                                    None,
                                     overlay_opt,
                                     is_background,
                                 )?;
@@ -1249,31 +1254,24 @@ impl Qwen4PeerRuntime {
                                 let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
                                 if keep_len < res.n_committed
-                                    && !self.mid_spec_rollback_available(slot, keep_len)
+                                    && !self.try_apply_mid_spec_rollback_now(
+                                        slot,
+                                        res.pos0,
+                                        res.prev_ple_ctx,
+                                        &res.verified_block[..keep_len],
+                                        passes_override,
+                                    )?
                                 {
                                     // See the premature-EOS rescue above:
                                     // no rollback is possible for this block,
                                     // so take the plain stop.
                                     break 'gen_loop;
                                 }
-                                let rollback = if keep_len < res.n_committed {
-                                    Some((
-                                        res.pos0,
-                                        res.prev_ple_ctx,
-                                        &res.verified_block[..keep_len],
-                                    ))
-                                } else {
-                                    None
-                                };
-                                let injection_pos = (rollback)
-                                    .map_or(slot.pos, |(base, _, kept)| {
-                                        base.saturating_add(kept.len())
-                                    });
                                 if is_cancelled() {
                                     break 'gen_loop;
                                 }
                                 let charge = rescue_ids.len();
-                                if rescue_ids.len() >= slot.max_ctx.saturating_sub(injection_pos)
+                                if rescue_ids.len() >= slot.max_ctx.saturating_sub(slot.pos)
                                     || charge >= max_tokens.saturating_sub(ps.step_toks)
                                 {
                                     ps.hit_loop_stop = true;
@@ -1286,7 +1284,7 @@ impl Qwen4PeerRuntime {
                                     &rescue_ids,
                                     passes_override,
                                     no_empty_stop_sampling,
-                                    rollback,
+                                    None,
                                     overlay_opt,
                                     is_background,
                                 )?;
@@ -1318,22 +1316,26 @@ impl Qwen4PeerRuntime {
                     if let Some(tir_batch) = mid_tir {
                         let _pause = DecodePauseGuard::pause(self);
                         let keep_len = ti + 1;
-                        let rollback = if allow_mid_tir_rollback
-                            && keep_len < res.n_committed
-                            && self.mid_spec_rollback_available(slot, keep_len)
-                        {
-                            Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                        let need_mid_rb = keep_len < res.n_committed;
+                        let rolled_back = if allow_mid_tir_rollback && need_mid_rb {
+                            self.try_apply_mid_spec_rollback_now(
+                                slot,
+                                res.pos0,
+                                res.prev_ple_ctx,
+                                &res.verified_block[..keep_len],
+                                passes_override,
+                            )?
                         } else {
-                            None
+                            false
                         };
-                        let (marker, tool_out, call_cnt, rb_consumed) = self
+                        let (marker, tool_out, call_cnt, _rb_consumed) = self
                             .execute_qwen4_tir_step(
                                 tir_batch,
                                 slot,
                                 parent_slot_idx,
                                 tok,
                                 false,
-                                rollback,
+                                None,
                                 passes_override,
                                 active_passes,
                                 sampling,
@@ -1352,19 +1354,27 @@ impl Qwen4PeerRuntime {
                             &tool_out,
                             post_tir_think_disabled,
                         );
-                        let injection_pos = (if rb_consumed { None } else { rollback })
-                            .map_or(slot.pos, |(base, _, kept)| base.saturating_add(kept.len()));
+                        let feed_ids: &[u32] = if need_mid_rb && !rolled_back && delta_ids.len() > 1 {
+                            tracing::warn!(
+                                keep_len,
+                                n_committed = res.n_committed,
+                                "mid-spec TIR rollback unavailable on XML/bare boundary; skipping duplicate boundary token"
+                            );
+                            &delta_ids[1..]
+                        } else {
+                            &delta_ids
+                        };
                         if is_cancelled() {
                             break 'gen_loop;
                         }
-                        require_room(injection_pos, delta_ids.len(), slot.max_ctx)?;
+                        require_room(slot.pos, feed_ids.len(), slot.max_ctx)?;
                         ps.history_ids.extend_from_slice(&delta_ids[1..]);
                         next = self.prefill_tir_delta_and_sample(
                             slot,
-                            &delta_ids,
+                            feed_ids,
                             passes_override,
                             sampling,
-                            if rb_consumed { None } else { rollback },
+                            None,
                             overlay_opt,
                             is_background,
                         )?;
@@ -1389,8 +1399,16 @@ impl Qwen4PeerRuntime {
                                 step_toks = ps.step_toks,
                                 "qwen4 loop guard forcing </think> wrap-up (mid-spec)"
                             );
-                            if ti + 1 < res.n_committed
-                                && !self.mid_spec_rollback_available(slot, ti + 1)
+                            let _pause = DecodePauseGuard::pause(self);
+                            let keep_len = ti + 1;
+                            if keep_len < res.n_committed
+                                && !self.try_apply_mid_spec_rollback_now(
+                                    slot,
+                                    res.pos0,
+                                    res.prev_ple_ctx,
+                                    &res.verified_block[..keep_len],
+                                    passes_override,
+                                )?
                             {
                                 // This block (tree/batched spec) cannot be
                                 // rolled back to the guard point, and feeding
@@ -1417,26 +1435,12 @@ impl Qwen4PeerRuntime {
                                 ps.tool_call_buf.clear();
                                 ps.pending_tir_batch.clear();
                             }
-                            let _pause = DecodePauseGuard::pause(self);
                             let close_ids = build_think_close_ids(tok);
-
-                            let keep_len = ti + 1;
-                            let rollback = if keep_len < res.n_committed {
-                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
-                            } else {
-                                None
-                            };
-                            let injection_pos = (if keep_len < res.n_committed {
-                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
-                            } else {
-                                None
-                            })
-                            .map_or(slot.pos, |(base, _, kept)| base.saturating_add(kept.len()));
                             if is_cancelled() {
                                 break 'gen_loop;
                             }
                             let charge = close_ids.len() - 1;
-                            if close_ids.len() >= slot.max_ctx.saturating_sub(injection_pos)
+                            if close_ids.len() >= slot.max_ctx.saturating_sub(slot.pos)
                                 || charge >= max_tokens.saturating_sub(ps.step_toks)
                             {
                                 ps.hit_loop_stop = true;
@@ -1449,7 +1453,7 @@ impl Qwen4PeerRuntime {
                                 &close_ids,
                                 passes_override,
                                 no_empty_stop_sampling,
-                                rollback,
+                                None,
                                 overlay_opt,
                                 is_background,
                             )?;
@@ -1525,28 +1529,9 @@ impl Qwen4PeerRuntime {
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         let final_tps = ps.out_ids.len() as f64 / elapsed;
-        let stateless_vision =
-            prepared.vision.is_some() && slot.session_id.is_none() && slot.vmm_paged;
-        if stateless_vision {
-            // One-shot vision turns embed unique image patch KV that will never get a prefix hit.
-            // Release VMM pages non-blockingly if the executor is free; otherwise mark `last_used_unix = 0`
-            // so the next stateless TTL sweep reclaims the slot immediately without stalling this reply.
-            if let Some(exec) = self.exec.try_lock() {
-                let _ = slot.reset(&exec.stream);
-            }
-            slot.last_used_unix = 0;
-        } else {
-            slot.last_used_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(slot.last_used_unix);
-        }
         {
             use std::sync::atomic::Ordering::Relaxed;
             self.total_completed_turns.fetch_add(1, Relaxed);
-            if let Some(hint) = self.slot_pos_hints.get(telemetry_slot_idx) {
-                hint.store(slot.pos, Relaxed);
-            }
             if ps.out_ids.len() >= 4 && final_tps.is_finite() && final_tps > 0.0 {
                 self.last_decode_tps_x10
                     .store((final_tps * 10.0).round() as u64, Relaxed);
