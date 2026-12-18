@@ -132,7 +132,7 @@ fn check_unauth_loopback_request(
     Ok(())
 }
 
-pub(super) fn require_control_auth(
+pub(crate) fn require_control_auth(
     security_gate: &TirSecurityGate,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,

@@ -34,7 +34,7 @@ use super::{
 pub(super) const MAX_COMPLETION_TOKENS_LIMIT: usize = 131_072;
 const DEFAULT_MAX_COMPLETION_TOKENS: usize = 16_384;
 /// Maximum JSON request body accepted by `/v1/chat/completions` (32 MiB, for full-size Modesty multimodal photos).
-pub(super) const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn resolve_max_tokens(requested: Option<usize>) -> usize {
     requested

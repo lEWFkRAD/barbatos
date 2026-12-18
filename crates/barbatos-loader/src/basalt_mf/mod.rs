@@ -15,8 +15,9 @@ use crate::platform_io::{
 };
 
 use crate::traits::{
-    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
-    PleTableSpec, Qwen4ModelGeometry, TensorSpec, TokenizerAssets, VisionTowerSpec,
+    DeepSeek41ModelGeometry, DenseI8TensorSpec, Dflash2Geometry, DsparkSpec, EngramTableSpec,
+    ExpertBlobDesc, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
+    Qwen4ModelGeometry, TensorSpec, TokenizerAssets, VisionTowerSpec,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -834,10 +835,14 @@ pub struct BasaltContainer {
     sections: BTreeMap<String, SectionEntry>,
     geometry: LoopModelGeometry,
     qwen4_geometry: Option<Qwen4ModelGeometry>,
+    deepseek41_geometry: Option<DeepSeek41ModelGeometry>,
+    engram_table: Option<EngramTableSpec>,
+    dspark_spec: Option<DsparkSpec>,
     dflash2: Option<Dflash2Geometry>,
     tensors: BTreeMap<String, TensorSpec>,
     dense_i8_tensors: BTreeMap<String, DenseI8TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
+    expert_blobs: Vec<Vec<ExpertBlobDesc>>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<Arc<MmapRegion>>,
     ple_ram: Arc<OnceLock<AnonRegion>>,
@@ -973,9 +978,13 @@ impl BasaltContainer {
                     .and_then(|v| v.as_str())
             })
             .unwrap_or("unknown");
-        if arch_str != "inkling2" && arch_str != "qwen4_moe" && arch_str != "qwen4exp" {
+        if arch_str != "inkling2"
+            && arch_str != "qwen4_moe"
+            && arch_str != "qwen4exp"
+            && arch_str != "deepseek41"
+        {
             bail!(
-                "unsupported pack architecture '{arch_str}' (expected 'inkling2', 'qwen4_moe', or 'qwen4exp')"
+                "unsupported pack architecture '{arch_str}' (expected 'inkling2', 'qwen4_moe', 'qwen4exp', or 'deepseek41')"
             );
         }
 
@@ -984,9 +993,103 @@ impl BasaltContainer {
             .and_then(|v| v.as_object())
             .ok_or_else(|| anyhow!("meta missing gguf_kv"))?;
 
-        let (geometry, qwen4_geometry, dflash2, n_layers) = if arch_str == "qwen4_moe"
-            || arch_str == "qwen4exp"
-        {
+        let (
+            geometry,
+            qwen4_geometry,
+            deepseek41_geometry,
+            engram_table,
+            dspark_spec,
+            dflash2,
+            n_layers,
+        ) = if arch_str == "deepseek41" {
+            let engram = crate::dsv41::parse_engram(&meta, kv, &sections)?;
+            let dg = crate::dsv41::parse_geometry(&meta, kv, &engram)?;
+            let n_layers = dg.n_layers;
+            let n_vocab = dg.n_vocab;
+            let swa_pattern: Vec<bool> = dg.compress_ratios.iter().map(|&r| r == 0).collect();
+            let (visits, num_full_visits, num_swa_visits) =
+                LoopModelGeometry::build_visits(n_layers, n_layers, n_layers, 1, &swa_pattern);
+            let compat_geom = LoopModelGeometry {
+                arch: ModelArch::DeepSeek41,
+                model_name: dg.model_name.clone(),
+                n_layers,
+                n_embd: dg.n_embd,
+                n_vocab,
+                unpadded_vocab: n_vocab,
+                n_head: dg.n_head,
+                n_head_kv: dg.n_head_kv,
+                head_dim: dg.head_dim,
+                sliding_window: dg.sliding_window,
+                swa_pattern,
+                rel_len: 0,
+                rel_extent: 0,
+                conv_len: 0,
+                attn_res_block_size: 0,
+                qk_clip: 0.0,
+                rel_clip: 0.0,
+                log_floor: 0.0,
+                log_alpha: 0.0,
+                rms_eps: dg.rms_eps,
+                n_expert: dg.n_expert,
+                n_expert_used: dg.n_expert_used,
+                n_ff_exp: dg.n_ff_exp,
+                expert_scale: dg.routed_scaling_factor,
+                gate_softcap: dg.swiglu_limit,
+                up_softcap: dg.swiglu_limit,
+                logit_softcap: 0.0,
+                loop_start: n_layers,
+                loop_end: n_layers,
+                loop_passes: 1,
+                gate_rank: 0,
+                context_length: dg.context_length,
+                image_token_id: kv
+                    .get("deepseek41.image_token_id")
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32),
+                visits,
+                num_full_visits,
+                num_swa_visits,
+            };
+            let dspark = if meta.get("dspark").is_some() {
+                let layout_text = if meta
+                    .get("dspark")
+                    .and_then(|d| d.get("nvfp4"))
+                    .is_some()
+                {
+                    let layout_name = meta
+                        .get("dspark")
+                        .and_then(|d| d.get("nvfp4"))
+                        .and_then(|n| n.get("layout"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("dspark/experts.layout");
+                    let layout_sec = sections.get(layout_name).ok_or_else(|| {
+                        anyhow!(
+                            "meta.dspark.nvfp4 references missing layout section '{layout_name}'"
+                        )
+                    })?;
+                    let buf = read_section_verified_file(
+                        &file,
+                        layout_sec,
+                        MAX_METADATA_SECTION_BYTES,
+                    )?;
+                    Some(String::from_utf8(buf).context("decoding dspark/experts.layout")?)
+                } else {
+                    None
+                };
+                crate::dsv41::parse_dspark(&meta, &sections, layout_text.as_deref())?
+            } else {
+                None
+            };
+            (
+                compat_geom,
+                None,
+                Some(dg),
+                Some(engram),
+                dspark,
+                None,
+                n_layers,
+            )
+        } else if arch_str == "qwen4_moe" || arch_str == "qwen4exp" {
             let is_exp = arch_str == "qwen4exp";
             let pfx = if is_exp { "qwen4exp" } else { "qwen4_moe" };
             let get_qu = |suffix: &str| -> Result<usize> {
@@ -1387,7 +1490,7 @@ impl BasaltContainer {
                 num_full_visits: fv,
                 num_swa_visits: sv,
             };
-            (compat_geom, Some(qg), None, n_layers)
+            (compat_geom, Some(qg), None, None, None, None, n_layers)
         } else {
             let get_u = |suffix: &str| -> Result<usize> {
                 let key = format!("inkling2.{suffix}");
@@ -1527,7 +1630,7 @@ impl BasaltContainer {
             } else {
                 None
             };
-            (geometry, None, dflash2, n_layers)
+            (geometry, None, None, None, None, dflash2, n_layers)
         };
 
         // Parse meta.tensors with strict section bounds & checked arithmetic
@@ -1670,57 +1773,70 @@ impl BasaltContainer {
         let layout_buf = read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
         let layout_str = String::from_utf8(layout_buf).context("decoding experts.layout")?;
         let n_expert_u64 = geometry.n_expert as u64;
-        let mut experts = vec![None; n_layers];
-        for line in layout_str.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() < 5 {
-                bail!("malformed experts.layout line: '{t}'");
-            }
-            let layer: usize = parts[0].parse()?;
-            let gu_type: i32 = parts[1].parse()?;
-            let d_type: i32 = parts[2].parse()?;
-            let section_offset: u64 = parts[3].parse()?;
-            let blob_bytes: u64 = parts[4].parse()?;
-            if layer >= n_layers {
-                bail!("experts.layout layer {layer} out of range");
-            }
-            if experts[layer].is_some() {
-                bail!("duplicate layer {layer} in experts.layout");
-            }
-            let layer_bytes = n_expert_u64
-                .checked_mul(blob_bytes)
-                .ok_or_else(|| anyhow!("experts.layout layer {layer} byte span overflow"))?;
-            let sec_end = section_offset
-                .checked_add(layer_bytes)
-                .ok_or_else(|| anyhow!("experts.layout layer {layer} section end overflow"))?;
-            if sec_end > exp_sec.bytes {
-                bail!(
-                    "experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'experts' section size {}",
-                    exp_sec.bytes
-                );
-            }
-            let file_offset = exp_sec
-                .offset
-                .checked_add(section_offset)
-                .ok_or_else(|| anyhow!("experts.layout layer {layer} file_offset overflow"))?;
-            experts[layer] = Some(ExpertLayerSpec {
-                layer,
-                gu_type,
-                d_type,
-                section_offset,
-                file_offset,
-                blob_bytes,
-            });
-        }
-        let experts: Vec<ExpertLayerSpec> = experts
-            .into_iter()
-            .enumerate()
-            .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
-            .collect::<Result<_>>()?;
+        let (experts, expert_blobs): (Vec<ExpertLayerSpec>, Vec<Vec<ExpertBlobDesc>>) =
+            if let Some(dg) = &deepseek41_geometry {
+                crate::dsv41::parse_experts_layout(&meta, &layout_str, exp_sec, dg)?
+            } else {
+                let mut experts = vec![None; n_layers];
+                for line in layout_str.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    let parts: Vec<&str> = t.split_whitespace().collect();
+                    if parts.len() < 5 {
+                        bail!("malformed experts.layout line: '{t}'");
+                    }
+                    let layer: usize = parts[0].parse()?;
+                    let gu_type: i32 = parts[1].parse()?;
+                    let d_type: i32 = parts[2].parse()?;
+                    let section_offset: u64 = parts[3].parse()?;
+                    let blob_bytes: u64 = parts[4].parse()?;
+                    let up_type: i32 = if parts.len() >= 6 {
+                        parts[5].parse()?
+                    } else {
+                        gu_type
+                    };
+                    if layer >= n_layers {
+                        bail!("experts.layout layer {layer} out of range");
+                    }
+                    if experts[layer].is_some() {
+                        bail!("duplicate layer {layer} in experts.layout");
+                    }
+                    let layer_bytes = n_expert_u64
+                        .checked_mul(blob_bytes)
+                        .ok_or_else(|| anyhow!("experts.layout layer {layer} byte span overflow"))?;
+                    let sec_end = section_offset
+                        .checked_add(layer_bytes)
+                        .ok_or_else(|| anyhow!("experts.layout layer {layer} section end overflow"))?;
+                    if sec_end > exp_sec.bytes {
+                        bail!(
+                            "experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'experts' section size {}",
+                            exp_sec.bytes
+                        );
+                    }
+                    let file_offset = exp_sec
+                        .offset
+                        .checked_add(section_offset)
+                        .ok_or_else(|| anyhow!("experts.layout layer {layer} file_offset overflow"))?;
+                    experts[layer] = Some(ExpertLayerSpec {
+                        layer,
+                        gu_type,
+                        d_type,
+                        up_type,
+                        per_expert: false,
+                        section_offset,
+                        file_offset,
+                        blob_bytes,
+                    });
+                }
+                let experts: Vec<ExpertLayerSpec> = experts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
+                    .collect::<Result<_>>()?;
+                (experts, Vec::new())
+            };
 
         let rsi_patch_tag = meta
             .pointer("/rsi_patch/tag")
@@ -1772,10 +1888,14 @@ impl BasaltContainer {
             sections,
             geometry,
             qwen4_geometry,
+            deepseek41_geometry,
+            engram_table,
+            dspark_spec,
             dflash2,
             tensors,
             dense_i8_tensors,
             experts,
+            expert_blobs,
             rsi_patch_tag,
             ple_mmap,
             ple_ram,
@@ -2042,6 +2162,26 @@ impl BasaltContainer {
         self.tensors.len()
     }
 
+    /// DeepSeek-V4.1 geometry when the pack is `arch = "deepseek41"`.
+    pub fn deepseek41_geometry(&self) -> Option<&DeepSeek41ModelGeometry> {
+        self.deepseek41_geometry.as_ref()
+    }
+
+    /// Engram table spec when the pack carries an `engram` section.
+    pub fn engram_table(&self) -> Option<&EngramTableSpec> {
+        self.engram_table.as_ref()
+    }
+
+    /// Optional DSpark drafter spec.
+    pub fn dspark_section(&self) -> Option<&DsparkSpec> {
+        self.dspark_spec.as_ref()
+    }
+
+    /// Per-expert descriptor for `experts.layout` v5/v7/v8 packs.
+    pub fn expert_descriptor(&self, layer: usize, expert: usize) -> Option<&ExpertBlobDesc> {
+        self.expert_blobs.get(layer).and_then(|row| row.get(expert))
+    }
+
     /// Vision tower spec when the pack enumerates a `vision/mmproj` tower.
     pub fn vision_tower(&self) -> Option<&VisionTowerSpec> {
         self.vision.as_ref()
@@ -2280,6 +2420,18 @@ impl ModelPack for BasaltContainer {
         self.qwen4_geometry.as_ref()
     }
 
+    fn deepseek41_geometry(&self) -> Option<&DeepSeek41ModelGeometry> {
+        self.deepseek41_geometry.as_ref()
+    }
+
+    fn engram_table(&self) -> Option<&EngramTableSpec> {
+        self.engram_table.as_ref()
+    }
+
+    fn dspark_section(&self) -> Option<&DsparkSpec> {
+        self.dspark_spec.as_ref()
+    }
+
     fn vision_tower(&self) -> Option<&VisionTowerSpec> {
         self.vision.as_ref()
     }
@@ -2294,6 +2446,10 @@ impl ModelPack for BasaltContainer {
 
     fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
         self.experts.get(layer)
+    }
+
+    fn expert_descriptor(&self, layer: usize, expert: usize) -> Option<&ExpertBlobDesc> {
+        self.expert_blobs.get(layer).and_then(|row| row.get(expert))
     }
 
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
@@ -2312,6 +2468,27 @@ impl ModelPack for BasaltContainer {
     }
 
     fn read_expert_blob_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()> {
+        if let Some(desc) = self.expert_blobs.get(layer).and_then(|row| row.get(expert)) {
+            if dst.len() as u64 != desc.blob_bytes {
+                bail!(
+                    "expert ({layer},{expert}) buffer size {} != expected {}",
+                    dst.len(),
+                    desc.blob_bytes
+                );
+            }
+            let end = desc
+                .file_offset
+                .checked_add(desc.blob_bytes)
+                .ok_or_else(|| anyhow!("expert ({layer},{expert}) end offset overflow"))?;
+            if end > self.file_bytes {
+                bail!(
+                    "expert ({layer},{expert}) range {}..{end} exceeds container size {}",
+                    desc.file_offset,
+                    self.file_bytes
+                );
+            }
+            return self.read_exact_at(desc.file_offset, dst);
+        }
         let spec = self
             .experts
             .get(layer)
@@ -2531,6 +2708,43 @@ impl ModelPack for BasaltContainer {
             }
         } else {
             decode_slice(row_ids, dst_f32)?;
+        }
+        Ok(())
+    }
+
+    fn read_engram_rows_raw(&self, row_ids: &[u64], dst: &mut [u8]) -> Result<()> {
+        let engram = self
+            .engram_table
+            .as_ref()
+            .ok_or_else(|| anyhow!("pack has no Engram table"))?;
+        let row_bytes = engram.row_bytes as usize;
+        if row_bytes == 0 {
+            bail!("Engram row_bytes is zero");
+        }
+        let expected = row_ids
+            .len()
+            .checked_mul(row_bytes)
+            .ok_or_else(|| anyhow!("Engram destination size overflow"))?;
+        if dst.len() != expected {
+            bail!(
+                "Engram dst len {} != {} rows * {row_bytes} bytes",
+                dst.len(),
+                row_ids.len()
+            );
+        }
+        let total_rows = engram.total_rows();
+        for (i, &rid) in row_ids.iter().enumerate() {
+            if rid >= total_rows {
+                bail!("Engram row id {rid} out of range (total rows {total_rows})");
+            }
+            let off = engram
+                .file_offset
+                .checked_add(
+                    rid.checked_mul(row_bytes as u64)
+                        .ok_or_else(|| anyhow!("Engram row offset overflow"))?,
+                )
+                .ok_or_else(|| anyhow!("Engram file offset overflow"))?;
+            self.read_exact_at(off, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
         }
         Ok(())
     }
