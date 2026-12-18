@@ -66,7 +66,10 @@ impl RsiGeometry {
     };
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.num_layers > 0 && self.num_layers <= 256, "invalid num_layers");
+        ensure!(
+            self.num_layers > 0 && self.num_layers <= 256,
+            "invalid num_layers"
+        );
         ensure!(
             self.experts_per_layer > 0 && self.experts_per_layer <= 1024,
             "invalid experts_per_layer"
@@ -202,7 +205,11 @@ pub fn unpack_expert_for_geometry(
     match fmt {
         ExpertFormat::Nvfp4 => {
             let exp = geom.nvfp4_expert_blob_bytes();
-            ensure!(blob.len() == exp, "NVFP4 blob expected {exp} bytes, got {}", blob.len());
+            ensure!(
+                blob.len() == exp,
+                "NVFP4 blob expected {exp} bytes, got {}",
+                blob.len()
+            );
             let m = geom.nvfp4_matrix_bytes();
             let tail = &blob[3 * m..];
             let s_g = f32::from_le_bytes(tail[0..4].try_into().unwrap());
@@ -216,7 +223,11 @@ pub fn unpack_expert_for_geometry(
         }
         ExpertFormat::Q8_0 => {
             let exp = geom.q8_0_expert_blob_bytes();
-            ensure!(blob.len() == exp, "Q8_0 blob expected {exp} bytes, got {}", blob.len());
+            ensure!(
+                blob.len() == exp,
+                "Q8_0 blob expected {exp} bytes, got {}",
+                blob.len()
+            );
             let m = geom.q8_0_matrix_bytes();
             Ok((
                 dequantize_q8_0(&blob[0..m], m_elems),
@@ -226,7 +237,11 @@ pub fn unpack_expert_for_geometry(
         }
         ExpertFormat::F32 => {
             let exp = geom.f32_expert_blob_bytes();
-            ensure!(blob.len() == exp, "F32 blob expected {exp} bytes, got {}", blob.len());
+            ensure!(
+                blob.len() == exp,
+                "F32 blob expected {exp} bytes, got {}",
+                blob.len()
+            );
             let mut vals = vec![0.0f32; 3 * m_elems];
             for (dst, ch) in vals.iter_mut().zip(blob.as_chunks::<4>().0) {
                 *dst = f32::from_le_bytes(*ch);
@@ -241,7 +256,11 @@ pub fn unpack_expert_for_geometry(
 }
 
 /// Validate quantized scales for any geometry NVFP4/Q8_0 blob before GPU upload.
-pub fn validate_blob_for_geometry(geom: &RsiGeometry, fmt: ExpertFormat, blob: &[u8]) -> Result<()> {
+pub fn validate_blob_for_geometry(
+    geom: &RsiGeometry,
+    fmt: ExpertFormat,
+    blob: &[u8],
+) -> Result<()> {
     let expected = geom.expected_blob_bytes(fmt);
     ensure!(
         blob.len() == expected,
@@ -456,15 +475,24 @@ impl DynamicDeltaBundle {
         let tag_len = read_u32_le(r)? as usize;
         let meta_len = read_u32_le(r)? as usize;
         let num_patches = read_u32_le(r)? as usize;
-        ensure!(tag_len > 0 && tag_len <= 4096, "invalid BARBRSI2 tag_len {tag_len}");
+        ensure!(
+            tag_len > 0 && tag_len <= 4096,
+            "invalid BARBRSI2 tag_len {tag_len}"
+        );
         ensure!(meta_len <= 16 * 1024 * 1024, "BARBRSI2 meta_len too large");
         let max_patches = (geometry.num_layers as usize) * (geometry.experts_per_layer as usize);
-        ensure!(num_patches <= max_patches, "num_patches {num_patches} exceeds {max_patches}");
+        ensure!(
+            num_patches <= max_patches,
+            "num_patches {num_patches} exceeds {max_patches}"
+        );
 
         let mut tag_buf = vec![0u8; tag_len];
         r.read_exact(&mut tag_buf)?;
         let tag = String::from_utf8(tag_buf).context("BARBRSI2 tag is not valid UTF-8")?;
-        ensure!(!tag.trim().is_empty() && tag != "base", "invalid BARBRSI2 tag '{tag}'");
+        ensure!(
+            !tag.trim().is_empty() && tag != "base",
+            "invalid BARBRSI2 tag '{tag}'"
+        );
 
         let metadata = if meta_len > 0 {
             let mut meta_buf = vec![0u8; meta_len];
@@ -484,14 +512,19 @@ impl DynamicDeltaBundle {
             r.read_exact(&mut fmt_res)?;
             let format = ExpertFormat::from_code(fmt_res[0])?;
             let byte_len = read_u64_le(r)?;
-            ensure!(layer < geometry.num_layers, "patch {idx} layer {layer} out of range");
+            ensure!(
+                layer < geometry.num_layers,
+                "patch {idx} layer {layer} out of range"
+            );
             ensure!(
                 expert < geometry.experts_per_layer,
                 "patch {idx} expert {expert} out of range"
             );
             let target_q = geometry.target_format_for_layer(layer as usize)?;
             if format != ExpertFormat::F32 && format != target_q {
-                bail!("patch {idx} format {format:?} incompatible with layer {layer} ({target_q:?})");
+                bail!(
+                    "patch {idx} format {format:?} incompatible with layer {layer} ({target_q:?})"
+                );
             }
             if !seen.insert((layer, expert)) {
                 bail!("duplicate patch (L{layer}, E{expert})");
@@ -503,12 +536,18 @@ impl DynamicDeltaBundle {
                     "patch {idx} byte_len {byte_len} != expected {exp}"
                 );
             } else {
-                ensure!(byte_len > 0 && byte_len <= 64 * 1024 * 1024, "invalid mock byte_len");
+                ensure!(
+                    byte_len > 0 && byte_len <= 64 * 1024 * 1024,
+                    "invalid mock byte_len"
+                );
             }
             total_bytes = total_bytes
                 .checked_add(byte_len)
                 .ok_or_else(|| anyhow!("total payload bytes overflow"))?;
-            ensure!(total_bytes <= MAX_BUNDLE_TOTAL_BYTES, "bundle exceeds 2 GiB cap");
+            ensure!(
+                total_bytes <= MAX_BUNDLE_TOTAL_BYTES,
+                "bundle exceeds 2 GiB cap"
+            );
             let mut data = vec![0u8; byte_len as usize];
             r.read_exact(&mut data)?;
             patches.push(ExpertPatch {
@@ -737,11 +776,16 @@ impl DynamicOverlayRegistry {
             self.geometry
         );
         let prequant = bundle.into_prequantized()?;
-        self.mount_prequantized_inner(prequant, true, |patch| {
-            let mut buf = DeviceBuf::alloc(patch.data.len())?;
-            buf.copy_from_host_async(&patch.data, stream)?;
-            Ok(UploadedExpert::from_device_buf(buf))
-        }, Some(stream))
+        self.mount_prequantized_inner(
+            prequant,
+            true,
+            |patch| {
+                let mut buf = DeviceBuf::alloc(patch.data.len())?;
+                buf.copy_from_host_async(&patch.data, stream)?;
+                Ok(UploadedExpert::from_device_buf(buf))
+            },
+            Some(stream),
+        )
     }
 
     /// Host-side / custom-uploader mount for unit tests without GPU allocations.
@@ -785,7 +829,8 @@ impl DynamicOverlayRegistry {
 
         let mut ptrs = self.base_ptrs.clone();
         let mut patched_experts = Vec::with_capacity(bundle.patches.len());
-        let mut allocations: Vec<Box<dyn ExpertAllocation>> = Vec::with_capacity(bundle.patches.len());
+        let mut allocations: Vec<Box<dyn ExpertAllocation>> =
+            Vec::with_capacity(bundle.patches.len());
         let mut vram_bytes = 0usize;
 
         for p in &bundle.patches {
@@ -797,7 +842,8 @@ impl DynamicOverlayRegistry {
         }
 
         let layer_ptr_bufs = if upload_ptr_tables {
-            let st = stream.ok_or_else(|| anyhow!("GPU stream required for pointer table upload"))?;
+            let st =
+                stream.ok_or_else(|| anyhow!("GPU stream required for pointer table upload"))?;
             let mut bufs = Vec::with_capacity(self.geometry.num_layers as usize);
             for row in &ptrs {
                 let bytes: &[u8] = unsafe {
@@ -894,15 +940,26 @@ impl DynamicOverlayRegistry {
         ensure!(!h.is_empty(), "pin holder must be non-empty");
         let _guard = self.write_lock.lock();
         let snap = self.table.read();
-        ensure!(snap.overlays.iter().any(|o| o.id == id), "unknown overlay id {}", id.0);
-        self.pins.lock().entry(id).or_default().insert(h.to_string());
+        ensure!(
+            snap.overlays.iter().any(|o| o.id == id),
+            "unknown overlay id {}",
+            id.0
+        );
+        self.pins
+            .lock()
+            .entry(id)
+            .or_default()
+            .insert(h.to_string());
         Ok(())
     }
 
     pub fn unpin(&self, id: OverlayId, holder: &str) -> bool {
         let _guard = self.write_lock.lock();
         let mut pins = self.pins.lock();
-        let removed = pins.get_mut(&id).map(|s| s.remove(holder.trim())).unwrap_or(false);
+        let removed = pins
+            .get_mut(&id)
+            .map(|s| s.remove(holder.trim()))
+            .unwrap_or(false);
         if pins.get(&id).is_some_and(HashSet::is_empty) {
             pins.remove(&id);
         }
@@ -910,7 +967,10 @@ impl DynamicOverlayRegistry {
     }
 
     pub fn unload(&self, id: OverlayId) -> Result<bool> {
-        ensure!(id != BASE_OVERLAY_ID, "cannot unload immutable base overlay");
+        ensure!(
+            id != BASE_OVERLAY_ID,
+            "cannot unload immutable base overlay"
+        );
         let _guard = self.write_lock.lock();
         if let Some(holders) = self.pins.lock().get(&id) {
             if !holders.is_empty() {
@@ -1035,10 +1095,17 @@ mod tests {
         let bundle = DynamicDeltaBundle::new(
             g,
             "cand-1",
-            vec![ExpertPatch::new(10, 200, ExpertFormat::Nvfp4, vec![1, 2, 3, 4])],
+            vec![ExpertPatch::new(
+                10,
+                200,
+                ExpertFormat::Nvfp4,
+                vec![1, 2, 3, 4],
+            )],
         );
         let info = reg
-            .mount_mock(bundle, |_p| Ok(UploadedExpert::from_mock(0xDEAD_BEEF, 4, ())))
+            .mount_mock(bundle, |_p| {
+                Ok(UploadedExpert::from_mock(0xDEAD_BEEF, 4, ()))
+            })
             .unwrap();
         assert_eq!(info.tag, "cand-1");
 
@@ -1046,11 +1113,17 @@ mod tests {
         let shadow = reg.resolve_overlay(Some("cand-1")).unwrap();
         assert_eq!(shadow.expert_ptr(10, 200), Some(0xDEAD_BEEF));
         assert_ne!(shadow.uid(), 0);
-        assert_ne!(reg.resolve_overlay(None).unwrap().expert_ptr(10, 200), Some(0xDEAD_BEEF));
+        assert_ne!(
+            reg.resolve_overlay(None).unwrap().expert_ptr(10, 200),
+            Some(0xDEAD_BEEF)
+        );
 
         // Promote swaps default atomically; pin protects unload
         reg.promote(info.id).unwrap();
-        assert_eq!(reg.resolve_overlay(None).unwrap().expert_ptr(10, 200), Some(0xDEAD_BEEF));
+        assert_eq!(
+            reg.resolve_overlay(None).unwrap().expert_ptr(10, 200),
+            Some(0xDEAD_BEEF)
+        );
         reg.pin(info.id, "eval-job").unwrap();
         assert!(reg.unload(info.id).is_err());
         assert!(reg.unpin(info.id, "eval-job"));

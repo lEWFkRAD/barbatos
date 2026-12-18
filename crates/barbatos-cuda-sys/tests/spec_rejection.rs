@@ -18,12 +18,16 @@ fn u16_as_bytes(s: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
 }
 fn bytes_to_i32(b: &[u8]) -> Vec<i32> {
-    b.as_chunks::<4>().0.iter()
+    b.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
 fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>().0.iter()
+    b.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -97,7 +101,10 @@ fn spec_reject_and_select_sampled_invalid_shape_errors() {
             stream.raw(),
         )
     };
-    assert_ne!(rc3, 0, "expected error on total_rows=72 > kSplitMaxRows(64)");
+    assert_ne!(
+        rc3, 0,
+        "expected error on total_rows=72 > kSplitMaxRows(64)"
+    );
 }
 
 #[test]
@@ -144,28 +151,37 @@ fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
     let mut d_conf = DeviceBuf::alloc(BATCH * N_DRAFTS * 4).unwrap();
     let mut d_qids = DeviceBuf::alloc(BATCH * N_DRAFTS * TOPK * 4).unwrap();
     let mut d_qprobs = DeviceBuf::alloc(BATCH * N_DRAFTS * TOPK * 4).unwrap();
-    let mut d_params = DeviceBuf::alloc(BATCH * std::mem::size_of::<BarbatosTopKpParams>()).unwrap();
+    let mut d_params =
+        DeviceBuf::alloc(BATCH * std::mem::size_of::<BarbatosTopKpParams>()).unwrap();
 
-    d_meta.copy_from_host_async(i32_as_bytes(&meta_h), &stream).unwrap();
-    d_cand.copy_from_host_async(i32_as_bytes(&cand_h), &stream).unwrap();
-    d_tail.copy_from_host_async(f32_as_bytes(&tail_h), &stream).unwrap();
-    d_g.copy_from_host_async(f32_as_bytes(&g_h), &stream).unwrap();
-    d_pred.copy_from_host_async(u16_as_bytes(&pred_h), &stream).unwrap();
-    d_succ.copy_from_host_async(u16_as_bytes(&succ_h), &stream).unwrap();
+    d_meta
+        .copy_from_host_async(i32_as_bytes(&meta_h), &stream)
+        .unwrap();
+    d_cand
+        .copy_from_host_async(i32_as_bytes(&cand_h), &stream)
+        .unwrap();
+    d_tail
+        .copy_from_host_async(f32_as_bytes(&tail_h), &stream)
+        .unwrap();
+    d_g.copy_from_host_async(f32_as_bytes(&g_h), &stream)
+        .unwrap();
+    d_pred
+        .copy_from_host_async(u16_as_bytes(&pred_h), &stream)
+        .unwrap();
+    d_succ
+        .copy_from_host_async(u16_as_bytes(&succ_h), &stream)
+        .unwrap();
 
     // 1. Greedy parity: inv_temp == 0.0 must match barbatos_qdf2_select_batch bit-identically.
-    let greedy_params = [
-        BarbatosTopKpParams {
-            inv_temp: 0.0,
-            min_p: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: 1,
-            per_row: 1,
-            pad: 0,
-        };
-        BATCH
-    ];
+    let greedy_params = [BarbatosTopKpParams {
+        inv_temp: 0.0,
+        min_p: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 1,
+        per_row: 1,
+        pad: 0,
+    }; BATCH];
     let gp_bytes = unsafe {
         std::slice::from_raw_parts(
             greedy_params.as_ptr() as *const u8,
@@ -216,9 +232,13 @@ fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
     let mut b_ids = vec![0u8; BATCH * N_DRAFTS * 4];
     let mut b_conf_ref = vec![0u8; BATCH * N_DRAFTS * 4];
     let mut b_conf = vec![0u8; BATCH * N_DRAFTS * 4];
-    d_ids_ref.copy_to_host_async(&mut b_ids_ref, &stream).unwrap();
+    d_ids_ref
+        .copy_to_host_async(&mut b_ids_ref, &stream)
+        .unwrap();
     d_ids.copy_to_host_async(&mut b_ids, &stream).unwrap();
-    d_conf_ref.copy_to_host_async(&mut b_conf_ref, &stream).unwrap();
+    d_conf_ref
+        .copy_to_host_async(&mut b_conf_ref, &stream)
+        .unwrap();
     d_conf.copy_to_host_async(&mut b_conf, &stream).unwrap();
     stream.sync().unwrap();
     assert_eq!(bytes_to_i32(&b_ids), bytes_to_i32(&b_ids_ref));
@@ -276,9 +296,13 @@ fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
     .unwrap();
     let mut b_qids_ref = vec![0u8; BATCH * N_DRAFTS * TOPK * 4];
     let mut b_qprobs_ref = vec![0u8; BATCH * N_DRAFTS * TOPK * 4];
-    d_ids_ref.copy_to_host_async(&mut b_ids_ref, &stream).unwrap();
+    d_ids_ref
+        .copy_to_host_async(&mut b_ids_ref, &stream)
+        .unwrap();
     d_qids.copy_to_host_async(&mut b_qids_ref, &stream).unwrap();
-    d_qprobs.copy_to_host_async(&mut b_qprobs_ref, &stream).unwrap();
+    d_qprobs
+        .copy_to_host_async(&mut b_qprobs_ref, &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     let eager_ids = bytes_to_i32(&b_ids_ref);
@@ -322,7 +346,9 @@ fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
     let mut b_qprobs_g = vec![0u8; BATCH * N_DRAFTS * TOPK * 4];
     d_ids.copy_to_host_async(&mut b_ids, &stream).unwrap();
     d_qids.copy_to_host_async(&mut b_qids_g, &stream).unwrap();
-    d_qprobs.copy_to_host_async(&mut b_qprobs_g, &stream).unwrap();
+    d_qprobs
+        .copy_to_host_async(&mut b_qprobs_g, &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     assert_eq!(bytes_to_i32(&b_ids), eager_ids);
@@ -400,11 +426,21 @@ fn spec_reject_verify_small_and_split_vocab_and_graph_replay() {
         let mut d_out_toks = DeviceBuf::alloc(BATCH * K_STEPS * 4).unwrap();
         let mut d_keep = DeviceBuf::alloc(BATCH * 4).unwrap();
 
-        d_logits.copy_from_host_async(f32_as_bytes(&logits), &stream).unwrap();
-        d_dids.copy_from_host_async(i32_as_bytes(&draft_ids), &stream).unwrap();
-        d_qids.copy_from_host_async(i32_as_bytes(&q_ids), &stream).unwrap();
-        d_qprobs.copy_from_host_async(f32_as_bytes(&q_probs), &stream).unwrap();
-        d_valid.copy_from_host_async(i32_as_bytes(&valid_drafts), &stream).unwrap();
+        d_logits
+            .copy_from_host_async(f32_as_bytes(&logits), &stream)
+            .unwrap();
+        d_dids
+            .copy_from_host_async(i32_as_bytes(&draft_ids), &stream)
+            .unwrap();
+        d_qids
+            .copy_from_host_async(i32_as_bytes(&q_ids), &stream)
+            .unwrap();
+        d_qprobs
+            .copy_from_host_async(f32_as_bytes(&q_probs), &stream)
+            .unwrap();
+        d_valid
+            .copy_from_host_async(i32_as_bytes(&valid_drafts), &stream)
+            .unwrap();
         let p_bytes = unsafe {
             std::slice::from_raw_parts(
                 params.as_ptr() as *const u8,
@@ -433,14 +469,21 @@ fn spec_reject_verify_small_and_split_vocab_and_graph_replay() {
 
         let mut b_toks_eager = vec![0u8; BATCH * K_STEPS * 4];
         let mut b_keep_eager = vec![0u8; BATCH * 4];
-        d_out_toks.copy_to_host_async(&mut b_toks_eager, &stream).unwrap();
-        d_keep.copy_to_host_async(&mut b_keep_eager, &stream).unwrap();
+        d_out_toks
+            .copy_to_host_async(&mut b_toks_eager, &stream)
+            .unwrap();
+        d_keep
+            .copy_to_host_async(&mut b_keep_eager, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let toks_eager = bytes_to_i32(&b_toks_eager);
         let keep_eager = bytes_to_i32(&b_keep_eager);
         // Lane 0 (greedy, valid_drafts=2): commits 3 (anchor + 5 + 6), emits [5, 6, 7] (bonus 7!)
-        assert_eq!(keep_eager[0], 3, "vocab={vocab} greedy valid_drafts=2 keep_len");
+        assert_eq!(
+            keep_eager[0], 3,
+            "vocab={vocab} greedy valid_drafts=2 keep_len"
+        );
         assert_eq!(&toks_eager[0..3], &[5, 6, 7]);
         assert!((1..=K_STEPS as i32).contains(&keep_eager[1]));
 
@@ -467,8 +510,12 @@ fn spec_reject_verify_small_and_split_vocab_and_graph_replay() {
         graph.launch(&stream).unwrap();
         let mut b_toks_graph = vec![0u8; BATCH * K_STEPS * 4];
         let mut b_keep_graph = vec![0u8; BATCH * 4];
-        d_out_toks.copy_to_host_async(&mut b_toks_graph, &stream).unwrap();
-        d_keep.copy_to_host_async(&mut b_keep_graph, &stream).unwrap();
+        d_out_toks
+            .copy_to_host_async(&mut b_toks_graph, &stream)
+            .unwrap();
+        d_keep
+            .copy_to_host_async(&mut b_keep_graph, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         assert_eq!(bytes_to_i32(&b_keep_graph), keep_eager);

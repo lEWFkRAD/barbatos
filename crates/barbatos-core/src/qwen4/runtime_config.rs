@@ -17,9 +17,7 @@ use super::graphs::{
     max_batch_graph_cache_for, parse_max_batch_graphs_env,
     QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT, QWEN4_SNAP_ALLOC_MIN_FREE_MIB_DEFAULT,
 };
-use super::prefix_pool::{
-    parse_prefix_pool_max, QWEN4_PREFIX_POOL_MIN_FREE_MIB_DEFAULT,
-};
+use super::prefix_pool::{parse_prefix_pool_max, QWEN4_PREFIX_POOL_MIN_FREE_MIB_DEFAULT};
 use super::{
     parse_tree_spec_mode, parse_tree_spec_nodes, qwen4_max_batch_decode_for, qwen4_max_slots_for,
     spec_lane_cap, TreeSpecMode, QWEN4_BATCH_SPEC_MAX_K, QWEN4_MAX_BATCH_DECODE_64,
@@ -75,10 +73,8 @@ fn parse_default_true_0_false(raw: Option<&str>) -> bool {
 /// Default-true toggle disabled by `"0"`, `"false"`, or `"off"` (untrimmed).
 #[inline]
 pub(crate) fn parse_default_true_0_false_off(raw: Option<&str>) -> bool {
-    raw.map(|v| {
-        v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off")
-    })
-    .unwrap_or(true)
+    raw.map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(true)
 }
 
 /// Default-true toggle disabled by trimmed `"0"`, `"false"`, or `"off"`.
@@ -103,10 +99,7 @@ pub(crate) fn parse_default_false_trimmed_1_true_on(raw: Option<&str>) -> bool {
 
 #[inline]
 pub(crate) fn parse_gdn_fuse_conv(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(str::trim),
-        Some("0" | "false" | "FALSE" | "False")
-    )
+    !matches!(raw.map(str::trim), Some("0" | "false" | "FALSE" | "False"))
 }
 
 #[inline]
@@ -413,8 +406,7 @@ impl Qwen4RuntimeConfig {
         let verify_head32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_HEAD32").as_deref());
         let verify_gemm32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref());
         let verify_bf16_32 = is_eq_one(get("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref());
-        let gdn_state_fp16 =
-            on_linux && is_eq_one(get("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref());
+        let gdn_state_fp16 = on_linux && is_eq_one(get("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref());
         let nvfp4_dense = on_linux && is_eq_one(get("BARBATOS_QWEN4_NVFP4_DENSE").as_deref());
         let nvfp4_lm_head = on_linux && is_eq_one(get("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref());
         let gdn_fuse_conv = parse_gdn_fuse_conv(get("BARBATOS_QWEN4_GDN_FUSE_CONV").as_deref());
@@ -435,8 +427,8 @@ impl Qwen4RuntimeConfig {
         let batch_prof = is_eq_one(get("BARBATOS_QWEN4_BATCH_PROF").as_deref());
         let graph_probe = is_eq_one(get("BARBATOS_QWEN4_GRAPH_PROBE").as_deref());
         let prewarm_graphs = is_eq_one(get("BARBATOS_QWEN4_PREWARM_GRAPHS").as_deref());
-        let graph_piggyback =
-            on_linux && parse_default_true_0_false(get("BARBATOS_QWEN4_GRAPH_PIGGYBACK").as_deref());
+        let graph_piggyback = on_linux
+            && parse_default_true_0_false(get("BARBATOS_QWEN4_GRAPH_PIGGYBACK").as_deref());
         let raw_disable_graph = get("BARBATOS_QWEN4_DISABLE_GRAPH");
         let graphs_disabled = raw_disable_graph
             .as_deref()
@@ -489,8 +481,7 @@ impl Qwen4RuntimeConfig {
         let bg_bypass_limit =
             parse_bg_bypass_limit(get("BARBATOS_QWEN4_BG_BYPASS_LIMIT").as_deref());
         let isolate_zero_draft = is_eq_one(get("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT").as_deref());
-        let bg_defer_max_b =
-            parse_bg_defer_max_b(get("BARBATOS_QWEN4_BG_DEFER_MAX_B").as_deref());
+        let bg_defer_max_b = parse_bg_defer_max_b(get("BARBATOS_QWEN4_BG_DEFER_MAX_B").as_deref());
         let bg_piggyback_stride = get("BARBATOS_QWEN4_BG_PIGGYBACK_STRIDE")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(DEFAULT_BG_PIGGYBACK_STRIDE)
@@ -510,8 +501,7 @@ impl Qwen4RuntimeConfig {
             DEFAULT_BG_PIGGYBACK_CHUNK,
         );
 
-        let tir_enabled =
-            parse_default_true_0_false_off(get("BARBATOS_QWEN4_TIR").as_deref());
+        let tir_enabled = parse_default_true_0_false_off(get("BARBATOS_QWEN4_TIR").as_deref());
         let max_tir_hops = get("BARBATOS_QWEN4_MAX_TIR_HOPS")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(DEFAULT_MAX_TIR_HOPS);
@@ -771,7 +761,9 @@ pub(crate) fn paged_kv_from_env() -> bool {
 pub(crate) fn lazy_ssm_base_from_env() -> bool {
     parse_lazy_ssm_base(
         cfg!(target_os = "macos"),
-        std::env::var("BARBATOS_QWEN4_LAZY_SSM_BASE").ok().as_deref(),
+        std::env::var("BARBATOS_QWEN4_LAZY_SSM_BASE")
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -782,12 +774,20 @@ pub(crate) fn graph_probe_from_env() -> bool {
 
 #[inline]
 pub(crate) fn prewarm_graphs_from_env() -> bool {
-    is_eq_one(std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS").ok().as_deref())
+    is_eq_one(
+        std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[inline]
 pub(crate) fn prefix_pool_max_env() -> usize {
-    parse_prefix_pool_max(std::env::var("BARBATOS_QWEN4_PREFIX_POOL_MAX").ok().as_deref())
+    parse_prefix_pool_max(
+        std::env::var("BARBATOS_QWEN4_PREFIX_POOL_MAX")
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[inline]
@@ -806,7 +806,9 @@ pub(crate) fn max_tir_hops_from_env() -> usize {
 #[inline]
 pub(crate) fn dedup_tir_schemas_from_env() -> bool {
     parse_default_true_trimmed_0_false_off(
-        std::env::var("BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS").ok().as_deref(),
+        std::env::var("BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS")
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -833,10 +835,7 @@ mod tests {
         supports_graphs: bool,
         pairs: &[(&str, &str)],
     ) -> Qwen4RuntimeConfig {
-        let map: HashMap<&str, String> = pairs
-            .iter()
-            .map(|&(k, v)| (k, v.to_string()))
-            .collect();
+        let map: HashMap<&str, String> = pairs.iter().map(|&(k, v)| (k, v.to_string())).collect();
         Qwen4RuntimeConfig::from_lookup(on_linux, on_macos, supports_graphs, |k| {
             map.get(k).cloned()
         })
@@ -1143,7 +1142,10 @@ mod tests {
             ],
         );
         assert_eq!(invalid_nums.bg_bypass_limit, 0);
-        assert_eq!(invalid_nums.forward_prefill_chunk_cap(), QWEN4_MAX_EXEC_ROWS);
+        assert_eq!(
+            invalid_nums.forward_prefill_chunk_cap(),
+            QWEN4_MAX_EXEC_ROWS
+        );
         assert_eq!(invalid_nums.dflash2_dir, None);
     }
 

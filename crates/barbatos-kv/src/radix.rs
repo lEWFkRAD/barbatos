@@ -189,7 +189,8 @@ impl RadixPrefixTree {
             let parent_node = self.nodes.get_mut(&pid).expect("validated parent");
             if parent_node.active_refs == 0 && parent_node.children.is_empty() {
                 // Parent is no longer a leaf; remove it from evictable_leaves.
-                self.evictable_leaves.remove(&(parent_node.last_access, pid));
+                self.evictable_leaves
+                    .remove(&(parent_node.last_access, pid));
             }
             parent_node.children.insert(id);
         }
@@ -474,13 +475,16 @@ mod tests {
         let b2 = compute_block_hash(b1, 7, &[3; 16]);
         let b2_alt = compute_block_hash(b1, 7, &[4; 16]);
 
-        let RadixInsertOutcome::Inserted(n0) = tree.insert_block(None, 7, b0, PageId(10), 1, 1) else {
+        let RadixInsertOutcome::Inserted(n0) = tree.insert_block(None, 7, b0, PageId(10), 1, 1)
+        else {
             panic!("expected insert n0");
         };
-        let RadixInsertOutcome::Inserted(n1) = tree.insert_block(Some(n0), 7, b1, PageId(11), 1, 2) else {
+        let RadixInsertOutcome::Inserted(n1) = tree.insert_block(Some(n0), 7, b1, PageId(11), 1, 2)
+        else {
             panic!("expected insert n1");
         };
-        let RadixInsertOutcome::Inserted(n2) = tree.insert_block(Some(n1), 7, b2, PageId(12), 1, 3) else {
+        let RadixInsertOutcome::Inserted(n2) = tree.insert_block(Some(n1), 7, b2, PageId(12), 1, 3)
+        else {
             panic!("expected insert n2");
         };
         let RadixInsertOutcome::Inserted(n2_alt) =
@@ -493,7 +497,10 @@ mod tests {
 
         // Prefix match hits shared stem + branch.
         let hit = tree.match_prefix(7, &[b0, b1, b2_alt, 999], 5);
-        assert_eq!(hit, vec![(n0, PageId(10)), (n1, PageId(11)), (n2_alt, PageId(13))]);
+        assert_eq!(
+            hit,
+            vec![(n0, PageId(10)), (n1, PageId(11)), (n2_alt, PageId(13))]
+        );
 
         // Wrong overlay yields zero hits.
         assert!(tree.match_prefix(99, &[b0, b1], 6).is_empty());

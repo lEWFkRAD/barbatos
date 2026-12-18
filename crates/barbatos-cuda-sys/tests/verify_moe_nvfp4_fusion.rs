@@ -155,7 +155,11 @@ fn pack_nvfp4_matrix(vals: &[f32], rows: usize, cols: usize) -> (Vec<u8>, f32) {
     assert_eq!(cols % 64, 0);
     let nb = cols / 64;
     let amax = vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-    let gs = if amax > 0.0 { amax / (6.0 * 448.0) } else { 1.0 };
+    let gs = if amax > 0.0 {
+        amax / (6.0 * 448.0)
+    } else {
+        1.0
+    };
     let mut out = vec![0u8; rows * nb * 36];
     for r in 0..rows {
         for b in 0..nb {
@@ -440,7 +444,8 @@ fn test_a_fused_moe_router_top8_prep_parity_graph_and_bench() {
             )
             .unwrap();
     }
-    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+        .unwrap();
     d_slab.copy_from_host_async(&slab_h, &stream).unwrap();
     let base_va = d_slab.as_ptr() as u64;
     let ptrs_h: Vec<u64> = (0..E)
@@ -590,10 +595,18 @@ fn test_a_fused_moe_router_top8_prep_parity_graph_and_bench() {
                 )
                 .unwrap();
         }
-        d_wts_ref.copy_to_host_async(&mut wts_ref_b, &stream).unwrap();
-        d_wts_fus.copy_to_host_async(&mut wts_fus_b, &stream).unwrap();
-        d_out_ref.copy_to_host_async(&mut out_ref_b, &stream).unwrap();
-        d_out_fus.copy_to_host_async(&mut out_fus_b, &stream).unwrap();
+        d_wts_ref
+            .copy_to_host_async(&mut wts_ref_b, &stream)
+            .unwrap();
+        d_wts_fus
+            .copy_to_host_async(&mut wts_fus_b, &stream)
+            .unwrap();
+        d_out_ref
+            .copy_to_host_async(&mut out_ref_b, &stream)
+            .unwrap();
+        d_out_fus
+            .copy_to_host_async(&mut out_fus_b, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         assert_eq!(ids_ref, ids_fus, "top-8 expert IDs mismatch at rows={rows}");
@@ -687,7 +700,10 @@ fn test_a_fused_moe_router_top8_prep_parity_graph_and_bench() {
         d_out_g1.copy_to_host_async(&mut g2_b, &stream).unwrap();
         stream.sync().unwrap();
 
-        assert_eq!(g1_ids, g2_ids, "router CUDA Graph replay IDs mismatch at rows={rows}");
+        assert_eq!(
+            g1_ids, g2_ids,
+            "router CUDA Graph replay IDs mismatch at rows={rows}"
+        );
         let router_replay_diff = max_abs_diff(&bytes_as_f32(&g1_wts), &bytes_as_f32(&g2_wts));
         assert_eq!(
             router_replay_diff, 0.0,
@@ -962,8 +978,11 @@ fn test_b_epilogue_fused_moe_mxf4_parity_graph_and_bench() {
             )
             .unwrap();
     }
-    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
-    d_wts.copy_from_host_async(f32_as_bytes(&wts_h), &stream).unwrap();
+    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+        .unwrap();
+    d_wts
+        .copy_from_host_async(f32_as_bytes(&wts_h), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     println!("\n=== (b) Epilogue-Fused moe_mxf4 + cg.16 Prefill (H=2048, I=512, k=8) ===");
@@ -1224,13 +1243,17 @@ fn test_c_fused_nvfp4_shexp_and_cg16_omma_parity_graph_and_bench() {
             )
             .unwrap();
     }
-    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+    d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
-    println!("\n=== (c1) Fused NVFP4 Shared Expert (3-4 launches vs 9 launches, H=2048, I=512) ===");
+    println!(
+        "\n=== (c1) Fused NVFP4 Shared Expert (3-4 launches vs 9 launches, H=2048, I=512) ==="
+    );
     for &rows in &[1usize, 4, 32, 64, 256] {
         let rows_i = rows as i32;
-        let need = unsafe { ffi::barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows_i, H as i32, I as i32) };
+        let need =
+            unsafe { ffi::barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows_i, H as i32, I as i32) };
         assert!(need <= scratch_bytes, "scratch {need} > {scratch_bytes}");
 
         d_out_ref
@@ -1400,7 +1423,10 @@ fn test_c_fused_nvfp4_shexp_and_cg16_omma_parity_graph_and_bench() {
         d_out_g1.copy_to_host_async(&mut g2_b, &stream).unwrap();
         stream.sync().unwrap();
         let replay_diff = max_abs_diff(&bytes_as_f32(&g1_b), &bytes_as_f32(&g2_b));
-        assert_eq!(replay_diff, 0.0, "NVFP4 shexp graph replay diff={replay_diff:e}");
+        assert_eq!(
+            replay_diff, 0.0,
+            "NVFP4 shexp graph replay diff={replay_diff:e}"
+        );
 
         let n_unroll = if rows <= 64 { 20 } else { 8 };
         let unfused_us = bench_graph_event_us(&stream, n_unroll, 5, |st| run_unfused(st));
@@ -1625,7 +1651,8 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
     let mut d_descs = DeviceBuf::alloc(MAX_B * std::mem::size_of::<LogitPenaltyDescGpu>()).unwrap();
     let mut d_pen_ids = DeviceBuf::alloc(MAX_B * PEN_PER_ROW * 4).unwrap();
     let mut d_pen_cnts = DeviceBuf::alloc(MAX_B * PEN_PER_ROW * 2).unwrap();
-    let mut d_params = DeviceBuf::alloc(MAX_B * std::mem::size_of::<SampleTopKpParamsGpu>()).unwrap();
+    let mut d_params =
+        DeviceBuf::alloc(MAX_B * std::mem::size_of::<SampleTopKpParamsGpu>()).unwrap();
     let mut d_out_ref = DeviceBuf::alloc(MAX_B * 4).unwrap();
     let mut d_out_fus = DeviceBuf::alloc(MAX_B * 4).unwrap();
 
@@ -1641,7 +1668,10 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
             .unwrap();
         d_pen_ids
             .copy_from_host_async(
-                std::slice::from_raw_parts(pen_ids_h.as_ptr() as *const u8, MAX_B * PEN_PER_ROW * 4),
+                std::slice::from_raw_parts(
+                    pen_ids_h.as_ptr() as *const u8,
+                    MAX_B * PEN_PER_ROW * 4,
+                ),
                 &stream,
             )
             .unwrap();
@@ -1763,9 +1793,15 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
                     )
                     .unwrap();
             }
-            let mut logits_ref_b = if b == 1 { vec![0u8; VOCAB * 4] } else { Vec::new() };
+            let mut logits_ref_b = if b == 1 {
+                vec![0u8; VOCAB * 4]
+            } else {
+                Vec::new()
+            };
             if b == 1 {
-                d_logits.copy_to_host_async(&mut logits_ref_b, &stream).unwrap();
+                d_logits
+                    .copy_to_host_async(&mut logits_ref_b, &stream)
+                    .unwrap();
             }
             stream.sync().unwrap();
 
@@ -1798,7 +1834,9 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
             }
             if b == 1 {
                 let mut logits_fus_b = vec![0u8; VOCAB * 4];
-                d_logits.copy_to_host_async(&mut logits_fus_b, &stream).unwrap();
+                d_logits
+                    .copy_to_host_async(&mut logits_fus_b, &stream)
+                    .unwrap();
                 stream.sync().unwrap();
                 assert_eq!(
                     logits_ref_b, logits_fus_b,
@@ -1869,7 +1907,10 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
         unsafe {
             d_pen_ids
                 .copy_from_host_async(
-                    std::slice::from_raw_parts(b_pen_ids_h.as_ptr() as *const u8, b * PEN_PER_ROW * 4),
+                    std::slice::from_raw_parts(
+                        b_pen_ids_h.as_ptr() as *const u8,
+                        b * PEN_PER_ROW * 4,
+                    ),
                     &stream,
                 )
                 .unwrap();
@@ -1956,7 +1997,10 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
         unsafe {
             d_pen_ids
                 .copy_from_host_async(
-                    std::slice::from_raw_parts(pen_ids_h.as_ptr() as *const u8, MAX_B * PEN_PER_ROW * 4),
+                    std::slice::from_raw_parts(
+                        pen_ids_h.as_ptr() as *const u8,
+                        MAX_B * PEN_PER_ROW * 4,
+                    ),
                     &stream,
                 )
                 .unwrap();

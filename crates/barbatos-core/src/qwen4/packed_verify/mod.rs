@@ -100,8 +100,7 @@ pub fn select_packed_draft_lanes(
         if used >= budget {
             break;
         }
-        if eligible.get(i).copied().unwrap_or(false)
-            && lookup_hit.get(i).copied().unwrap_or(false)
+        if eligible.get(i).copied().unwrap_or(false) && lookup_hit.get(i).copied().unwrap_or(false)
         {
             *depth = 1;
             used += 1;
@@ -381,7 +380,10 @@ mod tests {
             assert_eq!(d, 0, "lane {lane} should not be selected");
         }
         assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
-        assert_eq!(b_len + depths.iter().map(|&d| d as usize).sum::<usize>(), 24);
+        assert_eq!(
+            b_len + depths.iter().map(|&d| d as usize).sum::<usize>(),
+            24
+        );
     }
 
     #[test]
@@ -395,7 +397,10 @@ mod tests {
         assert!(depths[..8].iter().all(|&d| d == 0));
         assert!(depths[8..16].iter().all(|&d| d == 1));
         assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
-        assert_eq!(24, b_len + depths.iter().map(|&d| d as usize).sum::<usize>());
+        assert_eq!(
+            24,
+            b_len + depths.iter().map(|&d| d as usize).sum::<usize>()
+        );
     }
 
     #[test]

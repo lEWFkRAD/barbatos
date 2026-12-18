@@ -274,7 +274,10 @@ mod tests {
             ctrl.observe_step(2, 3, &[4, 4], 6.5, false, None);
         }
         let (k_high, _) = ctrl.choose_drafts(2, 3);
-        assert_eq!(k_high, 3, "high acceptance with mild verify cost must pick k=3");
+        assert_eq!(
+            k_high, 3,
+            "high acceptance with mild verify cost must pick k=3"
+        );
 
         // Now shift workload to zero acceptance (every draft rejected) with real draft cost.
         for _ in 0..160 {
@@ -283,7 +286,10 @@ mod tests {
             ctrl.observe_step(2, 0, &[1, 1], 4.8, false, None);
         }
         let (k_low, _) = ctrl.choose_drafts(2, 3);
-        assert_eq!(k_low, 0, "collapsed acceptance must back off to k=0 (plain 1-tok decode)");
+        assert_eq!(
+            k_low, 0,
+            "collapsed acceptance must back off to k=0 (plain 1-tok decode)"
+        );
     }
 
     #[test]
@@ -305,9 +311,19 @@ mod tests {
         let mut ctrl = Qwen4DraftController::new();
         for _ in 0..500 {
             let (k, is_probe) = ctrl.choose_drafts(1, 7);
-            ctrl.observe_step(1, k, &[1 + k.min(3)], 5.0 + 0.5 * (k as f64), is_probe, None);
+            ctrl.observe_step(
+                1,
+                k,
+                &[1 + k.min(3)],
+                5.0 + 0.5 * (k as f64),
+                is_probe,
+                None,
+            );
         }
-        assert!(ctrl.probe_decisions > 0, "controller should run occasional exploration probes");
+        assert!(
+            ctrl.probe_decisions > 0,
+            "controller should run occasional exploration probes"
+        );
         let frac = ctrl.probe_overhead_ms / ctrl.total_wall_ms;
         assert!(
             frac <= PROBE_BUDGET_FRAC * 1.5,

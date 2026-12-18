@@ -40,13 +40,7 @@ pub const TAG_END_MESSAGE: &str = "<|end_message|>";
 pub const TAG_END_SAMPLING: &str = "<|content_model_end_sampling|>";
 
 /// Tier-0 stateless/public tool names.
-pub const TIER0_TOOL_NAMES: &[&str] = &[
-    "python_calc",
-    "calc",
-    "ctx_grep",
-    "ctx_lines",
-    "ctx_info",
-];
+pub const TIER0_TOOL_NAMES: &[&str] = &["python_calc", "calc", "ctx_grep", "ctx_lines", "ctx_info"];
 
 /// Tier-1 host-local native kernel syscalls.
 pub const TIER1_KERNEL_NAMES: &[&str] = &[
@@ -67,11 +61,7 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
 
 /// Subset of Tier-1 kernel syscalls that mutate state or execute arbitrary code;
 /// refused when `TirSessionConfig::readonly_only` is set (`X-Barbatos-Tir-Policy: readonly`).
-pub const TIER1_MUTATING_NAMES: &[&str] = &[
-    "sandbox_patch",
-    "sandbox_test",
-    "sandbox_shell",
-];
+pub const TIER1_MUTATING_NAMES: &[&str] = &["sandbox_patch", "sandbox_test", "sandbox_shell"];
 
 /// Outer harness (Hermes/Modesty) tools eligible for transparent strictly-read-only interception.
 pub const INTERCEPT_CANDIDATE_TOOLS: &[&str] = &[
@@ -164,15 +154,9 @@ pub enum TirDispatchDecision {
         summary: String,
     },
     /// Prompt-injected / unauthorized Tier-1 kernel syscall — refused before dispatch.
-    RefusedTier1 {
-        tool_name: String,
-        reason: String,
-    },
+    RefusedTier1 { tool_name: String, reason: String },
     /// Mutating tool call, unknown outer tool, or unauthorized caller — pass straight to Modesty.
-    PassThroughToOuter {
-        call: ToolCall,
-        reason: String,
-    },
+    PassThroughToOuter { call: ToolCall, reason: String },
 }
 
 /// KV cache maintenance action triggered by the FSM after recording a TIR pass.
@@ -995,8 +979,9 @@ impl TirSessionFsm {
             if !self.config.kernel_enabled() {
                 return TirDispatchDecision::RefusedTier1 {
                     tool_name: call.name.clone(),
-                    reason: "Tier-1 kernel tool refused: caller is not authorized for local Tier-1 TIR"
-                        .to_string(),
+                    reason:
+                        "Tier-1 kernel tool refused: caller is not authorized for local Tier-1 TIR"
+                            .to_string(),
                 };
             }
             if budget_exhausted {
@@ -1020,7 +1005,8 @@ impl TirSessionFsm {
                 if self.config.call_depth >= 1 {
                     return TirDispatchDecision::RefusedTier1 {
                         tool_name: call.name.clone(),
-                        reason: "nested inter-motor calls are disabled (bipartite depth-1 DAG)".to_string(),
+                        reason: "nested inter-motor calls are disabled (bipartite depth-1 DAG)"
+                            .to_string(),
                     };
                 }
                 let text = call
@@ -1217,7 +1203,8 @@ impl TirSessionFsm {
             }
             return TirDispatchDecision::PassThroughToOuter {
                 call: call.clone(),
-                reason: "mutating or non-read-only call passed through to outer harness".to_string(),
+                reason: "mutating or non-read-only call passed through to outer harness"
+                    .to_string(),
             };
         }
 
@@ -1249,9 +1236,13 @@ impl TirSessionFsm {
                             .or(self.config.cwd.as_deref());
                         if let Some(chain) = classify_readonly_terminal_chain(cmd, cmd_cwd) {
                             let allowed_roots = self.effective_allowed_roots();
-                            let all_in_roots = chain
-                                .iter()
-                                .all(|(_, rpc)| worker_params_within_allowed_roots(&rpc.params, cmd_cwd, &allowed_roots));
+                            let all_in_roots = chain.iter().all(|(_, rpc)| {
+                                worker_params_within_allowed_roots(
+                                    &rpc.params,
+                                    cmd_cwd,
+                                    &allowed_roots,
+                                )
+                            });
                             if chain.len() <= budget_left && all_in_roots {
                                 return chain
                                     .into_iter()
@@ -1362,7 +1353,13 @@ impl TirSessionFsm {
             .join("; ");
         let hop_preview = outcomes
             .iter()
-            .map(|o| o.output.replace('\n', " ").chars().take(140).collect::<String>())
+            .map(|o| {
+                o.output
+                    .replace('\n', " ")
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let hop_index = self.hops.len() + 1;
@@ -1392,7 +1389,9 @@ impl TirSessionFsm {
                 let fold_lines: Vec<String> = older
                     .iter()
                     .enumerate()
-                    .map(|(idx, h)| format!("- Hop {} ({}): {}", idx + 1, h.summary, h.output_preview))
+                    .map(|(idx, h)| {
+                        format!("- Hop {} ({}): {}", idx + 1, h.summary, h.output_preview)
+                    })
                     .collect();
                 let hops_compressed = older.len();
                 let fold_body = format!(
@@ -2010,7 +2009,9 @@ impl Inkling2StreamParser {
                 header_name,
                 overflowed,
             } => {
-                let rem_clean = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let rem_clean = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 if !overflowed && call_rem.len() + rem_clean.len() <= MAX_CALL_BUF_BYTES {
                     call_rem.push_str(&rem_clean);
                     // If complete valid JSON arrived without trailing `<|end_message|>`, emit it;
@@ -2021,7 +2022,9 @@ impl Inkling2StreamParser {
                 }
             }
             Inkling2ParseState::BatchCall { overflowed } => {
-                let rem_clean = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let rem_clean = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 if !overflowed && call_rem.len() + rem_clean.len() <= MAX_CALL_BUF_BYTES {
                     call_rem.push_str(&rem_clean);
                     if let Some(calls) =
@@ -2034,28 +2037,36 @@ impl Inkling2StreamParser {
                 }
             }
             Inkling2ParseState::Name => {
-                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let cleaned = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.trim().is_empty() {
                     out.push(Inkling2StreamEvent::Content(clean.to_string()));
                 }
             }
             Inkling2ParseState::Reasoning => {
-                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let cleaned = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.is_empty() {
                     out.push(Inkling2StreamEvent::Reasoning(clean.to_string()));
                 }
             }
             Inkling2ParseState::Content => {
-                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let cleaned = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.is_empty() {
                     out.push(Inkling2StreamEvent::Content(clean.to_string()));
                 }
             }
             Inkling2ParseState::Between | Inkling2ParseState::AfterHeader => {
-                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let cleaned = rem
+                    .replace(TAG_END_SAMPLING, "")
+                    .replace(TAG_END_MESSAGE, "");
                 let trimmed = cleaned.strip_prefix(TAG_MESSAGE_MODEL).unwrap_or(&cleaned);
                 let clean = strip_trailing_partial_marker(trimmed);
                 if !clean.is_empty() {
@@ -2106,7 +2117,10 @@ impl Inkling2StreamParser {
             TAG_END_MESSAGE,
             TAG_END_SAMPLING,
         ];
-        if between_tags.iter().any(|t| t.starts_with(self.buf.as_str())) {
+        if between_tags
+            .iter()
+            .any(|t| t.starts_with(self.buf.as_str()))
+        {
             return false;
         }
 
@@ -2761,7 +2775,10 @@ mod readonly_policy_tests {
             arguments: json!({"pattern": "root", "path": "/etc"}),
             raw_payload: String::new(),
         });
-        assert!(matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }));
+        assert!(matches!(
+            dec,
+            TirDispatchDecision::PassThroughToOuter { .. }
+        ));
         let dec = fsm.decide(&ToolCall {
             name: "terminal".into(),
             arguments: json!({"command": "cat /etc/hostname"}),
@@ -2820,7 +2837,10 @@ mod readonly_policy_tests {
         };
         assert!(matches!(
             fsm.decide(&c),
-            TirDispatchDecision::MotorConsult { budget_tokens: 128, .. }
+            TirDispatchDecision::MotorConsult {
+                budget_tokens: 128,
+                ..
+            }
         ));
 
         cfg.call_depth = 1;

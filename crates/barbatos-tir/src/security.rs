@@ -154,15 +154,7 @@ pub const TIER0_ALLOWED_MODULES: &[&str] = &[
 
 /// Extra stdlib modules permitted ONLY in authenticated Tier-1 read-only `execute_code`.
 pub const TIER1_RO_EXTRA_MODULES: &[&str] = &[
-    "base64",
-    "difflib",
-    "fnmatch",
-    "hashlib",
-    "pathlib",
-    "pprint",
-    "textwrap",
-    "time",
-    "tomllib",
+    "base64", "difflib", "fnmatch", "hashlib", "pathlib", "pprint", "textwrap", "time", "tomllib",
 ];
 
 /// Blocked Python builtin/global names in sandboxed code.
@@ -559,7 +551,8 @@ fn is_loopback_host(raw: &str) -> bool {
             Some((addr, after)) => {
                 if !after.is_empty() {
                     match after.strip_prefix(':') {
-                        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {}
+                        Some(port)
+                            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {}
                         _ => return false,
                     }
                 }
@@ -697,8 +690,7 @@ fn check_path_components(p: &Path) -> bool {
     // Block specific sensitive multi-segment system/tool paths:
     // /etc/shadow, /etc/gshadow, /etc/master.passwd, /proc/*/environ, .docker/config.json
     for pair in comps.windows(2) {
-        if (pair[0] == "etc"
-            && matches!(pair[1].as_str(), "shadow" | "gshadow" | "master.passwd"))
+        if (pair[0] == "etc" && matches!(pair[1].as_str(), "shadow" | "gshadow" | "master.passwd"))
             || (pair[0] == ".docker" && pair[1] == "config.json")
         {
             return true;
@@ -977,8 +969,7 @@ fn split_chain_outside_quotes(cmd: &str) -> Option<Vec<String>> {
             i += 1;
             continue;
         }
-        if !in_squote
-            && (b == b'`' || (b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{'))))
+        if !in_squote && (b == b'`' || (b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{'))))
         {
             return None;
         }
@@ -1049,7 +1040,9 @@ fn is_harmless_echo_separator(seg: &str) -> bool {
     if toks.is_empty() || basename(&toks[0]) != "echo" {
         return false;
     }
-    toks[1..].iter().all(|a| !a.contains('$') && !a.contains('`'))
+    toks[1..]
+        .iter()
+        .all(|a| !a.contains('$') && !a.contains('`'))
 }
 
 /// Parse a standalone safe `cd <dir>` segment and return the resolved effective cwd.
@@ -1257,9 +1250,8 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
                 {
                     n = args[i + 1].parse::<usize>().ok()?.min(200);
                     i += 2;
-                } else if let Some(rest) = a
-                    .strip_prefix("--lines=")
-                    .or_else(|| a.strip_prefix("-n"))
+                } else if let Some(rest) =
+                    a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-n"))
                 {
                     if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                         n = rest.parse::<usize>().ok()?.min(200);
@@ -1365,21 +1357,9 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
                         i += 2;
                         continue;
                     }
-                    "-E"
-                    | "--extended-regexp"
-                    | "-F"
-                    | "--fixed-strings"
-                    | "-n"
-                    | "--line-number"
-                    | "-H"
-                    | "--with-filename"
-                    | "-h"
-                    | "--no-filename"
-                    | "-s"
-                    | "--no-messages"
-                    | "-w"
-                    | "--word-regexp"
-                    | "--color=never"
+                    "-E" | "--extended-regexp" | "-F" | "--fixed-strings" | "-n"
+                    | "--line-number" | "-H" | "--with-filename" | "-h" | "--no-filename"
+                    | "-s" | "--no-messages" | "-w" | "--word-regexp" | "--color=never"
                     | "--color=auto" => {}
                     s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                         let short = &s[1..];
@@ -1549,7 +1529,8 @@ fn strip_safe_stderr_redirects(cmd: &str) -> Option<String> {
                 };
                 if let Some(mlen) = matched_len {
                     let next_b = bytes.get(i + mlen).copied();
-                    let followed_ok = matches!(next_b, None | Some(b' ') | Some(b'\t') | Some(b'|'));
+                    let followed_ok =
+                        matches!(next_b, None | Some(b' ') | Some(b'\t') | Some(b'|'));
                     if followed_ok {
                         i += mlen;
                         continue;
@@ -1652,12 +1633,8 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 if a.starts_with("--") {
                     match a.as_str() {
                         "--all" | "--almost-all" => show_hidden = true,
-                        "--human-readable"
-                        | "--reverse"
-                        | "--classify"
-                        | "--directory"
-                        | "--color=never"
-                        | "--color=auto" => {}
+                        "--human-readable" | "--reverse" | "--classify" | "--directory"
+                        | "--color=never" | "--color=auto" => {}
                         _ => return None,
                     }
                 } else if let Some(short) = a.strip_prefix('-') {
@@ -1826,21 +1803,9 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                     "-i" | "--ignore-case" => ignore_case = true,
                     "-S" | "--smart-case" => smart_case = true,
                     "-F" | "--fixed-strings" => fixed = true,
-                    "-E"
-                    | "--extended-regexp"
-                    | "-n"
-                    | "--line-number"
-                    | "--no-heading"
-                    | "-H"
-                    | "--with-filename"
-                    | "-h"
-                    | "--no-filename"
-                    | "-s"
-                    | "--no-messages"
-                    | "-w"
-                    | "--word-regexp"
-                    | "--color=never"
-                    | "--color=auto" => {}
+                    "-E" | "--extended-regexp" | "-n" | "--line-number" | "--no-heading" | "-H"
+                    | "--with-filename" | "-h" | "--no-filename" | "-s" | "--no-messages"
+                    | "-w" | "--word-regexp" | "--color=never" | "--color=auto" => {}
                     "-e" | "--regexp" if i + 1 < args.len() && explicit_pattern.is_none() => {
                         explicit_pattern = Some(args[i + 1].as_str());
                         i += 2;
@@ -2106,10 +2071,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 }
                 "rev-parse" => {
                     let r: Vec<&str> = rest.iter().map(String::as_str).collect();
-                    if r == ["--abbrev-ref", "HEAD"]
-                        || r == ["HEAD"]
-                        || r == ["--short", "HEAD"]
-                    {
+                    if r == ["--abbrev-ref", "HEAD"] || r == ["HEAD"] || r == ["--short", "HEAD"] {
                         wrap(
                             "sys_probe",
                             json!({ "probe": "git_branch", "target": repo_dir, "show_current": true }),
@@ -2125,14 +2087,8 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                         let s = r.as_str();
                         match s {
                             "--stat" => stat_only = true,
-                            "--shortstat"
-                            | "--name-only"
-                            | "--name-status"
-                            | "--no-patch"
-                            | "-s"
-                            | "--oneline"
-                            | "--no-color"
-                            | "--color=never"
+                            "--shortstat" | "--name-only" | "--name-status" | "--no-patch"
+                            | "-s" | "--oneline" | "--no-color" | "--color=never"
                             | "--no-ext-diff" => {}
                             _ if s.starts_with('-') => return None,
                             _ => revs.push(s),
@@ -2307,9 +2263,10 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
         {
             wrap("sys_probe", json!({ "probe": "df" }))
         }
-        "free" if args
-            .iter()
-            .all(|a| matches!(a.as_str(), "-h" | "-m" | "-g")) =>
+        "free"
+            if args
+                .iter()
+                .all(|a| matches!(a.as_str(), "-h" | "-m" | "-g")) =>
         {
             wrap("sys_probe", json!({ "probe": "free" }))
         }
@@ -2320,10 +2277,12 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
         {
             wrap("sys_probe", json!({ "probe": "ps" }))
         }
-        "ss" if args
-            .iter()
-            .all(|a| matches!(a.as_str(), "-tlnp" | "-tln" | "-tulnp" | "-tuln" | "-ltnp" | "-ltn"))
-            && !args.is_empty() =>
+        "ss" if args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-tlnp" | "-tln" | "-tulnp" | "-tuln" | "-ltnp" | "-ltn"
+            )
+        }) && !args.is_empty() =>
         {
             wrap("sys_probe", json!({ "probe": "ss_listen" }))
         }
@@ -2495,10 +2454,7 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
 
     for cap in rx.attr_re.captures_iter(&stripped_strings) {
         let attr = &cap[1];
-        if attr.starts_with("__")
-            || attr == "format_map"
-            || attr == "FileIO"
-            || attr == "open_code"
+        if attr.starts_with("__") || attr == "format_map" || attr == "FileIO" || attr == "open_code"
         {
             return Err(format!("attribute access '{attr}' is not allowed"));
         }
@@ -2793,7 +2749,10 @@ fn extract_receiver_ident_before_dot(src: &str, dot_idx: usize) -> Option<&str> 
 
 fn is_simple_int_literal(expr: &str) -> bool {
     let e = expr.trim();
-    let digits = e.strip_prefix('-').or_else(|| e.strip_prefix('+')).unwrap_or(e);
+    let digits = e
+        .strip_prefix('-')
+        .or_else(|| e.strip_prefix('+'))
+        .unwrap_or(e);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -2976,8 +2935,7 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 fn parse_simple_string_literal(expr: &str) -> Option<&str> {
     let e = expr.trim();
     if e.len() >= 2
-        && ((e.starts_with('\'') && e.ends_with('\''))
-            || (e.starts_with('"') && e.ends_with('"')))
+        && ((e.starts_with('\'') && e.ends_with('\'')) || (e.starts_with('"') && e.ends_with('"')))
     {
         let inner = &e[1..e.len() - 1];
         let q = e.chars().next().unwrap();

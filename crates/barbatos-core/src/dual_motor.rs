@@ -56,7 +56,11 @@ pub struct ThreePoolTokenBudget {
 }
 
 impl ThreePoolTokenBudget {
-    pub fn new(total_max_tokens: usize, guaranteed_answer_floor: usize, max_inter_motor_tokens: usize) -> Self {
+    pub fn new(
+        total_max_tokens: usize,
+        guaranteed_answer_floor: usize,
+        max_inter_motor_tokens: usize,
+    ) -> Self {
         let floor = guaranteed_answer_floor.min(total_max_tokens / 2);
         let inter_cap = max_inter_motor_tokens.min(total_max_tokens.saturating_sub(floor));
         Self {
@@ -72,15 +76,18 @@ impl ThreePoolTokenBudget {
 
     /// Maximum tokens still grantable to an inter-motor call without touching `guaranteed_answer_floor`.
     pub fn remaining_inter_motor_budget(&self) -> usize {
-        let non_answer_cap = self.total_max_tokens.saturating_sub(self.guaranteed_answer_floor);
+        let non_answer_cap = self
+            .total_max_tokens
+            .saturating_sub(self.guaranteed_answer_floor);
         let non_answer_used = self
             .caller_reasoning_used
             .saturating_add(self.inter_motor_used)
             .saturating_add(self.reserved_inter_motor);
         let room_total = non_answer_cap.saturating_sub(non_answer_used);
-        let room_pool = self
-            .max_inter_motor_tokens
-            .saturating_sub(self.inter_motor_used.saturating_add(self.reserved_inter_motor));
+        let room_pool = self.max_inter_motor_tokens.saturating_sub(
+            self.inter_motor_used
+                .saturating_add(self.reserved_inter_motor),
+        );
         room_total.min(room_pool)
     }
 
@@ -106,7 +113,9 @@ impl ThreePoolTokenBudget {
     }
 
     pub fn record_caller_reasoning(&mut self, tokens: usize) {
-        let non_answer_cap = self.total_max_tokens.saturating_sub(self.guaranteed_answer_floor);
+        let non_answer_cap = self
+            .total_max_tokens
+            .saturating_sub(self.guaranteed_answer_floor);
         let max_reasoning = non_answer_cap
             .saturating_sub(self.inter_motor_used)
             .saturating_sub(self.reserved_inter_motor);
@@ -126,9 +135,10 @@ impl ThreePoolTokenBudget {
             .saturating_add(self.inter_motor_used)
             .saturating_add(self.reserved_inter_motor)
             .saturating_add(self.answer_tokens_used);
-        self.total_max_tokens
-            .saturating_sub(used)
-            .max(self.guaranteed_answer_floor.saturating_sub(self.answer_tokens_used))
+        self.total_max_tokens.saturating_sub(used).max(
+            self.guaranteed_answer_floor
+                .saturating_sub(self.answer_tokens_used),
+        )
     }
 }
 
@@ -380,18 +390,31 @@ mod tests {
     #[tokio::test]
     async fn bipartite_semaphores_never_deadlock_under_16_way_bidirectional_stress() {
         let coord = Arc::new(DualMotorCoordinator::new(
-            4, 2, 4, 2, "shaA".into(), "shaB".into(), None,
+            4,
+            2,
+            4,
+            2,
+            "shaA".into(),
+            "shaB".into(),
+            None,
         ));
         let mut handles = Vec::new();
         for i in 0..16 {
             let c = Arc::clone(&coord);
-            let driver = if i % 2 == 0 { MotorId::Inkling } else { MotorId::Qwen4 };
+            let driver = if i % 2 == 0 {
+                MotorId::Inkling
+            } else {
+                MotorId::Qwen4
+            };
             handles.push(tokio::spawn(async move {
                 let _ext = c.acquire_external(driver).await.unwrap();
                 let guard = c.pause_for_peer_call(driver, 0).await.unwrap();
                 assert_eq!(guard.callee_depth(), 1);
                 // Nested depth-1 call MUST be rejected (prevents any cycle!)
-                assert!(c.pause_for_peer_call(guard.callee, guard.callee_depth()).await.is_err());
+                assert!(c
+                    .pause_for_peer_call(guard.callee, guard.callee_depth())
+                    .await
+                    .is_err());
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 drop(guard);
             }));
@@ -412,7 +435,6 @@ mod tests {
         assert_eq!(b.remaining_answer_budget(), 256);
     }
 
-
     #[test]
     fn three_pool_budget_reserves_inter_motor_grants_and_caps_caller_reasoning() {
         let mut b = ThreePoolTokenBudget::new(1024, 256, 512);
@@ -432,10 +454,12 @@ mod tests {
         // Caller reasoning must respect total_max_tokens & guaranteed_answer_floor
         b.record_caller_reasoning(10_000);
         assert!(
-            b.caller_reasoning_used + b.inter_motor_used + b.reserved_inter_motor + b.guaranteed_answer_floor
+            b.caller_reasoning_used
+                + b.inter_motor_used
+                + b.reserved_inter_motor
+                + b.guaranteed_answer_floor
                 <= b.total_max_tokens
         );
         assert_eq!(b.remaining_answer_budget(), 256);
     }
-
 }

@@ -199,30 +199,30 @@ pub struct Qwen4HcWeights {
 }
 
 pub struct Qwen4GdnWeights {
-    pub attn_qkv: DeviceBuf,   // Q8_0 SoA [8192, 2048]
-    pub attn_gate: DeviceBuf,  // Q8_0 SoA [4096, 2048]
-    pub ssm_out: Option<DeviceBuf>, // Q8_0 SoA [2048, 4096] (None when NVFP4)
+    pub attn_qkv: DeviceBuf,                     // Q8_0 SoA [8192, 2048]
+    pub attn_gate: DeviceBuf,                    // Q8_0 SoA [4096, 2048]
+    pub ssm_out: Option<DeviceBuf>,              // Q8_0 SoA [2048, 4096] (None when NVFP4)
     pub ssm_out_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [2048, 4096]
-    pub ssm_alpha: DeviceBuf,  // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
-    pub ssm_beta: DeviceBuf,   // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
-    pub ssm_a: DeviceBuf,      // F32 [32] (-exp(A_log))
-    pub ssm_dt_bias: DeviceBuf,// F32 [32]
+    pub ssm_alpha: DeviceBuf, // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
+    pub ssm_beta: DeviceBuf,  // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
+    pub ssm_a: DeviceBuf,     // F32 [32] (-exp(A_log))
+    pub ssm_dt_bias: DeviceBuf, // F32 [32]
     pub ssm_conv1d: DeviceBuf, // F32 [8192, 4]
-    pub ssm_norm: DeviceBuf,   // F32 [128] (NO +1 offset!)
+    pub ssm_norm: DeviceBuf,  // F32 [128] (NO +1 offset!)
 }
 
 pub struct Qwen4QsaWeights {
-    pub attn_q: DeviceBuf,         // Q8_0 SoA [8192, 2048] (16 * [q(256)|gate(256)])
-    pub attn_k: DeviceBuf,         // Q8_0 SoA [512, 2048]
-    pub attn_v: DeviceBuf,         // Q8_0 SoA [512, 2048]
+    pub attn_q: DeviceBuf, // Q8_0 SoA [8192, 2048] (16 * [q(256)|gate(256)])
+    pub attn_k: DeviceBuf, // Q8_0 SoA [512, 2048]
+    pub attn_v: DeviceBuf, // Q8_0 SoA [512, 2048]
     pub attn_output: Option<DeviceBuf>, // Q8_0 SoA [2048, 4096] (None when NVFP4)
     pub attn_output_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [2048, 4096]
-    pub attn_q_norm: DeviceBuf,    // F32 [256] (+1 folded)
-    pub attn_k_norm: DeviceBuf,    // F32 [256] (+1 folded)
-    pub idx_q_proj: DeviceBuf,     // Q8_0 SoA [512, 2048] (fused into 5-way q6_preq launch!)
-    pub idx_k_proj: DeviceBuf,     // Q8_0 SoA [128, 2048] (fused into 5-way q6_preq launch!)
-    pub idx_q_norm: DeviceBuf,     // F32 [128] (+1 folded)
-    pub idx_k_norm: DeviceBuf,     // F32 [128] (+1 folded)
+    pub attn_q_norm: DeviceBuf, // F32 [256] (+1 folded)
+    pub attn_k_norm: DeviceBuf, // F32 [256] (+1 folded)
+    pub idx_q_proj: DeviceBuf, // Q8_0 SoA [512, 2048] (fused into 5-way q6_preq launch!)
+    pub idx_k_proj: DeviceBuf, // Q8_0 SoA [128, 2048] (fused into 5-way q6_preq launch!)
+    pub idx_q_norm: DeviceBuf, // F32 [128] (+1 folded)
+    pub idx_k_norm: DeviceBuf, // F32 [128] (+1 folded)
 }
 
 pub enum Qwen4MixerWeights {
@@ -249,7 +249,7 @@ pub struct Qwen4LayerWeights {
     pub hc_ffn: Qwen4HcWeights,
     pub mixer: Qwen4MixerWeights,
     pub ple: Option<Qwen4PleLayerWeights>,
-    pub ffn_gate_inp: DeviceBuf,       // BF16 [256, 2048]
+    pub ffn_gate_inp: DeviceBuf,           // BF16 [256, 2048]
     pub ffn_gate_shexp: Option<DeviceBuf>, // Q8_0 [512, 2048] (None when NVFP4)
     pub ffn_up_shexp: Option<DeviceBuf>,   // Q8_0 [512, 2048] (None when NVFP4)
     pub ffn_down_shexp: Option<DeviceBuf>, // Q8_0 [2048, 512] (None when NVFP4)
@@ -337,11 +337,19 @@ fn resolve_ple_vram_plan(
         let plan = match fmt {
             PleGpuFormat::Nvfp4 => {
                 if let Some(path) = nvfp4_file {
-                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Nvfp4 }
+                    PleVramPlan::DirectFile {
+                        path,
+                        format: PleGpuFormat::Nvfp4,
+                    }
                 } else if let Some(path) = bf16_file {
-                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Nvfp4 }
+                    PleVramPlan::QuantizeBf16File {
+                        path,
+                        format: PleGpuFormat::Nvfp4,
+                    }
                 } else if pack_row_bytes == 256 {
-                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Nvfp4 }
+                    PleVramPlan::PackQuantizeBf16 {
+                        format: PleGpuFormat::Nvfp4,
+                    }
                 } else {
                     anyhow::bail!(
                         "BARBATOS_QWEN4_PLE_VRAM_FMT=nvfp4 requires BARBATOS_QWEN4_PLE_NVFP4_FILE, \
@@ -351,13 +359,23 @@ fn resolve_ple_vram_plan(
             }
             PleGpuFormat::Q8_0 => {
                 if let Some(path) = q8_file {
-                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Q8_0 }
+                    PleVramPlan::DirectFile {
+                        path,
+                        format: PleGpuFormat::Q8_0,
+                    }
                 } else if let Some(path) = bf16_file {
-                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Q8_0 }
+                    PleVramPlan::QuantizeBf16File {
+                        path,
+                        format: PleGpuFormat::Q8_0,
+                    }
                 } else if pack_row_bytes == 136 {
-                    PleVramPlan::PackDirect { format: PleGpuFormat::Q8_0 }
+                    PleVramPlan::PackDirect {
+                        format: PleGpuFormat::Q8_0,
+                    }
                 } else if pack_row_bytes == 256 {
-                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Q8_0 }
+                    PleVramPlan::PackQuantizeBf16 {
+                        format: PleGpuFormat::Q8_0,
+                    }
                 } else {
                     anyhow::bail!(
                         "BARBATOS_QWEN4_PLE_VRAM_FMT=q8_0 requires BARBATOS_QWEN4_PLE_Q8_FILE, \
@@ -367,9 +385,14 @@ fn resolve_ple_vram_plan(
             }
             PleGpuFormat::Bf16 => {
                 if let Some(path) = bf16_file {
-                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Bf16 }
+                    PleVramPlan::DirectFile {
+                        path,
+                        format: PleGpuFormat::Bf16,
+                    }
                 } else if pack_row_bytes == 256 {
-                    PleVramPlan::PackDirect { format: PleGpuFormat::Bf16 }
+                    PleVramPlan::PackDirect {
+                        format: PleGpuFormat::Bf16,
+                    }
                 } else {
                     anyhow::bail!(
                         "BARBATOS_QWEN4_PLE_VRAM_FMT=bf16 requires BARBATOS_QWEN4_PLE_BF16_FILE \
@@ -379,11 +402,18 @@ fn resolve_ple_vram_plan(
             }
             PleGpuFormat::Q4_0 => {
                 if let Some(path) = bf16_file {
-                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Q4_0 }
+                    PleVramPlan::QuantizeBf16File {
+                        path,
+                        format: PleGpuFormat::Q4_0,
+                    }
                 } else if pack_row_bytes == 72 {
-                    PleVramPlan::PackDirect { format: PleGpuFormat::Q4_0 }
+                    PleVramPlan::PackDirect {
+                        format: PleGpuFormat::Q4_0,
+                    }
                 } else if pack_row_bytes == 256 {
-                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Q4_0 }
+                    PleVramPlan::PackQuantizeBf16 {
+                        format: PleGpuFormat::Q4_0,
+                    }
                 } else {
                     anyhow::bail!(
                         "BARBATOS_QWEN4_PLE_VRAM_FMT=q4_0 requires a Q4_0/BF16 pack PLE section \
@@ -767,8 +797,8 @@ pub struct Qwen4Weights {
     /// GPU BF16 embedding table (`[248320, 2048]`), or `None` when CPU/mmap-offloaded
     /// (e.g., Q8_0 `token_embd.weight` or `BARBATOS_QWEN4_CPU_EMBED=1`, saving 515..1017 MiB VRAM).
     pub token_embd: Option<DeviceBuf>,
-    pub output: Option<DeviceBuf>,         // BF16 [248320, 2048] (when BARBATOS_QWEN4_BF16_HEAD=1)
-    pub output_q8_soa: Option<DeviceBuf>,  // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
+    pub output: Option<DeviceBuf>, // BF16 [248320, 2048] (when BARBATOS_QWEN4_BF16_HEAD=1)
+    pub output_q8_soa: Option<DeviceBuf>, // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
     pub output_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [248320, 2048] (when BARBATOS_QWEN4_NVFP4_LM_HEAD=1)
     pub output_hc: Qwen4HcWeights,
     pub layers: Vec<Qwen4LayerWeights>,
@@ -820,7 +850,11 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 
 /// Upload an AoS Q8_0 (or per-row scaled `dense_i8`) tensor repacked into SoA `[qs_all | ds_all]`
 /// for 128-bit `int4` coalesced loads, Blackwell PDL, and 256-thread SMEM-tiled `tile64` INT8 Tensor Core MMA.
-pub(crate) fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
+pub(crate) fn upload_q8_0_soa_tensor(
+    pack: &BasaltContainer,
+    name: &str,
+    stream: &CudaStream,
+) -> Result<(DeviceBuf, usize)> {
     let soa = if let Some(spec) = pack.tensor_meta(name) {
         let bytes = spec.bytes as usize;
         if !bytes.is_multiple_of(34) {
@@ -888,9 +922,12 @@ fn upload_nvfp4_dense_tensor(
             pack.read_tensor_into(name, &mut raw)
                 .with_context(|| format!("reading BF16 tensor '{name}'"))?;
             let mut vals = Vec::with_capacity(rows * cols);
-            vals.extend(raw.as_chunks::<2>().0.iter().map(|c| {
-                f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)
-            }));
+            vals.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)),
+            );
             nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
                 .map_err(|e| anyhow!("NVFP4 convert '{name}': {e}"))?
         } else if spec.type_id == 0 {
@@ -906,7 +943,9 @@ fn upload_nvfp4_dense_tensor(
             pack.read_tensor_into(name, &mut raw)
                 .with_context(|| format!("reading F32 tensor '{name}'"))?;
             let vals: Vec<f32> = raw
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
@@ -973,9 +1012,7 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
     stream: &CudaStream,
 ) -> Result<(DeviceBuf, usize)> {
     if cols == 0 || !cols.is_multiple_of(32) {
-        anyhow::bail!(
-            "tensor '{name}' cols={cols} must be a positive multiple of 32 for Q8_0 SoA"
-        );
+        anyhow::bail!("tensor '{name}' cols={cols} must be a positive multiple of 32 for Q8_0 SoA");
     }
     let Some(spec) = pack.tensor_meta(name) else {
         if pack.dense_i8_tensor(name).is_some() {
@@ -991,7 +1028,11 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
         .and_then(|n| n.checked_mul(2))
         .ok_or_else(|| anyhow!("tensor '{name}' BF16 byte size overflow ({rows}x{cols})"))?;
     if spec.bytes as usize != expected_bf16 {
-        anyhow::bail!("tensor '{name}' bytes {} != expected BF16 {}", spec.bytes, expected_bf16);
+        anyhow::bail!(
+            "tensor '{name}' bytes {} != expected BF16 {}",
+            spec.bytes,
+            expected_bf16
+        );
     }
     let mut raw = vec![0u8; expected_bf16];
     pack.read_tensor_into(name, &mut raw)?;
@@ -1077,7 +1118,11 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
     Ok((dev, soa_bytes))
 }
 
-pub(crate) fn upload_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
+pub(crate) fn upload_tensor(
+    pack: &BasaltContainer,
+    name: &str,
+    stream: &CudaStream,
+) -> Result<(DeviceBuf, usize)> {
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing Qwen4 tensor '{name}'"))?;
@@ -1178,7 +1223,8 @@ impl Qwen4Weights {
             vram += bo;
             (Some(out_bf), None, None)
         } else {
-            let (out_q8, bo) = upload_bf16_as_q8_0_soa(&pack, "output.weight", g.n_vocab, g.n_embd, stream)?;
+            let (out_q8, bo) =
+                upload_bf16_as_q8_0_soa(&pack, "output.weight", g.n_vocab, g.n_embd, stream)?;
             vram += bo;
             (None, Some(out_q8), None)
         };
@@ -1186,9 +1232,21 @@ impl Qwen4Weights {
         let force_bf16_hc = std::env::var("BARBATOS_QWEN4_BF16_HC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let load_hc = |norm_name: &str, down_name: &str, up_name: &str, inj_name: Option<&str>|
+        let load_hc = |norm_name: &str,
+                       down_name: &str,
+                       up_name: &str,
+                       inj_name: Option<&str>|
          -> Result<(Qwen4HcWeights, usize)> {
-            load_hc_weights(&pack, stream, force_bf16_hc, &g, norm_name, down_name, up_name, inj_name)
+            load_hc_weights(
+                &pack,
+                stream,
+                force_bf16_hc,
+                &g,
+                norm_name,
+                down_name,
+                up_name,
+                inj_name,
+            )
         };
 
         let (output_hc, b_ohc) = load_hc(
@@ -1229,7 +1287,8 @@ impl Qwen4Weights {
 
         let mut layers = Vec::with_capacity(g.n_layers);
         let mut base_expert_ptrs = Vec::with_capacity(g.n_layers);
-        let whole_layers: usize = if let Ok(v) = std::env::var("BARBATOS_METAL_WHOLE_EXPERT_LAYERS") {
+        let whole_layers: usize = if let Ok(v) = std::env::var("BARBATOS_METAL_WHOLE_EXPERT_LAYERS")
+        {
             v.parse::<usize>().unwrap_or(0)
         } else if cfg!(target_os = "macos") {
             // Auto-select whole-layer MTLResidencySet count within recommendedMaxWorkingSetSize
@@ -1237,11 +1296,12 @@ impl Qwen4Weights {
             let ws_total = barbatos_cuda_sys::mem_info(0)
                 .map(|(_free, total)| total as usize)
                 .unwrap_or(0);
-            let reserve_gib = if std::env::var("BARBATOS_QWEN4_DFLASH2_RESERVE").as_deref() == Ok("1") {
-                2.15
-            } else {
-                0.75
-            };
+            let reserve_gib =
+                if std::env::var("BARBATOS_QWEN4_DFLASH2_RESERVE").as_deref() == Ok("1") {
+                    2.15
+                } else {
+                    0.75
+                };
             // Dense weights across 40 layers (~1.76 GiB) + already-loaded embeddings/head (`vram`) + reserve
             let est_dense_bytes = vram + (g.n_layers * 45 * 1024 * 1024);
             let reserve_bytes = (reserve_gib * GIB) as usize;
@@ -1285,9 +1345,12 @@ impl Qwen4Weights {
             vram += b_ha + b_hf;
 
             let mixer = if g.full_pattern[l] {
-                let (attn_q, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_q.weight"), stream)?;
-                let (attn_k, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_k.weight"), stream)?;
-                let (attn_v, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_v.weight"), stream)?;
+                let (attn_q, b1) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_q.weight"), stream)?;
+                let (attn_k, b2) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_k.weight"), stream)?;
+                let (attn_v, b3) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_v.weight"), stream)?;
                 let (attn_output, attn_output_nvfp4, b4) = if nvfp4_dense_on {
                     let (m, b) = upload_nvfp4_dense_tensor(
                         &pack,
@@ -1299,11 +1362,17 @@ impl Qwen4Weights {
                     )?;
                     (None, Some(m), b)
                 } else {
-                    let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_output.weight"), stream)?;
+                    let (buf, b) = upload_q8_0_soa_tensor(
+                        &pack,
+                        &format!("{pfx}.attn_output.weight"),
+                        stream,
+                    )?;
                     (Some(buf), None, b)
                 };
-                let (attn_q_norm, b5) = upload_tensor(&pack, &format!("{pfx}.attn_q_norm.weight"), stream)?;
-                let (attn_k_norm, b6) = upload_tensor(&pack, &format!("{pfx}.attn_k_norm.weight"), stream)?;
+                let (attn_q_norm, b5) =
+                    upload_tensor(&pack, &format!("{pfx}.attn_q_norm.weight"), stream)?;
+                let (attn_k_norm, b6) =
+                    upload_tensor(&pack, &format!("{pfx}.attn_k_norm.weight"), stream)?;
                 let (idx_q_proj, b7) = upload_bf16_as_q8_0_soa(
                     &pack,
                     &format!("{pfx}.indexer.q_proj.weight"),
@@ -1318,8 +1387,10 @@ impl Qwen4Weights {
                     g.n_embd,
                     stream,
                 )?;
-                let (idx_q_norm, b9) = upload_tensor(&pack, &format!("{pfx}.indexer.q_norm.weight"), stream)?;
-                let (idx_k_norm, b10) = upload_tensor(&pack, &format!("{pfx}.indexer.k_norm.weight"), stream)?;
+                let (idx_q_norm, b9) =
+                    upload_tensor(&pack, &format!("{pfx}.indexer.q_norm.weight"), stream)?;
+                let (idx_k_norm, b10) =
+                    upload_tensor(&pack, &format!("{pfx}.indexer.k_norm.weight"), stream)?;
                 vram += b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10;
                 Qwen4MixerWeights::Qsa(Qwen4QsaWeights {
                     attn_q,
@@ -1335,8 +1406,10 @@ impl Qwen4Weights {
                     idx_k_norm,
                 })
             } else {
-                let (attn_qkv, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_qkv.weight"), stream)?;
-                let (attn_gate, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_gate.weight"), stream)?;
+                let (attn_qkv, b1) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_qkv.weight"), stream)?;
+                let (attn_gate, b2) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_gate.weight"), stream)?;
                 let (ssm_out, ssm_out_nvfp4, b3) = if nvfp4_dense_on {
                     let (m, b) = upload_nvfp4_dense_tensor(
                         &pack,
@@ -1348,7 +1421,8 @@ impl Qwen4Weights {
                     )?;
                     (None, Some(m), b)
                 } else {
-                    let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
+                    let (buf, b) =
+                        upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
                     (Some(buf), None, b)
                 };
                 let (ssm_alpha, b4) = upload_bf16_as_q8_0_soa(
@@ -1366,9 +1440,12 @@ impl Qwen4Weights {
                     stream,
                 )?;
                 let (ssm_a, b6) = upload_tensor(&pack, &format!("{pfx}.ssm_a"), stream)?;
-                let (ssm_dt_bias, b7) = upload_tensor(&pack, &format!("{pfx}.ssm_dt.bias"), stream)?;
-                let (ssm_conv1d, b8) = upload_tensor(&pack, &format!("{pfx}.ssm_conv1d.weight"), stream)?;
-                let (ssm_norm, b9) = upload_tensor(&pack, &format!("{pfx}.ssm_norm.weight"), stream)?;
+                let (ssm_dt_bias, b7) =
+                    upload_tensor(&pack, &format!("{pfx}.ssm_dt.bias"), stream)?;
+                let (ssm_conv1d, b8) =
+                    upload_tensor(&pack, &format!("{pfx}.ssm_conv1d.weight"), stream)?;
+                let (ssm_norm, b9) =
+                    upload_tensor(&pack, &format!("{pfx}.ssm_norm.weight"), stream)?;
                 vram += b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9;
                 Qwen4MixerWeights::Gdn(Qwen4GdnWeights {
                     attn_qkv,
@@ -1385,18 +1462,26 @@ impl Qwen4Weights {
             };
 
             let ple = if pack.tensor_meta(&format!("{pfx}.ple_key.weight")).is_some() {
-                let (key_proj, b1) = upload_tensor(&pack, &format!("{pfx}.ple_key.weight"), stream)?;
-                let (value_proj, b2) = upload_tensor(&pack, &format!("{pfx}.ple_value.weight"), stream)?;
-                let (conv1d, b3) = upload_tensor(&pack, &format!("{pfx}.ple_conv1d.weight"), stream)?;
-                let (norm_key, b4) = upload_tensor(&pack, &format!("{pfx}.ple_norm_key.weight"), stream)?;
-                let (norm_query, b5) = upload_tensor(&pack, &format!("{pfx}.ple_norm_query.weight"), stream)?;
-                let (norm_conv, b6) = upload_tensor(&pack, &format!("{pfx}.ple_norm_conv.weight"), stream)?;
+                let (key_proj, b1) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_key.weight"), stream)?;
+                let (value_proj, b2) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_value.weight"), stream)?;
+                let (conv1d, b3) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_conv1d.weight"), stream)?;
+                let (norm_key, b4) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_norm_key.weight"), stream)?;
+                let (norm_query, b5) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_norm_query.weight"), stream)?;
+                let (norm_conv, b6) =
+                    upload_tensor(&pack, &format!("{pfx}.ple_norm_conv.weight"), stream)?;
                 vram += b1 + b2 + b3 + b4 + b5 + b6;
-                let ple_spec = g
-                    .ple
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("layer {l} has PLE weights but geometry.ple metadata is missing"))?;
-                let mult = if pack.tensor_meta(&format!("{pfx}.ple_multipliers")).is_some() {
+                let ple_spec = g.ple.as_ref().ok_or_else(|| {
+                    anyhow!("layer {l} has PLE weights but geometry.ple metadata is missing")
+                })?;
+                let mult = if pack
+                    .tensor_meta(&format!("{pfx}.ple_multipliers"))
+                    .is_some()
+                {
                     let v = read_i64_vec(&pack, &format!("{pfx}.ple_multipliers"), 3)?;
                     [v[0], v[1], v[2]]
                 } else {
@@ -1413,7 +1498,10 @@ impl Qwen4Weights {
                         .offsets
                         .ok_or_else(|| anyhow!("missing PLE offsets in tensors and gguf_kv"))?
                 };
-                let vszs: [i64; 16] = if pack.tensor_meta(&format!("{pfx}.ple_vocab_sizes")).is_some() {
+                let vszs: [i64; 16] = if pack
+                    .tensor_meta(&format!("{pfx}.ple_vocab_sizes"))
+                    .is_some()
+                {
                     read_i64_vec(&pack, &format!("{pfx}.ple_vocab_sizes"), 16)?
                         .try_into()
                         .unwrap()
@@ -1434,9 +1522,9 @@ impl Qwen4Weights {
                     if off < 0 {
                         anyhow::bail!("layer {l} PLE head {h} offset={off} must be >= 0");
                     }
-                    let end = off
-                        .checked_add(vsz)
-                        .ok_or_else(|| anyhow!("layer {l} PLE head {h} offset+vocab_size overflow"))?;
+                    let end = off.checked_add(vsz).ok_or_else(|| {
+                        anyhow!("layer {l} PLE head {h} offset+vocab_size overflow")
+                    })?;
                     if end > ple_total_rows_i64 {
                         anyhow::bail!(
                             "layer {l} PLE head {h} range [{off}..{end}) exceeds PLE total_rows={ple_total_rows}"
@@ -1458,7 +1546,8 @@ impl Qwen4Weights {
                 None
             };
 
-            let (ffn_gate_inp, b1) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp.weight"), stream)?;
+            let (ffn_gate_inp, b1) =
+                upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp.weight"), stream)?;
             let (ffn_gate_shexp, ffn_gate_shexp_nvfp4, b2) = if nvfp4_dense_on {
                 let (m, b) = upload_nvfp4_dense_tensor(
                     &pack,
@@ -1470,7 +1559,8 @@ impl Qwen4Weights {
                 )?;
                 (None, Some(m), b)
             } else {
-                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
+                let (buf, b) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
                 (Some(buf), None, b)
             };
             let (ffn_up_shexp, ffn_up_shexp_nvfp4, b3) = if nvfp4_dense_on {
@@ -1484,7 +1574,8 @@ impl Qwen4Weights {
                 )?;
                 (None, Some(m), b)
             } else {
-                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
+                let (buf, b) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
                 (Some(buf), None, b)
             };
             let (ffn_down_shexp, ffn_down_shexp_nvfp4, b4) = if nvfp4_dense_on {
@@ -1498,10 +1589,12 @@ impl Qwen4Weights {
                 )?;
                 (None, Some(m), b)
             } else {
-                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
+                let (buf, b) =
+                    upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
                 (Some(buf), None, b)
             };
-            let (ffn_gate_inp_shexp, b5) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp_shexp.weight"), stream)?;
+            let (ffn_gate_inp_shexp, b5) =
+                upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp_shexp.weight"), stream)?;
             vram += b1 + b2 + b3 + b4 + b5;
 
             // Load contiguous routed experts for layer `l` (`n_expert * blob_bytes`)
@@ -1551,9 +1644,11 @@ impl Qwen4Weights {
                     .unwrap_or(false);
                 let experts_blob = if !disable_mmap {
                     if l < whole_layers {
-                        if let Some(mapped) =
-                            DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
-                        {
+                        if let Some(mapped) = DeviceBuf::map_file_readonly(
+                            pack.file(),
+                            espec.file_offset,
+                            layer_exp_bytes,
+                        )? {
                             mapped
                         } else if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
                             pack.file(),
@@ -1576,9 +1671,11 @@ impl Qwen4Weights {
                         blob_bytes,
                     )? {
                         mapped
-                    } else if let Some(mapped) =
-                        DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
-                    {
+                    } else if let Some(mapped) = DeviceBuf::map_file_readonly(
+                        pack.file(),
+                        espec.file_offset,
+                        layer_exp_bytes,
+                    )? {
                         mapped
                     } else {
                         let mut host_exp = vec![0u8; layer_exp_bytes];
@@ -1698,7 +1795,9 @@ impl Qwen4Weights {
         };
         let ple_vram_flag = std::env::var("BARBATOS_QWEN4_PLE_VRAM")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
 
         let ple_table_gpu = if let Some(ref ple_spec) = g.ple {
             let plan = resolve_ple_vram_plan(
@@ -1759,9 +1858,8 @@ impl Qwen4Weights {
                     })?;
                     const CHUNK: usize = 16 * 1024 * 1024;
                     let mut pinned = PinnedBuf::alloc(CHUNK.min(expected_bytes.max(1)))?;
-                    let mut file = std::fs::File::open(&path).with_context(|| {
-                        format!("opening {} PLE file={path}", format.label())
-                    })?;
+                    let mut file = std::fs::File::open(&path)
+                        .with_context(|| format!("opening {} PLE file={path}", format.label()))?;
                     let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
                     let st = stream.raw();
                     let mut off = 0usize;
@@ -1836,26 +1934,33 @@ impl Qwen4Weights {
                         )
                     })?;
                     const CHUNK_ROWS: usize = 131_072; // 32 MiB raw BF16 per streaming chunk
-                    let max_chunk_rows = CHUNK_ROWS.min(usize::try_from(ple_spec.total_rows)?.max(1));
+                    let max_chunk_rows =
+                        CHUNK_ROWS.min(usize::try_from(ple_spec.total_rows)?.max(1));
                     let mut src_chunk = vec![0u8; max_chunk_rows * 256];
                     let mut pinned = PinnedBuf::alloc((max_chunk_rows * dst_row_bytes).max(1))?;
-                    let mut file = std::fs::File::open(&path).with_context(|| {
-                        format!("opening BARBATOS_QWEN4_PLE_BF16_FILE={path}")
-                    })?;
+                    let mut file = std::fs::File::open(&path)
+                        .with_context(|| format!("opening BARBATOS_QWEN4_PLE_BF16_FILE={path}"))?;
                     let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
                     let st = stream.raw();
                     let mut rows_done = 0u64;
                     while rows_done < ple_spec.total_rows {
-                        let take_rows = ((ple_spec.total_rows - rows_done) as usize).min(max_chunk_rows);
+                        let take_rows =
+                            ((ple_spec.total_rows - rows_done) as usize).min(max_chunk_rows);
                         let src_slice = &mut src_chunk[..take_rows * 256];
                         use std::io::Read as _;
                         file.read_exact(src_slice)?;
                         let dst_bytes = take_rows * dst_row_bytes;
                         let dst_slice = &mut pinned.as_mut_slice()[..dst_bytes];
                         match format {
-                            PleGpuFormat::Q8_0 => quantize_ple_bf16_rows_to_q8_0(src_slice, dst_slice)?,
-                            PleGpuFormat::Nvfp4 => quantize_ple_bf16_rows_to_nvfp4(src_slice, dst_slice)?,
-                            PleGpuFormat::Q4_0 => quantize_ple_bf16_rows_to_q4_0(src_slice, dst_slice)?,
+                            PleGpuFormat::Q8_0 => {
+                                quantize_ple_bf16_rows_to_q8_0(src_slice, dst_slice)?
+                            }
+                            PleGpuFormat::Nvfp4 => {
+                                quantize_ple_bf16_rows_to_nvfp4(src_slice, dst_slice)?
+                            }
+                            PleGpuFormat::Q4_0 => {
+                                quantize_ple_bf16_rows_to_q4_0(src_slice, dst_slice)?
+                            }
                             PleGpuFormat::Bf16 => dst_slice.copy_from_slice(src_slice),
                         }
                         let dst_off = (rows_done as usize) * dst_row_bytes;
@@ -1987,7 +2092,9 @@ impl Qwen4Weights {
                         let dst_slice = &mut pinned.as_mut_slice()[..dst_bytes];
                         match format {
                             PleGpuFormat::Q8_0 => quantize_ple_bf16_rows_to_q8_0(slice, dst_slice)?,
-                            PleGpuFormat::Nvfp4 => quantize_ple_bf16_rows_to_nvfp4(slice, dst_slice)?,
+                            PleGpuFormat::Nvfp4 => {
+                                quantize_ple_bf16_rows_to_nvfp4(slice, dst_slice)?
+                            }
                             PleGpuFormat::Q4_0 => quantize_ple_bf16_rows_to_q4_0(slice, dst_slice)?,
                             PleGpuFormat::Bf16 => dst_slice.copy_from_slice(slice),
                         }
@@ -2394,41 +2501,95 @@ mod tests {
 
         // NVMe always takes precedence over VRAM flags/files.
         assert_eq!(
-            resolve_ple_vram_plan(true, true, Some(PleGpuFormat::Nvfp4), Some("bf16.bin".into()), None, None, 72).unwrap(),
+            resolve_ple_vram_plan(
+                true,
+                true,
+                Some(PleGpuFormat::Nvfp4),
+                Some("bf16.bin".into()),
+                None,
+                None,
+                72
+            )
+            .unwrap(),
             None
         );
         // BF16 file alone defaults to Bf16 direct.
         assert_eq!(
-            resolve_ple_vram_plan(false, false, None, Some("bf16.bin".into()), None, None, 72).unwrap(),
-            Some(PleVramPlan::DirectFile { path: "bf16.bin".into(), format: PleGpuFormat::Bf16 })
+            resolve_ple_vram_plan(false, false, None, Some("bf16.bin".into()), None, None, 72)
+                .unwrap(),
+            Some(PleVramPlan::DirectFile {
+                path: "bf16.bin".into(),
+                format: PleGpuFormat::Bf16
+            })
         );
         // BF16 file + VRAM_FMT=q8_0 -> stream-quantize BF16 -> Q8_0.
         assert_eq!(
-            resolve_ple_vram_plan(false, false, Some(PleGpuFormat::Q8_0), Some("bf16.bin".into()), None, None, 72).unwrap(),
-            Some(PleVramPlan::QuantizeBf16File { path: "bf16.bin".into(), format: PleGpuFormat::Q8_0 })
+            resolve_ple_vram_plan(
+                false,
+                false,
+                Some(PleGpuFormat::Q8_0),
+                Some("bf16.bin".into()),
+                None,
+                None,
+                72
+            )
+            .unwrap(),
+            Some(PleVramPlan::QuantizeBf16File {
+                path: "bf16.bin".into(),
+                format: PleGpuFormat::Q8_0
+            })
         );
         // BF16 file + VRAM_FMT=nvfp4 -> stream-quantize BF16 -> NVFP4.
         assert_eq!(
-            resolve_ple_vram_plan(false, false, Some(PleGpuFormat::Nvfp4), Some("bf16.bin".into()), None, None, 72).unwrap(),
-            Some(PleVramPlan::QuantizeBf16File { path: "bf16.bin".into(), format: PleGpuFormat::Nvfp4 })
+            resolve_ple_vram_plan(
+                false,
+                false,
+                Some(PleGpuFormat::Nvfp4),
+                Some("bf16.bin".into()),
+                None,
+                None,
+                72
+            )
+            .unwrap(),
+            Some(PleVramPlan::QuantizeBf16File {
+                path: "bf16.bin".into(),
+                format: PleGpuFormat::Nvfp4
+            })
         );
         // Pre-quantized NVFP4 / Q8 files load directly even without VRAM_FMT.
         assert_eq!(
-            resolve_ple_vram_plan(false, false, None, None, None, Some("ple.nvfp4".into()), 72).unwrap(),
-            Some(PleVramPlan::DirectFile { path: "ple.nvfp4".into(), format: PleGpuFormat::Nvfp4 })
+            resolve_ple_vram_plan(false, false, None, None, None, Some("ple.nvfp4".into()), 72)
+                .unwrap(),
+            Some(PleVramPlan::DirectFile {
+                path: "ple.nvfp4".into(),
+                format: PleGpuFormat::Nvfp4
+            })
         );
         assert_eq!(
-            resolve_ple_vram_plan(false, false, None, None, Some("ple.q8".into()), None, 72).unwrap(),
-            Some(PleVramPlan::DirectFile { path: "ple.q8".into(), format: PleGpuFormat::Q8_0 })
+            resolve_ple_vram_plan(false, false, None, None, Some("ple.q8".into()), None, 72)
+                .unwrap(),
+            Some(PleVramPlan::DirectFile {
+                path: "ple.q8".into(),
+                format: PleGpuFormat::Q8_0
+            })
         );
         // PLE_VRAM=1 alone defaults to pack's Q4_0.
         assert_eq!(
             resolve_ple_vram_plan(false, true, None, None, None, None, 72).unwrap(),
-            Some(PleVramPlan::PackDirect { format: PleGpuFormat::Q4_0 })
+            Some(PleVramPlan::PackDirect {
+                format: PleGpuFormat::Q4_0
+            })
         );
         // PLE_VRAM=1 + VRAM_FMT=nvfp4 on a Q4_0 pack errors cleanly instead of silently loading Q4_0.
-        assert!(
-            resolve_ple_vram_plan(false, true, Some(PleGpuFormat::Nvfp4), None, None, None, 72).is_err()
-        );
+        assert!(resolve_ple_vram_plan(
+            false,
+            true,
+            Some(PleGpuFormat::Nvfp4),
+            None,
+            None,
+            None,
+            72
+        )
+        .is_err());
     }
 }

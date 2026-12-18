@@ -4,9 +4,9 @@
 //! - Request line:  `{"method": "...", "params": {...}}\n`
 //! - Response line: `{"ok": true, "output": "...", "ms": 1.23}\n` or `{"ok": false, "error": "...", "ms": 0.45}\n`
 
+use std::net::SocketAddr;
 #[cfg(not(unix))]
 use std::net::{IpAddr, Ipv4Addr};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,7 +51,10 @@ pub fn method_aware_timeout(method: &str, params: &Value, base: Duration) -> Dur
             };
             let requested_s = params
                 .get("timeout_s")
-                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
                 .filter(|v| *v > 0.0)
                 .unwrap_or(default_s);
             let requested = Duration::from_secs_f64(requested_s.min(30.0));
@@ -398,7 +401,10 @@ impl TirWorkerClient {
                     Err(e) => return Err(e),
                 }
                 let stream = UnixStream::connect(path).await.map_err(|e| {
-                    anyhow!("failed to connect to TIR worker socket {}: {e}", path.display())
+                    anyhow!(
+                        "failed to connect to TIR worker socket {}: {e}",
+                        path.display()
+                    )
                 })?;
                 let cred = stream.peer_cred().with_context(|| {
                     format!(
@@ -553,12 +559,8 @@ impl TirWorkerClient {
             };
 
             let active_gen = active.generation;
-            match send_and_read_line(
-                &mut active.reader,
-                payload,
-                self.config.max_rpc_line_bytes,
-            )
-            .await
+            match send_and_read_line(&mut active.reader, payload, self.config.max_rpc_line_bytes)
+                .await
             {
                 Ok(line) => {
                     active.last_used = Instant::now();
@@ -605,7 +607,10 @@ impl TirWorkerClient {
             return redacted;
         }
         let clipped = truncate_utf8(&redacted, self.config.max_output_bytes);
-        format!("{clipped}\n... [truncated at {} bytes]", self.config.max_output_bytes)
+        format!(
+            "{clipped}\n... [truncated at {} bytes]",
+            self.config.max_output_bytes
+        )
     }
 }
 
@@ -702,10 +707,7 @@ mod pool_tests {
     #[test]
     fn method_aware_timeout_extends_sandbox_calls_only() {
         let base = Duration::from_millis(2500);
-        assert_eq!(
-            method_aware_timeout("fs_inspect", &json!({}), base),
-            base
-        );
+        assert_eq!(method_aware_timeout("fs_inspect", &json!({}), base), base);
         // No timeout_s given: sandbox_test uses 6s + 3s grace = 9s.
         assert_eq!(
             method_aware_timeout("sandbox_test", &json!({}), base),
@@ -822,7 +824,9 @@ mod pool_tests {
             set2.spawn(async move { c.call("fs_inspect", json!({"op": "stat"})).await });
         }
         while let Some(res) = set2.join_next().await {
-            let r = res.unwrap().expect("stale pool retry must succeed with fresh dial");
+            let r = res
+                .unwrap()
+                .expect("stale pool retry must succeed with fresh dial");
             assert!(r.ok && r.output == "fresh-ok");
         }
 

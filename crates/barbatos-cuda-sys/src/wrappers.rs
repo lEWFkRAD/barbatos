@@ -86,7 +86,6 @@ pub struct BarbatosLogitPenaltyDesc {
     pub pad2: i32,
 }
 
-
 /// Active GPU execution backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuBackendKind {
@@ -639,10 +638,12 @@ impl DeviceBuf {
         dst: &mut [u8],
         stream: &CudaStream,
     ) -> Result<()> {
-        let end = byte_offset.checked_add(dst.len()).ok_or(CudaError::SizeMismatch {
-            expected: self.bytes,
-            actual: usize::MAX,
-        })?;
+        let end = byte_offset
+            .checked_add(dst.len())
+            .ok_or(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: usize::MAX,
+            })?;
         if end > self.bytes {
             return Err(CudaError::SizeMismatch {
                 expected: self.bytes,
@@ -1152,7 +1153,11 @@ impl VmmBuf {
                         // before unmapping the shared chunk at `self.va + offset`.
                         let mut tmp_va = 0u64;
                         check(unsafe {
-                            ffi::barbatos_vmm_reserve(self.chunk_bytes, self.chunk_bytes, &mut tmp_va)
+                            ffi::barbatos_vmm_reserve(
+                                self.chunk_bytes,
+                                self.chunk_bytes,
+                                &mut tmp_va,
+                            )
                         })?;
                         let map_res = unsafe {
                             ffi::barbatos_vmm_map(
@@ -1254,13 +1259,7 @@ impl VmmBuf {
         if self.writable[chunk_idx] {
             let offset = chunk_idx * self.chunk_bytes;
             check(unsafe {
-                ffi::barbatos_vmm_set_access(
-                    self.va,
-                    offset,
-                    self.chunk_bytes,
-                    self.device_id,
-                    1,
-                )
+                ffi::barbatos_vmm_set_access(self.va, offset, self.chunk_bytes, self.device_id, 1)
             })?;
             self.writable[chunk_idx] = false;
         }
@@ -1358,10 +1357,12 @@ impl VmmBuf {
         dst: &mut [u8],
         stream: &CudaStream,
     ) -> Result<()> {
-        let end = byte_offset.checked_add(dst.len()).ok_or(CudaError::SizeMismatch {
-            expected: self.logical_bytes,
-            actual: usize::MAX,
-        })?;
+        let end = byte_offset
+            .checked_add(dst.len())
+            .ok_or(CudaError::SizeMismatch {
+                expected: self.logical_bytes,
+                actual: usize::MAX,
+            })?;
         if end > self.logical_bytes {
             return Err(CudaError::SizeMismatch {
                 expected: self.logical_bytes,
@@ -1424,4 +1425,3 @@ impl Drop for VmmBuf {
         }
     }
 }
-

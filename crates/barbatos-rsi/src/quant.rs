@@ -67,8 +67,7 @@ pub const E2M1_MAX: f32 = 6.0;
 /// Exact signed E2M1 lookup table (4-bit code -> float value).
 /// Codes `0..8` are `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`; codes `8..16` carry the sign bit.
 pub const E2M1_LUT: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
 /// Compile-time lookup table of all 127 finite non-negative UE4M3 values (`0x00..=0x7E`).
@@ -662,7 +661,8 @@ mod tests {
                 s ^= s >> 12;
                 s ^= s << 25;
                 s ^= s >> 27;
-                let u = ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+                let u =
+                    ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
                 sum += u - 0.5;
             }
             out.push(sum * scale);
@@ -681,7 +681,11 @@ mod tests {
             err += d * d;
             mae += d.abs();
         }
-        let snr_db = if err > 0.0 { 10.0 * (sig / err).log10() } else { f64::INFINITY };
+        let snr_db = if err > 0.0 {
+            10.0 * (sig / err).log10()
+        } else {
+            f64::INFINITY
+        };
         (snr_db, mae / orig.len() as f64)
     }
 
@@ -709,7 +713,11 @@ mod tests {
             let bits = f32_to_f16_bits(val);
             assert_eq!(bits, expected_bits, "f32_to_f16_bits({val})");
             let back = f16_bits_to_f32(bits);
-            assert_eq!(back.to_bits(), val.to_bits(), "f16_bits_to_f32(0x{bits:04X})");
+            assert_eq!(
+                back.to_bits(),
+                val.to_bits(),
+                "f16_bits_to_f32(0x{bits:04X})"
+            );
         }
         assert!(f16_bits_to_f32(0x7C00).is_infinite());
         assert!(f16_bits_to_f32(0x7E00).is_nan());
@@ -724,9 +732,16 @@ mod tests {
         assert_eq!(ue4m3_to_f32(0x38), 1.0); // e=7, m=0 -> 1.0
         for c in 0u8..=126 {
             let v = ue4m3_to_f32(c);
-            assert_eq!(f32_to_ue4m3(v), c, "exact roundtrip failed for code {c} ({v})");
+            assert_eq!(
+                f32_to_ue4m3(v),
+                c,
+                "exact roundtrip failed for code {c} ({v})"
+            );
             if c > 0 {
-                assert!(v > ue4m3_to_f32(c - 1), "UE4M3 table must be strictly monotonic");
+                assert!(
+                    v > ue4m3_to_f32(c - 1),
+                    "UE4M3 table must be strictly monotonic"
+                );
             }
         }
     }
@@ -777,9 +792,15 @@ mod tests {
     #[test]
     fn pack_full_inkling2_expert_blobs_exact_sizes() {
         // Use fast deterministic pattern across full [1152, 2304] matrices.
-        let gate: Vec<f32> = (0..EXPERT_MATRIX_ELEMS).map(|i| ((i % 97) as f32 - 48.0) * 0.002).collect();
-        let up: Vec<f32> = (0..EXPERT_MATRIX_ELEMS).map(|i| ((i % 89) as f32 - 44.0) * 0.0015).collect();
-        let down: Vec<f32> = (0..EXPERT_MATRIX_ELEMS).map(|i| ((i % 83) as f32 - 41.0) * 0.001).collect();
+        let gate: Vec<f32> = (0..EXPERT_MATRIX_ELEMS)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
+            .collect();
+        let up: Vec<f32> = (0..EXPERT_MATRIX_ELEMS)
+            .map(|i| ((i % 89) as f32 - 44.0) * 0.0015)
+            .collect();
+        let down: Vec<f32> = (0..EXPERT_MATRIX_ELEMS)
+            .map(|i| ((i % 83) as f32 - 41.0) * 0.001)
+            .collect();
 
         let nvfp4_blob = pack_nvfp4_expert_blob(&gate, &up, &down);
         assert_eq!(nvfp4_blob.len(), 4_478_992);
@@ -819,19 +840,29 @@ mod tests {
         let mut nv_blob = vec![0u8; NVFP4_EXPERT_BLOB_BYTES];
         pack.read_expert_blob_into(0, 0, &mut nv_blob).unwrap();
         let (g, u, d, scales) = unpack_nvfp4_expert_blob(&nv_blob).unwrap();
-        assert!(scales.iter().all(|&s| s > 0.0 && s.is_finite()), "bad tail scales: {scales:?}");
+        assert!(
+            scales.iter().all(|&s| s > 0.0 && s.is_finite()),
+            "bad tail scales: {scales:?}"
+        );
         assert!(g.iter().all(|v| v.is_finite()));
         assert!(u.iter().all(|v| v.is_finite()));
         assert!(d.iter().all(|v| v.is_finite()));
-        let g_rms = (g.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / g.len() as f64).sqrt();
-        assert!(g_rms > 1e-4 && g_rms < 1.0, "unexpected L0E0 gate RMS: {g_rms}");
+        let g_rms =
+            (g.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / g.len() as f64).sqrt();
+        assert!(
+            g_rms > 1e-4 && g_rms < 1.0,
+            "unexpected L0E0 gate RMS: {g_rms}"
+        );
 
         // Re-quantizing already-NVFP4 weights through our packer must preserve very high SNR.
         let repacked = pack_nvfp4_expert_blob(&g, &u, &d);
         assert_eq!(repacked.len(), NVFP4_EXPERT_BLOB_BYTES);
         let (g_re, _, _, _) = unpack_nvfp4_expert_blob(&repacked).unwrap();
         let (re_snr, _) = snr_and_mae(&g, &g_re);
-        assert!(re_snr > 24.0, "NVFP4 re-quantize SNR unexpectedly low: {re_snr:.2} dB");
+        assert!(
+            re_snr > 24.0,
+            "NVFP4 re-quantize SNR unexpectedly low: {re_snr:.2} dB"
+        );
 
         // Layer 20, Expert 0: Q8_0 (8,460,288 bytes)
         let mut q8_blob = vec![0u8; Q8_0_EXPERT_BLOB_BYTES];
@@ -840,8 +871,12 @@ mod tests {
         assert!(g20.iter().all(|v| v.is_finite()));
         assert!(u20.iter().all(|v| v.is_finite()));
         assert!(d20.iter().all(|v| v.is_finite()));
-        let g20_rms = (g20.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / g20.len() as f64).sqrt();
-        assert!(g20_rms > 1e-4 && g20_rms < 1.0, "unexpected L20E0 gate RMS: {g20_rms}");
+        let g20_rms =
+            (g20.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / g20.len() as f64).sqrt();
+        assert!(
+            g20_rms > 1e-4 && g20_rms < 1.0,
+            "unexpected L20E0 gate RMS: {g20_rms}"
+        );
     }
 
     #[test]
@@ -856,7 +891,9 @@ mod tests {
         let (blks, outer) = try_quantize_nvfp4_matrix(&sub).unwrap();
         assert!(outer.is_finite() && outer > 0.0);
         assert!(validate_nvfp4_scales(&blks).is_ok());
-        assert!(dequantize_nvfp4_matrix(&blks, outer, 64).iter().all(|&v| v == 0.0));
+        assert!(dequantize_nvfp4_matrix(&blks, outer, 64)
+            .iter()
+            .all(|&v| v == 0.0));
 
         // OCP E4M3FN sign bit parity + scale validation rejecting >= 0x7F.
         assert_eq!(ue4m3_to_f32(0xB8), -1.0);

@@ -158,11 +158,7 @@ impl Qwen4Executor {
         }
         prof.lap(ProfBucket::MoeR, &self.stream)?;
         // Shared expert: fused 3-4 launch NVFP4 dense path when enabled, else fused Q8_0 paths.
-        if let (
-            Some(gate_w),
-            Some(up_w),
-            Some(down_w),
-        ) = (
+        if let (Some(gate_w), Some(up_w), Some(down_w)) = (
             lw.ffn_gate_shexp_nvfp4.as_ref(),
             lw.ffn_up_shexp_nvfp4.as_ref(),
             lw.ffn_down_shexp_nvfp4.as_ref(),
@@ -170,9 +166,8 @@ impl Qwen4Executor {
             let n_ff = g.n_ff_shared as i32;
             #[cfg(target_os = "linux")]
             let used_fused_nvfp4_shexp = {
-                let need = unsafe {
-                    ffi::barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows_i, h_dim, n_ff)
-                };
+                let need =
+                    unsafe { ffi::barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows_i, h_dim, n_ff) };
                 if need <= self.scratch.moe_scratch_aux.bytes() {
                     check(unsafe {
                         ffi::barbatos_qwen4_nvfp4_shexp_fused_f32(
@@ -432,41 +427,38 @@ impl Qwen4Executor {
         prof.lap(ProfBucket::MoeS, &self.stream)?;
         let has_post_exit =
             (eff_passes > 1 && l + 1 == self.loop_cfg.loop_end) || has_post_layer_tap;
-        let next_norm_ptr: Option<*const f32> = if rows >= 1
-            && hc_c == 4
-            && (h_dim & 31) == 0
-            && g.hc_lowrank == 256
-            && !has_post_exit
-        {
-            if vi + 1 < visits.len() {
-                let nv = &visits[vi + 1];
-                let nl = nv.layer;
-                let has_ple = self.weights.layers[nl].ple.is_some();
-                if !has_ple
-                    && self.weights.layers[nl].hc_attn.down_q8_soa.is_some()
-                    && self.weights.layers[nl].hc_attn.up_q8_soa.is_some()
-                {
-                    Some(self.weights.layers[nl].hc_attn.norm.as_ptr() as *const f32)
+        let next_norm_ptr: Option<*const f32> =
+            if rows >= 1 && hc_c == 4 && (h_dim & 31) == 0 && g.hc_lowrank == 256 && !has_post_exit
+            {
+                if vi + 1 < visits.len() {
+                    let nv = &visits[vi + 1];
+                    let nl = nv.layer;
+                    let has_ple = self.weights.layers[nl].ple.is_some();
+                    if !has_ple
+                        && self.weights.layers[nl].hc_attn.down_q8_soa.is_some()
+                        && self.weights.layers[nl].hc_attn.up_q8_soa.is_some()
+                    {
+                        Some(self.weights.layers[nl].hc_attn.norm.as_ptr() as *const f32)
+                    } else {
+                        None
+                    }
+                } else if should_fuse_last_layer_output_hc(
+                    capture_spec_snaps,
+                    ctx.mixed_prefill_rows,
+                    compute_last_logits,
+                    ctx.is_batch,
+                    rows,
+                    self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some(),
+                    self.weights.output_hc.down_q8_soa.is_some()
+                        && self.weights.output_hc.up_q8_soa.is_some(),
+                ) {
+                    Some(self.weights.output_hc.norm.as_ptr() as *const f32)
                 } else {
                     None
                 }
-            } else if should_fuse_last_layer_output_hc(
-                capture_spec_snaps,
-                ctx.mixed_prefill_rows,
-                compute_last_logits,
-                ctx.is_batch,
-                rows,
-                self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some(),
-                self.weights.output_hc.down_q8_soa.is_some()
-                    && self.weights.output_hc.up_q8_soa.is_some(),
-            ) {
-                Some(self.weights.output_hc.norm.as_ptr() as *const f32)
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         if let Some(nn_ptr) = next_norm_ptr {
             if rows == 1 {
                 check(unsafe {

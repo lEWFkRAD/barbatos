@@ -20,8 +20,8 @@ pub use dual_motor::{
     Qwen4TirOptions, RequestJournalEntry, ThreePoolTokenBudget,
 };
 pub use executor::{
-    sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
-    MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
+    sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode, MicroSlotTables,
+    PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
 };
 pub use qwen4::{
     compute_ple_row_ids, KvQuant, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
@@ -37,5 +37,5 @@ pub use qwen4_weights::{
     Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MixerWeights, Qwen4PleLayerWeights,
     Qwen4QsaWeights, Qwen4Weights,
 };
-pub use runtime::{ChatTurnRequest, EngineConfig, EngineEvent, BarbatosEngine, TurnPriority};
+pub use runtime::{BarbatosEngine, ChatTurnRequest, EngineConfig, EngineEvent, TurnPriority};
 pub use weights::{Inkling2Weights, LayerWeights, LoopCtrlWeights};

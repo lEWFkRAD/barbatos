@@ -8,10 +8,11 @@ pub mod draft_controller;
 pub mod forward;
 pub mod generate;
 pub mod grammar;
-pub mod graphs;
 pub(crate) mod graph_probe;
-pub mod loop_guard;
+pub mod graphs;
 pub mod lookup_index;
+pub mod loop_guard;
+pub(crate) mod nvfp4_dense;
 #[cfg(target_os = "linux")]
 mod packed_execute;
 pub(crate) mod packed_verify;
@@ -28,7 +29,6 @@ pub mod speculative;
 pub mod tir_runner;
 mod verify_dispatch;
 mod verify_fast;
-pub(crate) mod nvfp4_dense;
 pub mod vision;
 pub mod vision_preprocess;
 pub mod vision_splice;
@@ -50,7 +50,6 @@ pub use prefix_pool::{PrefixCheckpoint, PrefixCheckpointPool};
 pub use rejection::DraftTokenDist;
 pub use runtime_config::Qwen4RuntimeConfig;
 pub use sampling::Qwen4SamplingParams;
-pub use verify_fast::SpecFlagsSnapshot;
 pub use scratch::compute_ple_row_ids;
 pub use slot::{
     KvQuant, Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu,
@@ -58,6 +57,7 @@ pub use slot::{
 };
 pub use spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 pub use speculative::Qwen4SpecStepResult;
+pub use verify_fast::SpecFlagsSnapshot;
 
 use scratch::{Qwen4BatchSpecBuf, Qwen4Scratch, Qwen4SpecSnapBuf, Qwen4TreeSpecBuf};
 use slot::ACTIVE_QWEN4_LOOP_FP;
@@ -96,10 +96,8 @@ const SPEC24_VERIFY_ROWS: usize = 2 * QWEN4_BATCH_SPEC_MAX_B_SPEC24;
 // Legacy: B=6, K=4 -> 18. K8 (24-row budget): B=3, K=8 -> 21. K8 (32-row budget): B=4, K=8 -> 28.
 pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS_LEGACY: usize =
     QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K_LEGACY - 1);
-pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS_K8_24R: usize =
-    3 * (QWEN4_BATCH_SPEC_MAX_K - 1);
-pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS: usize =
-    4 * (QWEN4_BATCH_SPEC_MAX_K - 1);
+pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS_K8_24R: usize = 3 * (QWEN4_BATCH_SPEC_MAX_K - 1);
+pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS: usize = 4 * (QWEN4_BATCH_SPEC_MAX_K - 1);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_WIDE * 2 <= QWEN4_BATCH_SPEC_MAX_ROWS);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_EXTENDED <= QWEN4_BATCH_SPEC_MAX_SNAPS_LEGACY);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_SNAPS == 28);
@@ -108,7 +106,11 @@ const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_SPEC24 <= QWEN4_MAX_BATCH_DECODE);
 const _: () = assert!(SPEC24_VERIFY_ROWS <= QWEN4_MAX_BATCH_DECODE_64);
 
 pub fn qwen4_batch_spec_max_b_for(wide: bool) -> usize {
-    if wide { QWEN4_BATCH_SPEC_MAX_B_WIDE } else { QWEN4_BATCH_SPEC_MAX_B }
+    if wide {
+        QWEN4_BATCH_SPEC_MAX_B_WIDE
+    } else {
+        QWEN4_BATCH_SPEC_MAX_B
+    }
 }
 
 pub(crate) fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
@@ -184,7 +186,11 @@ pub(crate) fn verify_row_capacity_for(max_b: usize, k8: bool, verify32: bool) ->
 }
 
 pub(super) fn verify_row_capacity(max_b: usize) -> usize {
-    verify_row_capacity_for(max_b, qwen4_batch_spec_k8_enabled(), qwen4_verify32_available())
+    verify_row_capacity_for(
+        max_b,
+        qwen4_batch_spec_k8_enabled(),
+        qwen4_verify32_available(),
+    )
 }
 
 pub(crate) fn verify_snap_capacity_for(max_b: usize, k8: bool, verify32: bool) -> usize {
@@ -200,7 +206,11 @@ pub(crate) fn verify_snap_capacity_for(max_b: usize, k8: bool, verify32: bool) -
 }
 
 pub(super) fn verify_snap_capacity(max_b: usize) -> usize {
-    verify_snap_capacity_for(max_b, qwen4_batch_spec_k8_enabled(), qwen4_verify32_available())
+    verify_snap_capacity_for(
+        max_b,
+        qwen4_batch_spec_k8_enabled(),
+        qwen4_verify32_available(),
+    )
 }
 
 #[inline]
@@ -346,12 +356,7 @@ pub fn qwen4_tree_spec_nodes() -> usize {
 ///   `B=5 -> 3 (20r)`, `B=6 -> 3 (24r)`.
 /// - `B=2..=6` with `!k8`: `3 (K=4)` across `B=2..=6`.
 /// - `B=7..=24`: wide tiers extend width only (`B=7..=8 -> 2`, `B=9..=max_b -> 1`).
-pub(crate) fn batch_draft_limit_for(
-    b: usize,
-    max_b: usize,
-    k8: bool,
-    verify32: bool,
-) -> usize {
+pub(crate) fn batch_draft_limit_for(b: usize, max_b: usize, k8: bool, verify32: bool) -> usize {
     if !(2..=max_b.min(QWEN4_BATCH_SPEC_MAX_B_SPEC24)).contains(&b) {
         return 0;
     }
@@ -496,8 +501,7 @@ pub struct Qwen4Executor {
     /// Cached Blackwell CUDA Graphs for bucketed mixed piggyback (`M = P + B ∈ {128, 256}`),
     /// 100% slot-UID-agnostic for both prefill and decode slots, keyed by
     /// `(cfg_key, p_len, b_len, qsa_regime)` (`0` = exact `pos+P<=2048`, `1` = sparse 1-wave).
-    mixed_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
+    mixed_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
     /// Per-slot EMA draft acceptance rate feeding the packed lane selector.
     packed_slot_ema: std::collections::HashMap<u64, f32>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.

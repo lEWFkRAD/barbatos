@@ -7,8 +7,8 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
 use barbatos_loader::ModelPack;
 
-use super::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use super::forward::ForwardChunkOpts;
+use super::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
     qwen4_graphs_enabled, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
@@ -81,15 +81,19 @@ impl Qwen4Executor {
 
         let ema: Vec<f32> = slots
             .iter()
-            .map(|s| self.packed_slot_ema.get(&s.slot_uid).copied().unwrap_or(0.75))
+            .map(|s| {
+                self.packed_slot_ema
+                    .get(&s.slot_uid)
+                    .copied()
+                    .unwrap_or(0.75)
+            })
             .collect();
         let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
         let total_snaps: usize = depths.iter().map(|&d| d as usize).sum();
         if total_snaps == 0 {
             // No lane can draft: fall back cleanly to ordinary 1-token batch decode.
-            let toks = self.forward_batch_1tok_sampled_with_overlay(
-                slots, anchors, samplings, overlay,
-            )?;
+            let toks =
+                self.forward_batch_1tok_sampled_with_overlay(slots, anchors, samplings, overlay)?;
             let mut out = Vec::with_capacity(b_len);
             for bi in 0..b_len {
                 out.push(Qwen4SpecStepResult {
@@ -129,13 +133,8 @@ impl Qwen4Executor {
                 .ok_or_else(|| anyhow::anyhow!("packed verify requires DFlash2 runtime"))?;
             if gpu_indices.len() == 1 {
                 let bi = gpu_indices[0];
-                let (d_ids, _scores) = df2.draft_single(
-                    &mut slots[bi].spec,
-                    anchors[bi],
-                    pos0s[bi],
-                    1,
-                    &backend,
-                )?;
+                let (d_ids, _scores) =
+                    df2.draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], 1, &backend)?;
                 if d_ids.len() != 1 {
                     bail!(
                         "DFlash2 packed lane {bi}: expected 1 proposal, got {}",
@@ -207,9 +206,7 @@ impl Qwen4Executor {
         let t_s1 = std::time::Instant::now();
 
         if total_rows > self.max_exec_rows || !self.scratch.supports_verify_rows(total_rows) {
-            bail!(
-                "Insufficient packed verification scratch for B={b_len} rows={total_rows}"
-            );
+            bail!("Insufficient packed verification scratch for B={b_len} rows={total_rows}");
         }
 
         // 3. Stage per-lane PLE row IDs and optional CPU token embeddings.
@@ -393,9 +390,7 @@ impl Qwen4Executor {
         if self.scratch.packed_lanes_pinned.bytes() < lane_bytes
             || self.scratch.packed_lanes_dev.bytes() < lane_bytes
         {
-            bail!(
-                "packed_lanes staging overflow: need {lane_bytes} B (B={b_len})"
-            );
+            bail!("packed_lanes staging overflow: need {lane_bytes} B (B={b_len})");
         }
         unsafe {
             let dst = std::slice::from_raw_parts_mut(
@@ -408,9 +403,7 @@ impl Qwen4Executor {
         if self.scratch.packed_row_start_len_pinned.bytes() < rsl_bytes
             || self.scratch.packed_row_start_len_dev.bytes() < rsl_bytes
         {
-            bail!(
-                "packed_row_start_len staging overflow: need {rsl_bytes} B (rows={total_rows})"
-            );
+            bail!("packed_row_start_len staging overflow: need {rsl_bytes} B (rows={total_rows})");
         }
         unsafe {
             let dst = std::slice::from_raw_parts_mut(
@@ -467,8 +460,7 @@ impl Qwen4Executor {
             total_rows,
             total_snaps,
         );
-        let use_graph =
-            barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        let use_graph = barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
         let shape = GraphShape::new(GraphBank::Verify, b_len, total_rows, true);
         let mut ran_via_graph = false;
         if use_graph {
@@ -702,7 +694,11 @@ impl Qwen4Executor {
         for (bi, s) in slots.iter().enumerate() {
             if depths[bi] == 1 {
                 let prev = if ema[bi].is_nan() { 0.75 } else { ema[bi] };
-                let accepted_draft = if keep_lens_usize[bi] > 1 { 1.0f32 } else { 0.0f32 };
+                let accepted_draft = if keep_lens_usize[bi] > 1 {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
                 let next_ema = 0.7f32 * prev + 0.3f32 * accepted_draft;
                 let uid = s.slot_uid;
                 if !self.packed_slot_ema.contains_key(&uid) && self.packed_slot_ema.len() >= 256 {

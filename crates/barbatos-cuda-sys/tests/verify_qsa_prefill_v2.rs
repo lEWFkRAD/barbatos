@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
 mod common;
 
-use barbatos_cuda_sys::{check, device_count, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{
+    check, device_count, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf,
+};
 use common::f32_as_bytes;
 
 fn i32_as_bytes(s: &[i32]) -> &[u8] {
@@ -23,7 +25,9 @@ fn has_cuda_gpu() -> bool {
 
 #[inline]
 fn lcg_f32(state: &mut u64) -> f32 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let u = ((*state >> 40) as u32) as f32 / (1u32 << 24) as f32;
     u * 2.0 - 1.0
 }
@@ -33,7 +37,9 @@ fn read_f32(buf: &DeviceBuf, n: usize, stream: &CudaStream) -> Vec<f32> {
     buf.copy_to_host_async(&mut bytes, stream).unwrap();
     stream.sync().unwrap();
     bytes
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -49,7 +55,10 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mut mx = 0.0f32;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        assert!(x.is_finite() && y.is_finite(), "non-finite value: {x} vs {y}");
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value: {x} vs {y}"
+        );
         mx = mx.max((x - y).abs());
     }
     mx
@@ -330,8 +339,12 @@ fn test_nvfp4_2stage_prefill_vs_fp8_shadow_exact_and_sparse() {
     d_k_sh.copy_from_host_async(&h_k_sh, &stream).unwrap();
     d_v_sh.copy_from_host_async(&h_v_sh, &stream).unwrap();
 
-    let h_q: Vec<f32> = (0..rows * q_dim).map(|_| lcg_f32(&mut seed) * 0.4).collect();
-    let h_g: Vec<f32> = (0..rows * q_dim).map(|_| lcg_f32(&mut seed) * 0.6).collect();
+    let h_q: Vec<f32> = (0..rows * q_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.4)
+        .collect();
+    let h_g: Vec<f32> = (0..rows * q_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.6)
+        .collect();
     let h_iq: Vec<f32> = (0..rows * 512)
         .map(|_| 0.25 + lcg_f32(&mut seed) * 0.3)
         .collect();
@@ -340,9 +353,12 @@ fn test_nvfp4_2stage_prefill_vs_fp8_shadow_exact_and_sparse() {
     let mut d_iq = DeviceBuf::alloc(rows * 512 * 4).unwrap();
     let mut d_out_nv4 = DeviceBuf::alloc(rows * q_dim * 4).unwrap();
     let mut d_out_sh = DeviceBuf::alloc(rows * q_dim * 4).unwrap();
-    d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream).unwrap();
-    d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream).unwrap();
-    d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream).unwrap();
+    d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream)
+        .unwrap();
+    d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream)
+        .unwrap();
+    d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     for &(label, pos_start) in &[
@@ -514,17 +530,94 @@ fn test_sparse_merge_2row_vs_1row_parity_and_speedup() {
         bench: bool,
     }
     let cases = [
-        Case { name: "fp8_hiovl_256_pos8192", rows: 256, pos_start: 8192, iq_mode: IqMode::HighOverlap, nvfp4: false, bench: true },
-        Case { name: "nvfp4_hiovl_256_pos8192", rows: 256, pos_start: 8192, iq_mode: IqMode::HighOverlap, nvfp4: true, bench: true },
-        Case { name: "fp8_hiovl_1024_pos8192", rows: 1024, pos_start: 8192, iq_mode: IqMode::HighOverlap, nvfp4: false, bench: true },
-        Case { name: "nvfp4_hiovl_1024_pos8192", rows: 1024, pos_start: 8192, iq_mode: IqMode::HighOverlap, nvfp4: true, bench: true },
-        Case { name: "fp8_uncorr_256_pos8192", rows: 256, pos_start: 8192, iq_mode: IqMode::Uncorrelated, nvfp4: false, bench: false },
-        Case { name: "fp8_odd_129_pos4096", rows: 129, pos_start: 4096, iq_mode: IqMode::Uncorrelated, nvfp4: false, bench: false },
-        Case { name: "nvfp4_odd_129_pos4096", rows: 129, pos_start: 4096, iq_mode: IqMode::Uncorrelated, nvfp4: true, bench: false },
-        Case { name: "fp8_boundary_even_pos2032", rows: 32, pos_start: 2032, iq_mode: IqMode::Uncorrelated, nvfp4: false, bench: false },
-        Case { name: "fp8_boundary_odd_pair_pos2033", rows: 32, pos_start: 2033, iq_mode: IqMode::Uncorrelated, nvfp4: false, bench: false },
-        Case { name: "fp8_disjoint_pairs_64_pos6144", rows: 64, pos_start: 6144, iq_mode: IqMode::Disjoint, nvfp4: false, bench: false },
-        Case { name: "nvfp4_disjoint_pairs_64_pos6144", rows: 64, pos_start: 6144, iq_mode: IqMode::Disjoint, nvfp4: true, bench: false },
+        Case {
+            name: "fp8_hiovl_256_pos8192",
+            rows: 256,
+            pos_start: 8192,
+            iq_mode: IqMode::HighOverlap,
+            nvfp4: false,
+            bench: true,
+        },
+        Case {
+            name: "nvfp4_hiovl_256_pos8192",
+            rows: 256,
+            pos_start: 8192,
+            iq_mode: IqMode::HighOverlap,
+            nvfp4: true,
+            bench: true,
+        },
+        Case {
+            name: "fp8_hiovl_1024_pos8192",
+            rows: 1024,
+            pos_start: 8192,
+            iq_mode: IqMode::HighOverlap,
+            nvfp4: false,
+            bench: true,
+        },
+        Case {
+            name: "nvfp4_hiovl_1024_pos8192",
+            rows: 1024,
+            pos_start: 8192,
+            iq_mode: IqMode::HighOverlap,
+            nvfp4: true,
+            bench: true,
+        },
+        Case {
+            name: "fp8_uncorr_256_pos8192",
+            rows: 256,
+            pos_start: 8192,
+            iq_mode: IqMode::Uncorrelated,
+            nvfp4: false,
+            bench: false,
+        },
+        Case {
+            name: "fp8_odd_129_pos4096",
+            rows: 129,
+            pos_start: 4096,
+            iq_mode: IqMode::Uncorrelated,
+            nvfp4: false,
+            bench: false,
+        },
+        Case {
+            name: "nvfp4_odd_129_pos4096",
+            rows: 129,
+            pos_start: 4096,
+            iq_mode: IqMode::Uncorrelated,
+            nvfp4: true,
+            bench: false,
+        },
+        Case {
+            name: "fp8_boundary_even_pos2032",
+            rows: 32,
+            pos_start: 2032,
+            iq_mode: IqMode::Uncorrelated,
+            nvfp4: false,
+            bench: false,
+        },
+        Case {
+            name: "fp8_boundary_odd_pair_pos2033",
+            rows: 32,
+            pos_start: 2033,
+            iq_mode: IqMode::Uncorrelated,
+            nvfp4: false,
+            bench: false,
+        },
+        Case {
+            name: "fp8_disjoint_pairs_64_pos6144",
+            rows: 64,
+            pos_start: 6144,
+            iq_mode: IqMode::Disjoint,
+            nvfp4: false,
+            bench: false,
+        },
+        Case {
+            name: "nvfp4_disjoint_pairs_64_pos6144",
+            rows: 64,
+            pos_start: 6144,
+            iq_mode: IqMode::Disjoint,
+            nvfp4: true,
+            bench: false,
+        },
     ];
 
     for c in &cases {
@@ -554,9 +647,12 @@ fn test_sparse_merge_2row_vs_1row_parity_and_speedup() {
                 };
             }
         }
-        d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream).unwrap();
-        d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream).unwrap();
-        d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream).unwrap();
+        d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream)
+            .unwrap();
+        d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream)
+            .unwrap();
+        d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let mut run = |two_row: bool, out: &mut DeviceBuf| {
@@ -671,8 +767,12 @@ fn test_dynamic_split_scratch_multiwave_vs_singlewave_parity() {
         &mut d_idx_k_blk,
     );
 
-    let h_q: Vec<f32> = (0..rows * q_dim).map(|_| lcg_f32(&mut seed) * 0.4).collect();
-    let h_g: Vec<f32> = (0..rows * q_dim).map(|_| lcg_f32(&mut seed) * 0.6).collect();
+    let h_q: Vec<f32> = (0..rows * q_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.4)
+        .collect();
+    let h_g: Vec<f32> = (0..rows * q_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.6)
+        .collect();
     let h_iq: Vec<f32> = (0..rows * 512)
         .map(|_| 0.25 + lcg_f32(&mut seed) * 0.3)
         .collect();
@@ -681,9 +781,12 @@ fn test_dynamic_split_scratch_multiwave_vs_singlewave_parity() {
     let mut d_iq = DeviceBuf::alloc(rows * 512 * 4).unwrap();
     let mut d_out_multi = DeviceBuf::alloc(rows * q_dim * 4).unwrap();
     let mut d_out_single = DeviceBuf::alloc(rows * q_dim * 4).unwrap();
-    d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream).unwrap();
-    d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream).unwrap();
-    d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream).unwrap();
+    d_q.copy_from_host_async(f32_as_bytes(&h_q), &stream)
+        .unwrap();
+    d_g.copy_from_host_async(f32_as_bytes(&h_g), &stream)
+        .unwrap();
+    d_iq.copy_from_host_async(f32_as_bytes(&h_iq), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     for &nvfp4 in &[false, true] {
@@ -771,14 +874,26 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
     let mut d_iq_norm = DeviceBuf::alloc(128 * 4).unwrap();
     let mut d_ik_norm = DeviceBuf::alloc(128 * 4).unwrap();
     let mut seed = 0x51a0_0004u64;
-    let h_qn: Vec<f32> = (0..HEAD_DIM).map(|_| 0.8 + lcg_f32(&mut seed) * 0.2).collect();
-    let h_kn: Vec<f32> = (0..HEAD_DIM).map(|_| 0.8 + lcg_f32(&mut seed) * 0.2).collect();
+    let h_qn: Vec<f32> = (0..HEAD_DIM)
+        .map(|_| 0.8 + lcg_f32(&mut seed) * 0.2)
+        .collect();
+    let h_kn: Vec<f32> = (0..HEAD_DIM)
+        .map(|_| 0.8 + lcg_f32(&mut seed) * 0.2)
+        .collect();
     let h_iqn: Vec<f32> = (0..128).map(|_| 0.8 + lcg_f32(&mut seed) * 0.2).collect();
     let h_ikn: Vec<f32> = (0..128).map(|_| 0.8 + lcg_f32(&mut seed) * 0.2).collect();
-    d_q_norm.copy_from_host_async(f32_as_bytes(&h_qn), &stream).unwrap();
-    d_k_norm.copy_from_host_async(f32_as_bytes(&h_kn), &stream).unwrap();
-    d_iq_norm.copy_from_host_async(f32_as_bytes(&h_iqn), &stream).unwrap();
-    d_ik_norm.copy_from_host_async(f32_as_bytes(&h_ikn), &stream).unwrap();
+    d_q_norm
+        .copy_from_host_async(f32_as_bytes(&h_qn), &stream)
+        .unwrap();
+    d_k_norm
+        .copy_from_host_async(f32_as_bytes(&h_kn), &stream)
+        .unwrap();
+    d_iq_norm
+        .copy_from_host_async(f32_as_bytes(&h_iqn), &stream)
+        .unwrap();
+    d_ik_norm
+        .copy_from_host_async(f32_as_bytes(&h_ikn), &stream)
+        .unwrap();
 
     for &nvfp4 in &[false, true] {
         let kv_bytes = if nvfp4 {
@@ -831,8 +946,12 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
         }
         // Seed raw ring with deterministic non-zero values to test partial-block carry!
         let h_raw_init: Vec<f32> = (0..32 * 128).map(|_| lcg_f32(&mut seed) * 0.5).collect();
-        raw_ref.copy_from_host_async(f32_as_bytes(&h_raw_init), &stream).unwrap();
-        raw_new.copy_from_host_async(f32_as_bytes(&h_raw_init), &stream).unwrap();
+        raw_ref
+            .copy_from_host_async(f32_as_bytes(&h_raw_init), &stream)
+            .unwrap();
+        raw_new
+            .copy_from_host_async(f32_as_bytes(&h_raw_init), &stream)
+            .unwrap();
 
         let h_k_init = read_u8(&k_ref, kv_bytes, &stream);
         let h_v_init = read_u8(&v_ref, kv_bytes, &stream);
@@ -891,12 +1010,24 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
             let h_iki: Vec<f32> = (0..k_rows * 128)
                 .map(|_| 0.25 + lcg_f32(&mut seed) * 0.3)
                 .collect();
-            d_q_proj.copy_from_host_async(f32_as_bytes(&h_qp), &stream).unwrap();
-            d_k_proj.copy_from_host_async(f32_as_bytes(&h_kp), &stream).unwrap();
-            d_v_proj.copy_from_host_async(f32_as_bytes(&h_vp), &stream).unwrap();
-            d_iq_in.copy_from_host_async(f32_as_bytes(&h_iqi), &stream).unwrap();
-            d_ik_in.copy_from_host_async(f32_as_bytes(&h_iki), &stream).unwrap();
-            d_pos.copy_from_host_async(i32_as_bytes(&[pos_start]), &stream).unwrap();
+            d_q_proj
+                .copy_from_host_async(f32_as_bytes(&h_qp), &stream)
+                .unwrap();
+            d_k_proj
+                .copy_from_host_async(f32_as_bytes(&h_kp), &stream)
+                .unwrap();
+            d_v_proj
+                .copy_from_host_async(f32_as_bytes(&h_vp), &stream)
+                .unwrap();
+            d_iq_in
+                .copy_from_host_async(f32_as_bytes(&h_iqi), &stream)
+                .unwrap();
+            d_ik_in
+                .copy_from_host_async(f32_as_bytes(&h_iki), &stream)
+                .unwrap();
+            d_pos
+                .copy_from_host_async(i32_as_bytes(&[pos_start]), &stream)
+                .unwrap();
 
             // 1) Legacy 3-4 launch prep + splitk (with separate zero_hist)
             d_split.copy_from_host_async(&poison, &stream).unwrap();
@@ -1155,13 +1286,33 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
                 &read_f32(&raw_ref, 32 * 128, &stream),
                 &read_f32(&raw_new, 32 * 128, &stream),
             );
-            assert_eq!(read_u8(&k_ref, kv_bytes, &stream), read_u8(&k_new, kv_bytes, &stream), "k_cache mismatch");
-            assert_eq!(read_u8(&v_ref, kv_bytes, &stream), read_u8(&v_new, kv_bytes, &stream), "v_cache mismatch");
+            assert_eq!(
+                read_u8(&k_ref, kv_bytes, &stream),
+                read_u8(&k_new, kv_bytes, &stream),
+                "k_cache mismatch"
+            );
+            assert_eq!(
+                read_u8(&v_ref, kv_bytes, &stream),
+                read_u8(&v_new, kv_bytes, &stream),
+                "v_cache mismatch"
+            );
             if nvfp4 {
-                assert_eq!(read_u8(&ks_ref, scl_bytes, &stream), read_u8(&ks_new, scl_bytes, &stream), "k_scl mismatch");
-                assert_eq!(read_u8(&vs_ref, scl_bytes, &stream), read_u8(&vs_new, scl_bytes, &stream), "v_scl mismatch");
+                assert_eq!(
+                    read_u8(&ks_ref, scl_bytes, &stream),
+                    read_u8(&ks_new, scl_bytes, &stream),
+                    "k_scl mismatch"
+                );
+                assert_eq!(
+                    read_u8(&vs_ref, scl_bytes, &stream),
+                    read_u8(&vs_new, scl_bytes, &stream),
+                    "v_scl mismatch"
+                );
             }
-            assert_eq!(read_u8(&blk_ref, blk_bytes, &stream), read_u8(&blk_new, blk_bytes, &stream), "idx_k_blk mismatch");
+            assert_eq!(
+                read_u8(&blk_ref, blk_bytes, &stream),
+                read_u8(&blk_new, blk_bytes, &stream),
+                "idx_k_blk mismatch"
+            );
 
             let q8_ref_b = read_u8(&d_q8_ref, k_rows * q8_row_bytes, &stream);
             let q8_new_b = read_u8(&d_q8_new, k_rows * q8_row_bytes, &stream);
@@ -1182,7 +1333,9 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
         // 3) CUDA Graph capture & replay parity (0.0e0 diff!) + timing benchmark for K=8!
         let k_rows = 8usize;
         let pos_cap = 4096i32;
-        d_pos.copy_from_host_async(i32_as_bytes(&[pos_cap]), &stream).unwrap();
+        d_pos
+            .copy_from_host_async(i32_as_bytes(&[pos_cap]), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         CudaGraphExec::begin_capture(&stream).unwrap();
@@ -1302,7 +1455,9 @@ fn test_b1_pdl_prep_all_dpos_multi_parity_and_cuda_graph() {
         let graph = CudaGraphExec::end_capture(&stream).unwrap();
 
         // Replay twice at dynamic pos=4104 and compare bit-exact 0.0e0 diff!
-        d_pos.copy_from_host_async(i32_as_bytes(&[4104i32]), &stream).unwrap();
+        d_pos
+            .copy_from_host_async(i32_as_bytes(&[4104i32]), &stream)
+            .unwrap();
         graph.launch(&stream).unwrap();
         let g1 = read_u8(&d_q8_grp, k_rows * q8_row_bytes, &stream);
         graph.launch(&stream).unwrap();
@@ -1463,8 +1618,22 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_f, pm_v, 12 * 1024 * 1024,
-                0, 0, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                12 * 1024 * 1024,
+                0,
+                0,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         0
@@ -1472,8 +1641,22 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_f, pm_v, 12 * 1024 * 1024,
-                -1, 0, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                12 * 1024 * 1024,
+                -1,
+                0,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1481,8 +1664,22 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_f, pm_v, 12 * 1024 * 1024,
-                2049, 0, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                12 * 1024 * 1024,
+                2049,
+                0,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1490,8 +1687,22 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_f, pm_v, 0,
-                32, 4096, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                0,
+                32,
+                4096,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1500,8 +1711,22 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_f, pm_v, 2 * 1024 * 1024,
-                32, 4096, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                2 * 1024 * 1024,
+                32,
+                4096,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1510,8 +1735,24 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prefill_2stage_nvfp4_f32(
-                p_f, p_f, p_u, p_u, std::ptr::null(), p_u, p_f, p_u, pm_f, pm_v, 12 * 1024 * 1024,
-                32, 0, 16, 2, 256, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                std::ptr::null(),
+                p_u,
+                p_f,
+                p_u,
+                pm_f,
+                pm_v,
+                12 * 1024 * 1024,
+                32,
+                0,
+                16,
+                2,
+                256,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1521,9 +1762,34 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
-                p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f,
-                pm_f, pm_f, pm_u, pm_u, pm_f, pm_f, pm_u, pm_v,
-                0, 0, p_i, 4096, 16, 2, 256, 64, ROPE_THETA, EPS, stream.raw(),
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_u,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_v,
+                0,
+                0,
+                p_i,
+                4096,
+                16,
+                2,
+                256,
+                64,
+                ROPE_THETA,
+                EPS,
+                stream.raw(),
             )
         },
         0
@@ -1531,9 +1797,34 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
-                p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f,
-                pm_f, pm_f, pm_u, pm_u, pm_f, pm_f, pm_u, pm_v,
-                129, 0, p_i, 4096, 16, 2, 256, 64, ROPE_THETA, EPS, stream.raw(),
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_u,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_v,
+                129,
+                0,
+                p_i,
+                4096,
+                16,
+                2,
+                256,
+                64,
+                ROPE_THETA,
+                EPS,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1541,9 +1832,36 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prep_all_dpos_multi_nvfp4_f32(
-                p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f,
-                pm_f, pm_f, pm_u, pm_u, std::ptr::null_mut(), pm_u, pm_f, pm_f, pm_u, pm_v,
-                4, 0, p_i, 4096, 16, 2, 256, 64, ROPE_THETA, EPS, stream.raw(),
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_u,
+                std::ptr::null_mut(),
+                pm_u,
+                pm_f,
+                pm_f,
+                pm_u,
+                pm_v,
+                4,
+                0,
+                p_i,
+                4096,
+                16,
+                2,
+                256,
+                64,
+                ROPE_THETA,
+                EPS,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1553,8 +1871,21 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_v, pm_v,
-                0, 0, p_i, 16, 2, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_v,
+                pm_v,
+                0,
+                0,
+                p_i,
+                16,
+                2,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1562,8 +1893,21 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_f32(
-                p_f, p_f, p_u, p_u, p_f, p_u, pm_v, pm_v,
-                9, 0, p_i, 16, 2, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                p_f,
+                p_u,
+                pm_v,
+                pm_v,
+                9,
+                0,
+                p_i,
+                16,
+                2,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
@@ -1571,8 +1915,23 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_nvfp4_f32(
-                p_f, p_f, p_u, p_u, std::ptr::null(), p_u, p_f, p_u, pm_v, pm_v,
-                4, 0, p_i, 16, 2, 2048, stream.raw(),
+                p_f,
+                p_f,
+                p_u,
+                p_u,
+                std::ptr::null(),
+                p_u,
+                p_f,
+                p_u,
+                pm_v,
+                pm_v,
+                4,
+                0,
+                p_i,
+                16,
+                2,
+                2048,
+                stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE

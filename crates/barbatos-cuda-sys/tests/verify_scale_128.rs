@@ -109,7 +109,10 @@ fn check_tail(label: &str, buf: &DeviceBuf, used_bytes: usize, stream: &CudaStre
     let all = read_bytes(buf, buf.bytes(), stream);
     if let Some(pos) = all[used_bytes..].iter().position(|&b| b != POISON) {
         let at = used_bytes + pos;
-        panic!("{label}: tail canary corrupted at byte {at} (0x{:02x})", all[at]);
+        panic!(
+            "{label}: tail canary corrupted at byte {at} (0x{:02x})",
+            all[at]
+        );
     }
 }
 
@@ -118,7 +121,10 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
     let mut max_err = 0.0f32;
     let mut ref_max = 0.0f32;
     for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        assert!(x.is_finite() && y.is_finite(), "non-finite at {i}: got={x} ref={y}");
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite at {i}: got={x} ref={y}"
+        );
         max_err = max_err.max((x - y).abs());
         ref_max = ref_max.max(y.abs());
     }
@@ -349,7 +355,10 @@ fn scale_128_hc_batch64_parity_graph_and_bench() {
         let (ez, rz) = max_abs_diff(&got_z, &ref_z[..rows * LR]);
         let (ei, ri) = max_abs_diff(&got_inj, &ref_inj[..rows * 4]);
         let (em, rm) = max_abs_diff(&got_mix, &ref_mixed[..rows * H_DIM]);
-        let (eq, rq) = max_abs_diff(&dequant_q8_1(&got_q8_raw), &dequant_q8_1(&ref_q8[..out_q8_bytes]));
+        let (eq, rq) = max_abs_diff(
+            &dequant_q8_1(&got_q8_raw),
+            &dequant_q8_1(&ref_q8[..out_q8_bytes]),
+        );
         assert!(ez < 2e-2 * rz.max(1.0), "hc z rows={rows} err={ez}");
         assert!(ei < 2e-2 * ri.max(1.0), "hc inj rows={rows} err={ei}");
         assert!(em < 2e-2 * rm.max(1.0), "hc mix rows={rows} err={em}");
@@ -483,7 +492,8 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
             })
             .unwrap();
             stream.sync().unwrap();
-            ref_out[r * IN_DIM..(r + 1) * IN_DIM].copy_from_slice(&read_f32(&d_o1, IN_DIM, &stream));
+            ref_out[r * IN_DIM..(r + 1) * IN_DIM]
+                .copy_from_slice(&read_f32(&d_o1, IN_DIM, &stream));
         }
 
         for &rows in &BENCH_BATCHES {
@@ -517,7 +527,10 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
 
             let got = read_f32(&d_out, rows * IN_DIM, &stream);
             let (err, rmax) = max_abs_diff(&got, &ref_out[..rows * IN_DIM]);
-            assert!(err < 3e-2 * rmax.max(1.0), "shexp rows={rows} err={err} rmax={rmax}");
+            assert!(
+                err < 3e-2 * rmax.max(1.0),
+                "shexp rows={rows} err={err} rmax={rmax}"
+            );
             check_tail("shexp out", &d_out, rows * IN_DIM * 4, &stream);
 
             d_out.copy_from_host_async(&zero, &stream).unwrap();
@@ -558,7 +571,10 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
 
     // ---- 2b. Wide + Narrow Q8_0 preq GEMM (`barbatos_qwen4_gemm_preq_batch64_f32`) ----
     for &(label, out_dim) in &[("gemm_preq_2048", 2048usize), ("gemm_preq_16384", WIDE_OUT)] {
-        let d_w = upload(&build_q8_soa(out_dim, IN_DIM, 0x1280_0200 + out_dim as u64), &stream);
+        let d_w = upload(
+            &build_q8_soa(out_dim, IN_DIM, 0x1280_0200 + out_dim as u64),
+            &stream,
+        );
         let mut d_out = DeviceBuf::alloc(MAX_R * out_dim * 4 + TAIL_BYTES).unwrap();
         let mut d_ref = DeviceBuf::alloc(MAX_R * out_dim * 4).unwrap();
 
@@ -677,12 +693,24 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
         for &bad in &INVALID_BATCH_ROWS {
             let rc = unsafe {
                 ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                    ws[0].as_ptr(), outs[0].as_mut_ptr() as *mut f32, dims[0] as i32,
-                    ws[1].as_ptr(), outs[1].as_mut_ptr() as *mut f32, dims[1] as i32,
-                    ws[2].as_ptr(), outs[2].as_mut_ptr() as *mut f32, dims[2] as i32,
-                    ws[3].as_ptr(), outs[3].as_mut_ptr() as *mut f32, dims[3] as i32,
-                    ws[4].as_ptr(), outs[4].as_mut_ptr() as *mut f32, dims[4] as i32,
-                    std::ptr::null(), std::ptr::null_mut(), 0,
+                    ws[0].as_ptr(),
+                    outs[0].as_mut_ptr() as *mut f32,
+                    dims[0] as i32,
+                    ws[1].as_ptr(),
+                    outs[1].as_mut_ptr() as *mut f32,
+                    dims[1] as i32,
+                    ws[2].as_ptr(),
+                    outs[2].as_mut_ptr() as *mut f32,
+                    dims[2] as i32,
+                    ws[3].as_ptr(),
+                    outs[3].as_mut_ptr() as *mut f32,
+                    dims[3] as i32,
+                    ws[4].as_ptr(),
+                    outs[4].as_mut_ptr() as *mut f32,
+                    dims[4] as i32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
                     d_x_q8.as_ptr(),
                     bad,
                     IN_DIM as i32,
@@ -698,7 +726,8 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
                     d_x_q8
                         .as_ptr()
                         .cast::<u8>()
-                        .add(r * (IN_DIM / 32) * Q8_1_BLOCK_BYTES) as *const c_void
+                        .add(r * (IN_DIM / 32) * Q8_1_BLOCK_BYTES)
+                        as *const c_void
                 };
                 let dst = unsafe { (refs[i].as_mut_ptr() as *mut f32).add(r * dims[i]) };
                 check(unsafe {
@@ -726,12 +755,24 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
             }
             check(unsafe {
                 ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                    ws[0].as_ptr(), outs[0].as_mut_ptr() as *mut f32, dims[0] as i32,
-                    ws[1].as_ptr(), outs[1].as_mut_ptr() as *mut f32, dims[1] as i32,
-                    ws[2].as_ptr(), outs[2].as_mut_ptr() as *mut f32, dims[2] as i32,
-                    ws[3].as_ptr(), outs[3].as_mut_ptr() as *mut f32, dims[3] as i32,
-                    ws[4].as_ptr(), outs[4].as_mut_ptr() as *mut f32, dims[4] as i32,
-                    std::ptr::null(), std::ptr::null_mut(), 0,
+                    ws[0].as_ptr(),
+                    outs[0].as_mut_ptr() as *mut f32,
+                    dims[0] as i32,
+                    ws[1].as_ptr(),
+                    outs[1].as_mut_ptr() as *mut f32,
+                    dims[1] as i32,
+                    ws[2].as_ptr(),
+                    outs[2].as_mut_ptr() as *mut f32,
+                    dims[2] as i32,
+                    ws[3].as_ptr(),
+                    outs[3].as_mut_ptr() as *mut f32,
+                    dims[3] as i32,
+                    ws[4].as_ptr(),
+                    outs[4].as_mut_ptr() as *mut f32,
+                    dims[4] as i32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
                     d_x_q8.as_ptr(),
                     rows as i32,
                     IN_DIM as i32,
@@ -758,12 +799,24 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
             let graph = capture_and_replay_once(&stream, || {
                 check(unsafe {
                     ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                        ws[0].as_ptr(), outs[0].as_mut_ptr() as *mut f32, dims[0] as i32,
-                        ws[1].as_ptr(), outs[1].as_mut_ptr() as *mut f32, dims[1] as i32,
-                        ws[2].as_ptr(), outs[2].as_mut_ptr() as *mut f32, dims[2] as i32,
-                        ws[3].as_ptr(), outs[3].as_mut_ptr() as *mut f32, dims[3] as i32,
-                        ws[4].as_ptr(), outs[4].as_mut_ptr() as *mut f32, dims[4] as i32,
-                        std::ptr::null(), std::ptr::null_mut(), 0,
+                        ws[0].as_ptr(),
+                        outs[0].as_mut_ptr() as *mut f32,
+                        dims[0] as i32,
+                        ws[1].as_ptr(),
+                        outs[1].as_mut_ptr() as *mut f32,
+                        dims[1] as i32,
+                        ws[2].as_ptr(),
+                        outs[2].as_mut_ptr() as *mut f32,
+                        dims[2] as i32,
+                        ws[3].as_ptr(),
+                        outs[3].as_mut_ptr() as *mut f32,
+                        dims[3] as i32,
+                        ws[4].as_ptr(),
+                        outs[4].as_mut_ptr() as *mut f32,
+                        dims[4] as i32,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
                         d_x_q8.as_ptr(),
                         rows as i32,
                         IN_DIM as i32,
@@ -787,7 +840,10 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
 
     // ---- 2d. BF16 GEMM (`barbatos_bf16_gemm_64_f32`: router 256 & PLE key 8192) ----
     for &(label, out_dim) in &[("bf16_gemm_256", 256usize), ("bf16_gemm_8192", 8192usize)] {
-        let d_w = upload(&build_bf16(out_dim, IN_DIM, 0x1280_0400 + out_dim as u64), &stream);
+        let d_w = upload(
+            &build_bf16(out_dim, IN_DIM, 0x1280_0400 + out_dim as u64),
+            &stream,
+        );
         let mut d_out = DeviceBuf::alloc(MAX_R * out_dim * 4 + TAIL_BYTES).unwrap();
         let mut d_ref = DeviceBuf::alloc(MAX_R * out_dim * 4).unwrap();
 
@@ -842,7 +898,10 @@ fn scale_128_dense_gemv_batch64_parity_graph_and_bench() {
             stream.sync().unwrap();
             let got = read_f32(&d_out, rows * out_dim, &stream);
             let (err, rmax) = max_abs_diff(&got, &ref_out[..rows * out_dim]);
-            assert!(err < 1.5e-2 * rmax.max(1.0), "{label} rows={rows} err={err}");
+            assert!(
+                err < 1.5e-2 * rmax.max(1.0),
+                "{label} rows={rows} err={err}"
+            );
             check_tail(label, &d_out, rows * out_dim * 4, &stream);
 
             poison_buf(&mut d_out, &stream);
@@ -903,7 +962,9 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
     let k_proj_h = rng.vec(MAX_B * KV_DIM, 0.5);
     let v_proj_h = rng.vec(MAX_B * KV_DIM, 0.5);
     let q_norm_h: Vec<f32> = (0..HEAD_DIM).map(|i| 0.9 + (i & 3) as f32 * 0.05).collect();
-    let k_norm_h: Vec<f32> = (0..HEAD_DIM).map(|i| 0.95 + (i & 3) as f32 * 0.03).collect();
+    let k_norm_h: Vec<f32> = (0..HEAD_DIM)
+        .map(|i| 0.95 + (i & 3) as f32 * 0.03)
+        .collect();
     let idx_q_in_h = rng.vec(MAX_B * 512, 0.4);
     let idx_k_in_h = rng.vec(MAX_B * 128, 0.4);
     let idx_q_norm_h: Vec<f32> = (0..128).map(|i| 1.0 + (i & 3) as f32 * 0.02).collect();
@@ -962,13 +1023,21 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
             let kv_k: Vec<u8> = (0..k_len)
                 .map(|_| {
                     let v = (prng.next_u32() & 0x3f) as u8;
-                    if nvfp4 { v | (v << 4) } else { 0x20 + (v & 0x1f) }
+                    if nvfp4 {
+                        v | (v << 4)
+                    } else {
+                        0x20 + (v & 0x1f)
+                    }
                 })
                 .collect();
             let kv_v: Vec<u8> = (0..k_len)
                 .map(|_| {
                     let v = (prng.next_u32() & 0x3f) as u8;
-                    if nvfp4 { v | (v << 4) } else { 0x20 + (v & 0x1f) }
+                    if nvfp4 {
+                        v | (v << 4)
+                    } else {
+                        0x20 + (v & 0x1f)
+                    }
                 })
                 .collect();
             let blk_h: Vec<u8> = (0..blk_bytes)
@@ -998,8 +1067,16 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
                     idx_k_blk_cache: blk_pools[p].as_ptr() as u64,
                     max_ctx: MAX_CTX as i32,
                     pad: 0,
-                    k_scl: if nvfp4 { kscl_pools[p].as_ptr() as u64 } else { 0 },
-                    v_scl: if nvfp4 { vscl_pools[p].as_ptr() as u64 } else { 0 },
+                    k_scl: if nvfp4 {
+                        kscl_pools[p].as_ptr() as u64
+                    } else {
+                        0
+                    },
+                    v_scl: if nvfp4 {
+                        vscl_pools[p].as_ptr() as u64
+                    } else {
+                        0
+                    },
                 }
             })
             .collect();
@@ -1067,7 +1144,10 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
                 )
             }
         };
-        assert_ne!(rc_prep, 0, "qsa prep_all_batch ({mode}) must reject b_len=129");
+        assert_ne!(
+            rc_prep, 0,
+            "qsa prep_all_batch ({mode}) must reject b_len=129"
+        );
 
         let rc_sel = unsafe {
             ffi::barbatos_qwen4_qsa_sparse_select_batch_f32(
@@ -1081,7 +1161,10 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
                 stream.raw(),
             )
         };
-        assert_ne!(rc_sel, 0, "qsa sparse_select_batch must reject total_rows=129");
+        assert_ne!(
+            rc_sel, 0,
+            "qsa sparse_select_batch must reject total_rows=129"
+        );
 
         let rc_attn = unsafe {
             if nvfp4 {
@@ -1226,7 +1309,10 @@ fn scale_128_qsa_batch_prep_and_radix_splitk_fp8_nvfp4() {
             })
             .unwrap();
             stream.sync().unwrap();
-            ref_lanes.push((lane, dequant_q8_1(&read_bytes(&d_out_ref, Q8_ROW_BYTES, &stream))));
+            ref_lanes.push((
+                lane,
+                dequant_q8_1(&read_bytes(&d_out_ref, Q8_ROW_BYTES, &stream)),
+            ));
         }
 
         for &b_len in &BENCH_BATCHES {
@@ -1664,7 +1750,10 @@ fn scale_128_gdn_fused_conv_recurrence_int16_parity_graph_and_bench() {
 
         let fused_out = dequant_q8_1(&read_bytes(&d_q8_fused, batch * Q8_ROW_BYTES, &stream));
         let (err, rmax) = max_abs_diff(&fused_out, &ref_out);
-        assert!(err < 1.5e-2 * rmax.max(1.0), "gdn fused B={batch} err={err}");
+        assert!(
+            err < 1.5e-2 * rmax.max(1.0),
+            "gdn fused B={batch} err={err}"
+        );
 
         // Verify conv state writeback matches unfused exactly across all B lanes!
         let conv_fused_after = read_f32(&d_conv_slab, batch * CONV_ELEMS, &stream);
@@ -1821,9 +1910,8 @@ fn scale_128_sample_topkp_parity_graph_and_bench() {
     for r in 0..MAX_R {
         let lp = unsafe { (d_logits.as_ptr() as *const f32).add(r * VOCAB) };
         let mut p1 = params_h[r];
-        p1.seed = p1.seed
-            ^ ((r as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            ^ 0x9e37_79b9_7f4a_7c15;
+        p1.seed =
+            p1.seed ^ ((r as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x9e37_79b9_7f4a_7c15;
         d_param_one
             .copy_from_host_async(
                 unsafe {
@@ -1868,7 +1956,11 @@ fn scale_128_sample_topkp_parity_graph_and_bench() {
         .unwrap();
         stream.sync().unwrap();
         let got = common::bytes_as_i32(&read_bytes(&d_out, rows * 4, &stream));
-        assert_eq!(&got[..], &ref_ids[..rows], "sample_topkp mismatch at rows={rows}");
+        assert_eq!(
+            &got[..],
+            &ref_ids[..rows],
+            "sample_topkp mismatch at rows={rows}"
+        );
         check_tail("sample_topkp", &d_out, rows * 4, &stream);
 
         // CUDA Graph capture & replay: bit-exact match against eager!
@@ -2051,7 +2143,10 @@ fn scale_128_moe_overlay_nvfp4_parity_graph_and_bench() {
         });
         let g_out = read_f32(&d_out, rows * N_EMBD, &stream);
         let (gdiff, _) = max_abs_diff(&g_out, &got);
-        assert!(gdiff <= 1e-4, "moe_overlay nvfp4 graph diff rows={rows}: {gdiff:e}");
+        assert!(
+            gdiff <= 1e-4,
+            "moe_overlay nvfp4 graph diff rows={rows}: {gdiff:e}"
+        );
 
         let us = bench_gpu_us(&stream, 5, 25, || {
             graph.launch(&stream).unwrap();

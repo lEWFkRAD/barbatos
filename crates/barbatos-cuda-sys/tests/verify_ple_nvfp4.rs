@@ -342,7 +342,9 @@ fn ple_gather_nvfp4_and_q8_0_bit_exact_and_snr() {
         }
         let mut d_ids = DeviceBuf::alloc(n_rows * 8).unwrap();
         let mut d_out = DeviceBuf::alloc(n_rows * 128 * 4).unwrap();
-        d_ids.copy_from_host_async(as_u8_slice(&row_ids), &stream).unwrap();
+        d_ids
+            .copy_from_host_async(as_u8_slice(&row_ids), &stream)
+            .unwrap();
 
         // 1. Dedicated NVFP4 entry point
         check(unsafe {
@@ -357,7 +359,9 @@ fn ple_gather_nvfp4_and_q8_0_bit_exact_and_snr() {
         })
         .unwrap();
         let mut h_out_nv = vec![0.0f32; n_rows * 128];
-        d_out.copy_to_host_async(as_u8_slice_mut(&mut h_out_nv), &stream).unwrap();
+        d_out
+            .copy_to_host_async(as_u8_slice_mut(&mut h_out_nv), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let ref_nv = cpu_gather_nvfp4(&h_nvfp4, &row_ids, total_rows as u64);
@@ -390,7 +394,10 @@ fn ple_gather_nvfp4_and_q8_0_bit_exact_and_snr() {
             .unwrap();
         stream.sync().unwrap();
         assert_eq!(
-            h_out_nv_disp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            h_out_nv_disp
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
             h_out_nv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "unified gather(is_q8=3) must match dedicated NVFP4 gather bit-for-bit"
         );
@@ -408,7 +415,9 @@ fn ple_gather_nvfp4_and_q8_0_bit_exact_and_snr() {
         })
         .unwrap();
         let mut h_out_q8 = vec![0.0f32; n_rows * 128];
-        d_out.copy_to_host_async(as_u8_slice_mut(&mut h_out_q8), &stream).unwrap();
+        d_out
+            .copy_to_host_async(as_u8_slice_mut(&mut h_out_q8), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let ref_q8 = cpu_gather_q8_0(&h_q8, &row_ids, total_rows as u64);
@@ -427,7 +436,8 @@ fn ple_gather_nvfp4_and_q8_0_bit_exact_and_snr() {
             let valid_rows = n_rows - 1;
             let mut bf16_gathered = Vec::with_capacity(valid_rows * 128);
             for &rid in &row_ids[..valid_rows] {
-                bf16_gathered.extend_from_slice(&bf16_ref[rid as usize * 128..(rid as usize + 1) * 128]);
+                bf16_gathered
+                    .extend_from_slice(&bf16_ref[rid as usize * 128..(rid as usize + 1) * 128]);
             }
             let (cos_nv, snr_nv) = cosine_and_snr_db(&bf16_gathered, &h_out_nv[..valid_rows * 128]);
             let (cos_q8, snr_q8) = cosine_and_snr_db(&bf16_gathered, &h_out_q8[..valid_rows * 128]);
@@ -500,12 +510,18 @@ fn ple_gather_nvfp4_and_q8_0_cuda_graph_replay_zero_diff() {
                 }
             })
             .collect();
-        d_ids.copy_from_host_async(as_u8_slice(&ids), &stream).unwrap();
+        d_ids
+            .copy_from_host_async(as_u8_slice(&ids), &stream)
+            .unwrap();
         graph.launch(&stream).unwrap();
         let mut g_nv = vec![0.0f32; n_rows * 128];
         let mut g_q8 = vec![0.0f32; n_rows * 128];
-        d_out_nv.copy_to_host_async(as_u8_slice_mut(&mut g_nv), &stream).unwrap();
-        d_out_q8.copy_to_host_async(as_u8_slice_mut(&mut g_q8), &stream).unwrap();
+        d_out_nv
+            .copy_to_host_async(as_u8_slice_mut(&mut g_nv), &stream)
+            .unwrap();
+        d_out_q8
+            .copy_to_host_async(as_u8_slice_mut(&mut g_q8), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         // Eager execution for direct diff check
@@ -535,8 +551,12 @@ fn ple_gather_nvfp4_and_q8_0_cuda_graph_replay_zero_diff() {
         .unwrap();
         let mut e_nv = vec![0.0f32; n_rows * 128];
         let mut e_q8 = vec![0.0f32; n_rows * 128];
-        d_eager_nv.copy_to_host_async(as_u8_slice_mut(&mut e_nv), &stream).unwrap();
-        d_eager_q8.copy_to_host_async(as_u8_slice_mut(&mut e_q8), &stream).unwrap();
+        d_eager_nv
+            .copy_to_host_async(as_u8_slice_mut(&mut e_nv), &stream)
+            .unwrap();
+        d_eager_q8
+            .copy_to_host_async(as_u8_slice_mut(&mut e_q8), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let max_diff_nv = g_nv
@@ -549,7 +569,10 @@ fn ple_gather_nvfp4_and_q8_0_cuda_graph_replay_zero_diff() {
             .zip(e_q8.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert_eq!(max_diff_nv, 0.0, "NVFP4 graph replay diff = {max_diff_nv:e}");
+        assert_eq!(
+            max_diff_nv, 0.0,
+            "NVFP4 graph replay diff = {max_diff_nv:e}"
+        );
         assert_eq!(max_diff_q8, 0.0, "Q8_0 graph replay diff = {max_diff_q8:e}");
         assert_eq!(g_nv, cpu_gather_nvfp4(&h_nvfp4, &ids, total_rows as u64));
         assert_eq!(g_q8, cpu_gather_q8_0(&h_q8, &ids, total_rows as u64));
@@ -712,7 +735,9 @@ fn ple_gather_nvfp4_and_q8_0_microbench_us() {
         let ids: Vec<u64> = (0..n_rows)
             .map(|i| ((i as u64).wrapping_mul(1_000_003).wrapping_add(17)) % total_rows as u64)
             .collect();
-        d_ids.copy_from_host_async(as_u8_slice(&ids), &stream).unwrap();
+        d_ids
+            .copy_from_host_async(as_u8_slice(&ids), &stream)
+            .unwrap();
 
         // Warmup + time NVFP4
         for _ in 0..20 {

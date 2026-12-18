@@ -106,9 +106,15 @@ fn cuda_ple_indirect_graph_replay_and_invalid_args() {
 
     let rows = 120usize;
     let c_dim = 2048usize; // compact, <4 MiB VRAM
-    let h_init: Vec<f32> = (0..rows * c_dim).map(|_| lcg_f32(&mut seed) * 0.5).collect();
-    let gated_raw: Vec<f32> = (0..rows * c_dim).map(|_| lcg_f32(&mut seed) * 0.4).collect();
-    let gated_norm: Vec<f32> = (0..rows * c_dim).map(|_| lcg_f32(&mut seed) * 0.4).collect();
+    let h_init: Vec<f32> = (0..rows * c_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.5)
+        .collect();
+    let gated_raw: Vec<f32> = (0..rows * c_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.4)
+        .collect();
+    let gated_norm: Vec<f32> = (0..rows * c_dim)
+        .map(|_| lcg_f32(&mut seed) * 0.4)
+        .collect();
     let conv_w: Vec<u16> = (0..c_dim * 4)
         .map(|_| f32_to_f16_bits(lcg_f32(&mut seed) * 0.3))
         .collect();
@@ -342,24 +348,51 @@ fn cuda_gdn_indirect_fp32_and_fp16_graph_replay_and_invalid_args() {
         let mut d_ssm_b_ind = DeviceBuf::alloc(ssm_b0.len() * 4).unwrap();
         let mut d_ptrs = DeviceBuf::alloc(16).unwrap();
 
-        d_qkv.copy_from_host_async(f32_as_bytes(&qkv), &stream).unwrap();
-        d_cw.copy_from_host_async(f32_as_bytes(&conv_w), &stream).unwrap();
-        d_alpha.copy_from_host_async(f32_as_bytes(&alpha), &stream).unwrap();
-        d_beta.copy_from_host_async(f32_as_bytes(&beta), &stream).unwrap();
-        d_sa.copy_from_host_async(f32_as_bytes(&ssm_a), &stream).unwrap();
-        d_dt.copy_from_host_async(f32_as_bytes(&dt_bias), &stream).unwrap();
-        d_conv_a_ref.copy_from_host_async(f32_as_bytes(&conv_a0), &stream).unwrap();
-        d_conv_a_ind.copy_from_host_async(f32_as_bytes(&conv_a0), &stream).unwrap();
-        d_conv_b_ref.copy_from_host_async(f32_as_bytes(&conv_b0), &stream).unwrap();
-        d_conv_b_ind.copy_from_host_async(f32_as_bytes(&conv_b0), &stream).unwrap();
-        d_ssm_a_ref.copy_from_host_async(f32_as_bytes(&ssm_a0), &stream).unwrap();
-        d_ssm_a_ind.copy_from_host_async(f32_as_bytes(&ssm_a0), &stream).unwrap();
-        d_ssm_b_ref.copy_from_host_async(f32_as_bytes(&ssm_b0), &stream).unwrap();
-        d_ssm_b_ind.copy_from_host_async(f32_as_bytes(&ssm_b0), &stream).unwrap();
+        d_qkv
+            .copy_from_host_async(f32_as_bytes(&qkv), &stream)
+            .unwrap();
+        d_cw.copy_from_host_async(f32_as_bytes(&conv_w), &stream)
+            .unwrap();
+        d_alpha
+            .copy_from_host_async(f32_as_bytes(&alpha), &stream)
+            .unwrap();
+        d_beta
+            .copy_from_host_async(f32_as_bytes(&beta), &stream)
+            .unwrap();
+        d_sa.copy_from_host_async(f32_as_bytes(&ssm_a), &stream)
+            .unwrap();
+        d_dt.copy_from_host_async(f32_as_bytes(&dt_bias), &stream)
+            .unwrap();
+        d_conv_a_ref
+            .copy_from_host_async(f32_as_bytes(&conv_a0), &stream)
+            .unwrap();
+        d_conv_a_ind
+            .copy_from_host_async(f32_as_bytes(&conv_a0), &stream)
+            .unwrap();
+        d_conv_b_ref
+            .copy_from_host_async(f32_as_bytes(&conv_b0), &stream)
+            .unwrap();
+        d_conv_b_ind
+            .copy_from_host_async(f32_as_bytes(&conv_b0), &stream)
+            .unwrap();
+        d_ssm_a_ref
+            .copy_from_host_async(f32_as_bytes(&ssm_a0), &stream)
+            .unwrap();
+        d_ssm_a_ind
+            .copy_from_host_async(f32_as_bytes(&ssm_a0), &stream)
+            .unwrap();
+        d_ssm_b_ref
+            .copy_from_host_async(f32_as_bytes(&ssm_b0), &stream)
+            .unwrap();
+        d_ssm_b_ind
+            .copy_from_host_async(f32_as_bytes(&ssm_b0), &stream)
+            .unwrap();
 
         // Capture FP32 indirect GDN graph on Slot A -> replay on Slot A, then swap to Slot B!
         let ptrs_a = [d_conv_a_ind.as_ptr() as u64, d_ssm_a_ind.as_ptr() as u64];
-        d_ptrs.copy_from_host_async(u64_as_bytes(&ptrs_a), &stream).unwrap();
+        d_ptrs
+            .copy_from_host_async(u64_as_bytes(&ptrs_a), &stream)
+            .unwrap();
         stream.sync().unwrap();
         CudaGraphExec::begin_capture(&stream).unwrap();
         check(unsafe {
@@ -442,7 +475,9 @@ fn cuda_gdn_indirect_fp32_and_fp16_graph_replay_and_invalid_args() {
 
         // Replay SAME graph against Slot B!
         let ptrs_b = [d_conv_b_ind.as_ptr() as u64, d_ssm_b_ind.as_ptr() as u64];
-        d_ptrs.copy_from_host_async(u64_as_bytes(&ptrs_b), &stream).unwrap();
+        d_ptrs
+            .copy_from_host_async(u64_as_bytes(&ptrs_b), &stream)
+            .unwrap();
         graph.launch(&stream).unwrap();
         check(unsafe {
             ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
@@ -646,7 +681,13 @@ struct TestQsaSlot {
 }
 
 impl TestQsaSlot {
-    fn alloc(max_ctx: usize, n_head_kv: usize, head_dim: usize, nvfp4: bool, stream: &CudaStream) -> Self {
+    fn alloc(
+        max_ctx: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        nvfp4: bool,
+        stream: &CudaStream,
+    ) -> Self {
         let kv_bytes = if nvfp4 {
             max_ctx * n_head_kv * (head_dim / 2)
         } else {
@@ -720,8 +761,12 @@ fn run_qsa_slot_dpos_graph_parity(nvfp4: bool) {
     let iq_dim = 4 * 128;
     let ik_dim = 128;
 
-    let q_norm: Vec<f32> = (0..head_dim).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
-    let k_norm: Vec<f32> = (0..head_dim).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
+    let q_norm: Vec<f32> = (0..head_dim)
+        .map(|_| 0.8 + 0.4 * lcg_f32(&mut seed))
+        .collect();
+    let k_norm: Vec<f32> = (0..head_dim)
+        .map(|_| 0.8 + 0.4 * lcg_f32(&mut seed))
+        .collect();
     let iq_norm: Vec<f32> = (0..128).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
     let ik_norm: Vec<f32> = (0..128).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
 
@@ -729,10 +774,18 @@ fn run_qsa_slot_dpos_graph_parity(nvfp4: bool) {
     let mut d_k_norm = DeviceBuf::alloc(k_norm.len() * 4).unwrap();
     let mut d_iq_norm = DeviceBuf::alloc(iq_norm.len() * 4).unwrap();
     let mut d_ik_norm = DeviceBuf::alloc(ik_norm.len() * 4).unwrap();
-    d_q_norm.copy_from_host_async(f32_as_bytes(&q_norm), &stream).unwrap();
-    d_k_norm.copy_from_host_async(f32_as_bytes(&k_norm), &stream).unwrap();
-    d_iq_norm.copy_from_host_async(f32_as_bytes(&iq_norm), &stream).unwrap();
-    d_ik_norm.copy_from_host_async(f32_as_bytes(&ik_norm), &stream).unwrap();
+    d_q_norm
+        .copy_from_host_async(f32_as_bytes(&q_norm), &stream)
+        .unwrap();
+    d_k_norm
+        .copy_from_host_async(f32_as_bytes(&k_norm), &stream)
+        .unwrap();
+    d_iq_norm
+        .copy_from_host_async(f32_as_bytes(&iq_norm), &stream)
+        .unwrap();
+    d_ik_norm
+        .copy_from_host_async(f32_as_bytes(&ik_norm), &stream)
+        .unwrap();
 
     // Workspace buffers
     let mut d_q_proj = DeviceBuf::alloc(rows * q_proj_dim * 4).unwrap();
@@ -776,11 +829,22 @@ fn run_qsa_slot_dpos_graph_parity(nvfp4: bool) {
                 0.15 + 0.0005 * (tok as f32) + 0.2 * lcg_f32(&mut seed)
             })
             .collect();
-        d_seed_k.copy_from_host_async(f32_as_bytes(&sk), &stream).unwrap();
-        d_seed_v.copy_from_host_async(f32_as_bytes(&sv), &stream).unwrap();
-        d_seed_ik.copy_from_host_async(f32_as_bytes(&sik), &stream).unwrap();
+        d_seed_k
+            .copy_from_host_async(f32_as_bytes(&sk), &stream)
+            .unwrap();
+        d_seed_v
+            .copy_from_host_async(f32_as_bytes(&sv), &stream)
+            .unwrap();
+        d_seed_ik
+            .copy_from_host_async(f32_as_bytes(&sik), &stream)
+            .unwrap();
         d_seed_iq.zero_async(&stream).unwrap();
-        for sl in [&mut slot_a_ref, &mut slot_a_grp, &mut slot_b_ref, &mut slot_b_grp] {
+        for sl in [
+            &mut slot_a_ref,
+            &mut slot_a_grp,
+            &mut slot_b_ref,
+            &mut slot_b_grp,
+        ] {
             if nvfp4 {
                 check(unsafe {
                     ffi::barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
@@ -853,23 +917,39 @@ fn run_qsa_slot_dpos_graph_parity(nvfp4: bool) {
                          d_vp: &mut DeviceBuf,
                          d_iqi: &mut DeviceBuf,
                          d_iki: &mut DeviceBuf| {
-        let qp: Vec<f32> = (0..rows * q_proj_dim).map(|_| lcg_f32(seed) * 0.4).collect();
+        let qp: Vec<f32> = (0..rows * q_proj_dim)
+            .map(|_| lcg_f32(seed) * 0.4)
+            .collect();
         let kp: Vec<f32> = (0..rows * kv_dim).map(|_| lcg_f32(seed) * 0.4).collect();
         let vp: Vec<f32> = (0..rows * kv_dim).map(|_| lcg_f32(seed) * 0.4).collect();
-        let iqi: Vec<f32> = (0..rows * iq_dim).map(|_| 0.35 + lcg_f32(seed) * 0.2).collect();
-        let iki: Vec<f32> = (0..rows * ik_dim).map(|_| 0.35 + lcg_f32(seed) * 0.2).collect();
-        d_qp.copy_from_host_async(f32_as_bytes(&qp), &stream).unwrap();
-        d_kp.copy_from_host_async(f32_as_bytes(&kp), &stream).unwrap();
-        d_vp.copy_from_host_async(f32_as_bytes(&vp), &stream).unwrap();
-        d_iqi.copy_from_host_async(f32_as_bytes(&iqi), &stream).unwrap();
-        d_iki.copy_from_host_async(f32_as_bytes(&iki), &stream).unwrap();
+        let iqi: Vec<f32> = (0..rows * iq_dim)
+            .map(|_| 0.35 + lcg_f32(seed) * 0.2)
+            .collect();
+        let iki: Vec<f32> = (0..rows * ik_dim)
+            .map(|_| 0.35 + lcg_f32(seed) * 0.2)
+            .collect();
+        d_qp.copy_from_host_async(f32_as_bytes(&qp), &stream)
+            .unwrap();
+        d_kp.copy_from_host_async(f32_as_bytes(&kp), &stream)
+            .unwrap();
+        d_vp.copy_from_host_async(f32_as_bytes(&vp), &stream)
+            .unwrap();
+        d_iqi
+            .copy_from_host_async(f32_as_bytes(&iqi), &stream)
+            .unwrap();
+        d_iki
+            .copy_from_host_async(f32_as_bytes(&iki), &stream)
+            .unwrap();
     };
 
     // Test BOTH regimes: regime 0 (exact: pos=0 -> pos=240 on Slot A, pos=128 on Slot B)
     // and regime 1 (sparse 1-wave: pos=2048 -> pos=2176 on Slot A, pos=2300 on Slot B)!
     for (regime, cases) in [
         (0i32, [(0usize, 0i32), (0usize, 240i32), (1usize, 128i32)]),
-        (1i32, [(0usize, 2048i32), (0usize, 2176i32), (1usize, 2300i32)]),
+        (
+            1i32,
+            [(0usize, 2048i32), (0usize, 2176i32), (1usize, 2300i32)],
+        ),
     ] {
         // Capture ONE CUDA Graph for this regime!
         let mut graph_opt: Option<CudaGraphExec> = None;
@@ -1540,15 +1620,15 @@ fn cuda_folded_on_device_accept_and_commits_graph_replay() {
 
     // Case 2: Replay SAME graph with DIFFERENT keep_lens [1, 3, 1, 2] AND DIFFERENT Slot Set B!
     let toks_b: Vec<i32> = vec![
-        1, 2, 3,   // lane 0: 2 != 9 -> keep=1
+        1, 2, 3, // lane 0: 2 != 9 -> keep=1
         1, 20, 30, // lane 1: 20==20, 30==30 -> keep=3
-        1, 7, 8,   // lane 2: 7 != 6 -> keep=1
+        1, 7, 8, // lane 2: 7 != 6 -> keep=1
         1, 40, 50, // lane 3: 40==40, 50!=51 -> keep=2
     ];
     let argmax_b: Vec<i32> = vec![
-        9, 9, 9,    // lane 0
+        9, 9, 9, // lane 0
         20, 30, 31, // lane 1
-        6, 6, 6,    // lane 2
+        6, 6, 6, // lane 2
         40, 51, 52, // lane 3
     ];
     d_tok_ids
@@ -1794,15 +1874,20 @@ fn cuda_dflash2_commit_taps_fixed_stride_graph_replay() {
         .collect();
     let mut d_kb = DeviceBuf::alloc(kb_h.len() * 4).unwrap();
     let mut d_vb = DeviceBuf::alloc(vb_h.len() * 4).unwrap();
-    d_kb.copy_from_host_async(f32_as_bytes(&kb_h), &stream).unwrap();
-    d_vb.copy_from_host_async(f32_as_bytes(&vb_h), &stream).unwrap();
+    d_kb.copy_from_host_async(f32_as_bytes(&kb_h), &stream)
+        .unwrap();
+    d_vb.copy_from_host_async(f32_as_bytes(&vb_h), &stream)
+        .unwrap();
 
     let mut k_norms = Vec::new();
     let mut k_norm_ptrs_h = Vec::new();
     for _ in 0..n_layers {
-        let kn: Vec<f32> = (0..head_dim).map(|_| 0.8 + 0.3 * lcg_f32(&mut seed)).collect();
+        let kn: Vec<f32> = (0..head_dim)
+            .map(|_| 0.8 + 0.3 * lcg_f32(&mut seed))
+            .collect();
         let mut d_kn = DeviceBuf::alloc(head_dim * 4).unwrap();
-        d_kn.copy_from_host_async(f32_as_bytes(&kn), &stream).unwrap();
+        d_kn.copy_from_host_async(f32_as_bytes(&kn), &stream)
+            .unwrap();
         k_norm_ptrs_h.push(d_kn.as_ptr() as u64);
         k_norms.push(d_kn);
     }

@@ -134,9 +134,21 @@ fn qwen4_bridge_draft_to_verify_parity_clamping_and_rejection() {
             };
             let eos_id = 151_645i32;
             // Deliberately inject EOS into prev0/prev1/anchor on several lanes
-            let prev0 = if bi % 4 == 0 { eos_id } else { (bi * 997 + 13) as i32 % n_vocab };
-            let prev1 = if bi % 5 == 2 { eos_id } else { (bi * 4099 + 77) as i32 % n_vocab };
-            let anchor = if bi % 7 == 3 { eos_id } else { (bi * 12347 + 5) as i32 % n_vocab };
+            let prev0 = if bi % 4 == 0 {
+                eos_id
+            } else {
+                (bi * 997 + 13) as i32 % n_vocab
+            };
+            let prev1 = if bi % 5 == 2 {
+                eos_id
+            } else {
+                (bi * 4099 + 77) as i32 % n_vocab
+            };
+            let anchor = if bi % 7 == 3 {
+                eos_id
+            } else {
+                (bi * 12347 + 5) as i32 % n_vocab
+            };
             meta.push(BarbatosQwen4DraftBridgeMeta {
                 anchor,
                 prev0,
@@ -183,13 +195,23 @@ fn qwen4_bridge_draft_to_verify_parity_clamping_and_rejection() {
         let mut rej_qids_dev = DeviceBuf::alloc(total_drafts * Q_TOPK * 4).unwrap();
         let mut rej_qprobs_dev = DeviceBuf::alloc(total_drafts * Q_TOPK * 4).unwrap();
 
-        meta_dev.copy_from_host_async(as_bytes(&meta), &stream).unwrap();
+        meta_dev
+            .copy_from_host_async(as_bytes(&meta), &stream)
+            .unwrap();
         if !df2_ids.is_empty() {
-            df2_ids_dev.copy_from_host_async(as_bytes(&df2_ids), &stream).unwrap();
-            df2_q_ids_dev.copy_from_host_async(as_bytes(&df2_q_ids), &stream).unwrap();
-            df2_q_probs_dev.copy_from_host_async(as_bytes(&df2_q_probs), &stream).unwrap();
+            df2_ids_dev
+                .copy_from_host_async(as_bytes(&df2_ids), &stream)
+                .unwrap();
+            df2_q_ids_dev
+                .copy_from_host_async(as_bytes(&df2_q_ids), &stream)
+                .unwrap();
+            df2_q_probs_dev
+                .copy_from_host_async(as_bytes(&df2_q_probs), &stream)
+                .unwrap();
         }
-        lkp_dev.copy_from_host_async(as_bytes(&lkp_drafts), &stream).unwrap();
+        lkp_dev
+            .copy_from_host_async(as_bytes(&lkp_drafts), &stream)
+            .unwrap();
 
         check(unsafe {
             barbatos_qwen4_bridge_draft_to_verify(
@@ -219,11 +241,21 @@ fn qwen4_bridge_draft_to_verify_parity_clamping_and_rejection() {
         let mut got_rqids = vec![0i32; total_drafts * Q_TOPK];
         let mut got_rqprobs = vec![0.0f32; total_drafts * Q_TOPK];
 
-        tok_ids_dev.copy_to_host_async(as_bytes_mut(&mut got_toks), &stream).unwrap();
-        ple_ids_dev.copy_to_host_async(as_bytes_mut(&mut got_ple), &stream).unwrap();
-        rej_dids_dev.copy_to_host_async(as_bytes_mut(&mut got_rdids), &stream).unwrap();
-        rej_qids_dev.copy_to_host_async(as_bytes_mut(&mut got_rqids), &stream).unwrap();
-        rej_qprobs_dev.copy_to_host_async(as_bytes_mut(&mut got_rqprobs), &stream).unwrap();
+        tok_ids_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_toks), &stream)
+            .unwrap();
+        ple_ids_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_ple), &stream)
+            .unwrap();
+        rej_dids_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_rdids), &stream)
+            .unwrap();
+        rej_qids_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_rqids), &stream)
+            .unwrap();
+        rej_qprobs_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_rqprobs), &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         for bi in 0..batch {
@@ -242,7 +274,10 @@ fn qwen4_bridge_draft_to_verify_parity_clamping_and_rejection() {
                 let dst_q = (bi * n_drafts + d) * Q_TOPK;
                 if m.gpu_lane_idx >= 0 {
                     let src_q = (m.gpu_lane_idx as usize * n_drafts + d) * Q_TOPK;
-                    assert_eq!(&got_rqids[dst_q..dst_q + Q_TOPK], &df2_q_ids[src_q..src_q + Q_TOPK]);
+                    assert_eq!(
+                        &got_rqids[dst_q..dst_q + Q_TOPK],
+                        &df2_q_ids[src_q..src_q + Q_TOPK]
+                    );
                     assert_eq!(
                         &got_rqprobs[dst_q..dst_q + Q_TOPK],
                         &df2_q_probs[src_q..src_q + Q_TOPK]
@@ -258,7 +293,8 @@ fn qwen4_bridge_draft_to_verify_parity_clamping_and_rejection() {
             }
             for r in 0..k_steps {
                 assert_eq!(
-                    got_toks[bi * k_steps + r] as u32, expected_block[r],
+                    got_toks[bi * k_steps + r] as u32,
+                    expected_block[r],
                     "tok mismatch B={batch} bi={bi} r={r}"
                 );
             }
@@ -335,8 +371,12 @@ fn qwen4_bridge_draft_to_verify_cuda_graph_and_invalid_args() {
     let mut df2_dev = DeviceBuf::alloc(df2_ids.len() * 4).unwrap();
     let mut tok_dev = DeviceBuf::alloc(2 * 4 * 4).unwrap();
     let mut ple_dev = DeviceBuf::alloc(2 * 4 * 16 * 8).unwrap();
-    meta_dev.copy_from_host_async(as_bytes(&meta), &stream).unwrap();
-    df2_dev.copy_from_host_async(as_bytes(&df2_ids), &stream).unwrap();
+    meta_dev
+        .copy_from_host_async(as_bytes(&meta), &stream)
+        .unwrap();
+    df2_dev
+        .copy_from_host_async(as_bytes(&df2_ids), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     CudaGraphExec::begin_capture(&stream).unwrap();
@@ -364,7 +404,9 @@ fn qwen4_bridge_draft_to_verify_cuda_graph_and_invalid_args() {
     let graph = CudaGraphExec::end_capture(&stream).unwrap();
     graph.launch(&stream).unwrap();
     let mut got_toks = vec![0i32; 8];
-    tok_dev.copy_to_host_async(as_bytes_mut(&mut got_toks), &stream).unwrap();
+    tok_dev
+        .copy_to_host_async(as_bytes_mut(&mut got_toks), &stream)
+        .unwrap();
     stream.sync().unwrap();
     assert_eq!(got_toks, vec![42, 100, 200, 300, 99, 400, 500, 600]);
 }
@@ -461,7 +503,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     }
 
     let mut log_dev = DeviceBuf::alloc(gdn_log.len() * 4).unwrap();
-    log_dev.copy_from_host_async(as_bytes(&gdn_log), &stream).unwrap();
+    log_dev
+        .copy_from_host_async(as_bytes(&gdn_log), &stream)
+        .unwrap();
 
     let mut ssm_ref_bufs: Vec<DeviceBuf> = Vec::new();
     let mut ssm_dev_bufs: Vec<DeviceBuf> = Vec::new();
@@ -477,8 +521,12 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     }
     let mut ptrs_ref_dev = DeviceBuf::alloc(n_lin * 8).unwrap();
     let mut ptrs_dev_dev = DeviceBuf::alloc(n_lin * 8).unwrap();
-    ptrs_ref_dev.copy_from_host_async(as_bytes(&ptrs_ref), &stream).unwrap();
-    ptrs_dev_dev.copy_from_host_async(as_bytes(&ptrs_dev), &stream).unwrap();
+    ptrs_ref_dev
+        .copy_from_host_async(as_bytes(&ptrs_ref), &stream)
+        .unwrap();
+    ptrs_dev_dev
+        .copy_from_host_async(as_bytes(&ptrs_dev), &stream)
+        .unwrap();
 
     let mut base_ref_dev = DeviceBuf::alloc(n_lin * ssm_visit_elems * 4).unwrap();
     let mut base_dev_dev = DeviceBuf::alloc(n_lin * ssm_visit_elems * 4).unwrap();
@@ -486,7 +534,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
 
     // Capture CUDA Graph for dev_keep SSM commit once and replay across keep_len in [1, 4, 8]!
     let init_keep = [1i32];
-    keep_len_dev.copy_from_host_async(as_bytes(&init_keep), &stream).unwrap();
+    keep_len_dev
+        .copy_from_host_async(as_bytes(&init_keep), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     CudaGraphExec::begin_capture(&stream).unwrap();
@@ -509,10 +559,16 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     for keep in [1i32, 4, 8] {
         for lin in 0..n_lin {
             let slice = &init_ssm[lin * ssm_visit_elems..(lin + 1) * ssm_visit_elems];
-            ssm_ref_bufs[lin].copy_from_host_async(as_bytes(slice), &stream).unwrap();
-            ssm_dev_bufs[lin].copy_from_host_async(as_bytes(slice), &stream).unwrap();
+            ssm_ref_bufs[lin]
+                .copy_from_host_async(as_bytes(slice), &stream)
+                .unwrap();
+            ssm_dev_bufs[lin]
+                .copy_from_host_async(as_bytes(slice), &stream)
+                .unwrap();
         }
-        keep_len_dev.copy_from_host_async(as_bytes(&[keep]), &stream).unwrap();
+        keep_len_dev
+            .copy_from_host_async(as_bytes(&[keep]), &stream)
+            .unwrap();
 
         check(unsafe {
             barbatos_qwen4_gdn_commit_all_f32(
@@ -533,16 +589,27 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
 
         let mut got_base_ref = vec![0.0f32; n_lin * ssm_visit_elems];
         let mut got_base_dev = vec![0.0f32; n_lin * ssm_visit_elems];
-        base_ref_dev.copy_to_host_async(as_bytes_mut(&mut got_base_ref), &stream).unwrap();
-        base_dev_dev.copy_to_host_async(as_bytes_mut(&mut got_base_dev), &stream).unwrap();
+        base_ref_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_base_ref), &stream)
+            .unwrap();
+        base_dev_dev
+            .copy_to_host_async(as_bytes_mut(&mut got_base_dev), &stream)
+            .unwrap();
         stream.sync().unwrap();
-        assert_eq!(got_base_ref, got_base_dev, "ssm_base mismatch for keep={keep}");
+        assert_eq!(
+            got_base_ref, got_base_dev,
+            "ssm_base mismatch for keep={keep}"
+        );
 
         for lin in 0..n_lin {
             let mut r = vec![0.0f32; ssm_visit_elems];
             let mut d = vec![0.0f32; ssm_visit_elems];
-            ssm_ref_bufs[lin].copy_to_host_async(as_bytes_mut(&mut r), &stream).unwrap();
-            ssm_dev_bufs[lin].copy_to_host_async(as_bytes_mut(&mut d), &stream).unwrap();
+            ssm_ref_bufs[lin]
+                .copy_to_host_async(as_bytes_mut(&mut r), &stream)
+                .unwrap();
+            ssm_dev_bufs[lin]
+                .copy_to_host_async(as_bytes_mut(&mut d), &stream)
+                .unwrap();
             stream.sync().unwrap();
             assert_eq!(r, d, "SSM state mismatch lin={lin} keep={keep}");
         }
@@ -570,11 +637,17 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     }
     let mut fp16_ptrs_ref_dev = DeviceBuf::alloc(n_lin * 8).unwrap();
     let mut fp16_ptrs_dev_dev = DeviceBuf::alloc(n_lin * 8).unwrap();
-    fp16_ptrs_ref_dev.copy_from_host_async(as_bytes(&fp16_ptrs_ref), &stream).unwrap();
-    fp16_ptrs_dev_dev.copy_from_host_async(as_bytes(&fp16_ptrs_dev), &stream).unwrap();
+    fp16_ptrs_ref_dev
+        .copy_from_host_async(as_bytes(&fp16_ptrs_ref), &stream)
+        .unwrap();
+    fp16_ptrs_dev_dev
+        .copy_from_host_async(as_bytes(&fp16_ptrs_dev), &stream)
+        .unwrap();
     let mut fp16_base_ref = DeviceBuf::alloc(n_lin * fp16_visit_bytes).unwrap();
     let mut fp16_base_dev = DeviceBuf::alloc(n_lin * fp16_visit_bytes).unwrap();
-    keep_len_dev.copy_from_host_async(as_bytes(&[5i32]), &stream).unwrap();
+    keep_len_dev
+        .copy_from_host_async(as_bytes(&[5i32]), &stream)
+        .unwrap();
     check(unsafe {
         barbatos_qwen4_gdn_commit_all_fp16state_f32(
             fp16_ptrs_ref_dev.as_ptr() as *const u64,
@@ -606,15 +679,23 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     .unwrap();
     let mut br_h = vec![0u8; n_lin * fp16_visit_bytes];
     let mut bd_h = vec![0u8; n_lin * fp16_visit_bytes];
-    fp16_base_ref.copy_to_host_async(&mut br_h, &stream).unwrap();
-    fp16_base_dev.copy_to_host_async(&mut bd_h, &stream).unwrap();
+    fp16_base_ref
+        .copy_to_host_async(&mut br_h, &stream)
+        .unwrap();
+    fp16_base_dev
+        .copy_to_host_async(&mut bd_h, &stream)
+        .unwrap();
     stream.sync().unwrap();
     assert_eq!(br_h, bd_h, "fp16 ssm_base mismatch");
     for lin in 0..n_lin {
         let mut r = vec![0u8; fp16_visit_bytes];
         let mut d = vec![0u8; fp16_visit_bytes];
-        fp16_ref_bufs[lin].copy_to_host_async(&mut r, &stream).unwrap();
-        fp16_dev_bufs[lin].copy_to_host_async(&mut d, &stream).unwrap();
+        fp16_ref_bufs[lin]
+            .copy_to_host_async(&mut r, &stream)
+            .unwrap();
+        fp16_dev_bufs[lin]
+            .copy_to_host_async(&mut d, &stream)
+            .unwrap();
         stream.sync().unwrap();
         assert_eq!(r, d, "fp16 SSM mismatch lin={lin}");
     }
@@ -634,7 +715,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
         }
     }
     let mut snaps_dev = DeviceBuf::alloc(snaps_h.len() * 4).unwrap();
-    snaps_dev.copy_from_host_async(as_bytes(&snaps_h), &stream).unwrap();
+    snaps_dev
+        .copy_from_host_async(as_bytes(&snaps_h), &stream)
+        .unwrap();
     let mut conv_bufs = Vec::new();
     let mut conv_ptrs = Vec::new();
     for _ in 0..n_lin {
@@ -643,7 +726,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
         conv_bufs.push(b);
     }
     let mut conv_ptrs_dev = DeviceBuf::alloc(n_lin * 8).unwrap();
-    conv_ptrs_dev.copy_from_host_async(as_bytes(&conv_ptrs), &stream).unwrap();
+    conv_ptrs_dev
+        .copy_from_host_async(as_bytes(&conv_ptrs), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     CudaGraphExec::begin_capture(&stream).unwrap();
@@ -665,29 +750,46 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     // Case A: keep_len = 2 (< k_steps=4) -> must restore snap_idx = 1 from stride max_snaps=7
     let sentinel = vec![-999.0f32; conv_elems];
     for b in &mut conv_bufs {
-        b.copy_from_host_async(as_bytes(&sentinel), &stream).unwrap();
+        b.copy_from_host_async(as_bytes(&sentinel), &stream)
+            .unwrap();
     }
-    keep_len_dev.copy_from_host_async(as_bytes(&[2i32]), &stream).unwrap();
+    keep_len_dev
+        .copy_from_host_async(as_bytes(&[2i32]), &stream)
+        .unwrap();
     conv_graph.launch(&stream).unwrap();
     for (lin, conv_buf) in conv_bufs.iter().enumerate().take(n_lin) {
         let mut got = vec![0.0f32; conv_elems];
-        conv_buf.copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
+        conv_buf
+            .copy_to_host_async(as_bytes_mut(&mut got), &stream)
+            .unwrap();
         stream.sync().unwrap();
         let exp = &snaps_h[(lin * max_snaps + 1) * conv_elems..(lin * max_snaps + 2) * conv_elems];
-        assert_eq!(got.as_slice(), exp, "conv dev_keep rollback mismatch lin={lin}");
+        assert_eq!(
+            got.as_slice(),
+            exp,
+            "conv dev_keep rollback mismatch lin={lin}"
+        );
     }
 
     // Case B: keep_len = 4 (== k_steps=4) -> must be a pure no-op (leaves sentinel intact!)
     for b in &mut conv_bufs {
-        b.copy_from_host_async(as_bytes(&sentinel), &stream).unwrap();
+        b.copy_from_host_async(as_bytes(&sentinel), &stream)
+            .unwrap();
     }
-    keep_len_dev.copy_from_host_async(as_bytes(&[4i32]), &stream).unwrap();
+    keep_len_dev
+        .copy_from_host_async(as_bytes(&[4i32]), &stream)
+        .unwrap();
     conv_graph.launch(&stream).unwrap();
     for (lin, conv_buf) in conv_bufs.iter().enumerate().take(n_lin) {
         let mut got = vec![0.0f32; conv_elems];
-        conv_buf.copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
+        conv_buf
+            .copy_to_host_async(as_bytes_mut(&mut got), &stream)
+            .unwrap();
         stream.sync().unwrap();
-        assert_eq!(got, sentinel, "conv dev_keep full-accept must not overwrite lin={lin}");
+        assert_eq!(
+            got, sentinel,
+            "conv dev_keep full-accept must not overwrite lin={lin}"
+        );
     }
 }
 
@@ -721,8 +823,12 @@ fn qwen4_batch_spec_k8_snaps_28_and_side_stream_graph_fork_join() {
     let mut conv_w_dev = DeviceBuf::alloc(conv_w_h.len() * 4).unwrap();
     let qkv_out_dev = DeviceBuf::alloc(total_rows * conv_dim * 4).unwrap();
     let gdn_snaps_dev = DeviceBuf::alloc(total_snaps * conv_elems * 4).unwrap();
-    qkv_in_dev.copy_from_host_async(as_bytes(&qkv_in_h), &primary).unwrap();
-    conv_w_dev.copy_from_host_async(as_bytes(&conv_w_h), &primary).unwrap();
+    qkv_in_dev
+        .copy_from_host_async(as_bytes(&qkv_in_h), &primary)
+        .unwrap();
+    conv_w_dev
+        .copy_from_host_async(as_bytes(&conv_w_h), &primary)
+        .unwrap();
 
     let mut gdn_conv_bufs = Vec::new();
     let mut gdn_ptrs = Vec::new();
@@ -732,18 +838,24 @@ fn qwen4_batch_spec_k8_snaps_28_and_side_stream_graph_fork_join() {
     let zero_ple = vec![0.0f32; ple_elems];
     for _ in 0..batch {
         let mut gb = DeviceBuf::alloc(conv_elems * 4).unwrap();
-        gb.copy_from_host_async(as_bytes(&zero_conv), &primary).unwrap();
+        gb.copy_from_host_async(as_bytes(&zero_conv), &primary)
+            .unwrap();
         gdn_ptrs.push(gb.as_ptr() as u64);
         gdn_conv_bufs.push(gb);
         let mut pb = DeviceBuf::alloc(ple_elems * 4).unwrap();
-        pb.copy_from_host_async(as_bytes(&zero_ple), &primary).unwrap();
+        pb.copy_from_host_async(as_bytes(&zero_ple), &primary)
+            .unwrap();
         ple_ptrs.push(pb.as_ptr() as u64);
         ple_hist_bufs.push(pb);
     }
     let mut gdn_ptrs_dev = DeviceBuf::alloc(batch * 8).unwrap();
     let mut ple_ptrs_dev = DeviceBuf::alloc(batch * 8).unwrap();
-    gdn_ptrs_dev.copy_from_host_async(as_bytes(&gdn_ptrs), &primary).unwrap();
-    ple_ptrs_dev.copy_from_host_async(as_bytes(&ple_ptrs), &primary).unwrap();
+    gdn_ptrs_dev
+        .copy_from_host_async(as_bytes(&gdn_ptrs), &primary)
+        .unwrap();
+    ple_ptrs_dev
+        .copy_from_host_async(as_bytes(&ple_ptrs), &primary)
+        .unwrap();
 
     let h_inout_dev = DeviceBuf::alloc(total_rows * ple_c * 4).unwrap();
     let gated_raw_dev = DeviceBuf::alloc(total_rows * ple_c * 4).unwrap();
@@ -754,13 +866,19 @@ fn qwen4_batch_spec_k8_snaps_28_and_side_stream_graph_fork_join() {
         .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
         .collect();
     let ple_w_h = vec![0x3800u16; ple_c * 4]; // FP16 0.5
-    gated_norm_dev.copy_from_host_async(as_bytes(&gated_norm_h), &primary).unwrap();
-    ple_w_dev.copy_from_host_async(as_bytes(&ple_w_h), &primary).unwrap();
+    gated_norm_dev
+        .copy_from_host_async(as_bytes(&gated_norm_h), &primary)
+        .unwrap();
+    ple_w_dev
+        .copy_from_host_async(as_bytes(&ple_w_h), &primary)
+        .unwrap();
 
     // Per-lane keep_lens: [1, 4, 6, 8] -> lane 0..2 roll back to snap 0, 3, 5; lane 3 keeps full step 7!
     let keep_lens = [1i32, 4, 6, 8];
     let mut keep_lens_dev = DeviceBuf::alloc(batch * 4).unwrap();
-    keep_lens_dev.copy_from_host_async(as_bytes(&keep_lens), &primary).unwrap();
+    keep_lens_dev
+        .copy_from_host_async(as_bytes(&keep_lens), &primary)
+        .unwrap();
     primary.sync().unwrap();
 
     // Capture fork/join + B=4 K=8 GDN+PLE snap/commit into ONE CUDA Graph!
@@ -830,16 +948,24 @@ fn qwen4_batch_spec_k8_snaps_28_and_side_stream_graph_fork_join() {
 
     // Reset state, launch captured graph, verify exact per-lane post-keep_len history!
     for b in 0..batch {
-        gdn_conv_bufs[b].copy_from_host_async(as_bytes(&zero_conv), &primary).unwrap();
-        ple_hist_bufs[b].copy_from_host_async(as_bytes(&zero_ple), &primary).unwrap();
+        gdn_conv_bufs[b]
+            .copy_from_host_async(as_bytes(&zero_conv), &primary)
+            .unwrap();
+        ple_hist_bufs[b]
+            .copy_from_host_async(as_bytes(&zero_ple), &primary)
+            .unwrap();
     }
     graph.launch(&primary).unwrap();
     for b in 0..batch {
         let kl = keep_lens[b] as usize;
         let mut g_got = vec![0.0f32; conv_elems];
         let mut p_got = vec![0.0f32; ple_elems];
-        gdn_conv_bufs[b].copy_to_host_async(as_bytes_mut(&mut g_got), &primary).unwrap();
-        ple_hist_bufs[b].copy_to_host_async(as_bytes_mut(&mut p_got), &primary).unwrap();
+        gdn_conv_bufs[b]
+            .copy_to_host_async(as_bytes_mut(&mut g_got), &primary)
+            .unwrap();
+        ple_hist_bufs[b]
+            .copy_to_host_async(as_bytes_mut(&mut p_got), &primary)
+            .unwrap();
         primary.sync().unwrap();
 
         // Last channel history element (`s2` in GDN conv, `hbuf[8]` in PLE conv) must equal row `kl - 1`!

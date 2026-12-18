@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf, VmmPhysicalChunk};
+use barbatos_cuda_sys::{
+    check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf, VmmPhysicalChunk,
+};
 
 /// Alignment of each visit inside the pooled GDN SSM slab. 256-byte alignment keeps every
 /// FP32/FP16/scale access vectorized while avoiding CUDA's 2 MiB `cudaMalloc` rounding waste.
@@ -535,8 +537,8 @@ impl Qwen4RecurrentSnap {
     pub fn gdn_ssm_visit_ptr(&self, lin_idx: usize) -> *const c_void {
         debug_assert!(lin_idx < self.gdn_ssm_n_lin);
         unsafe {
-            (self.gdn_ssm_slab.as_ptr() as *const u8)
-                .add(lin_idx * self.gdn_ssm_visit_bytes) as *const c_void
+            (self.gdn_ssm_slab.as_ptr() as *const u8).add(lin_idx * self.gdn_ssm_visit_bytes)
+                as *const c_void
         }
     }
 
@@ -570,7 +572,12 @@ impl Qwen4SpecSlotState {
         }
     }
 
-    pub fn restore_snap(&mut self, use_conv: bool, chosen_pos: usize, stream: &CudaStream) -> Result<()> {
+    pub fn restore_snap(
+        &mut self,
+        use_conv: bool,
+        chosen_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
         if let Some(ref mut df2) = self.dflash2 {
             let ok = if use_conv {
                 df2.restore_conv_snap(chosen_pos, stream)?
@@ -649,7 +656,8 @@ pub struct Qwen4SlotStateGpu {
     pub sampled_decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`):
     /// keyed by `(cfg_key, slot_uid, rows, verify_mode)`.
-    pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
+    pub verify_graphs:
+        std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for DDTree + Twig hybrid tree verify (`T in 8..=24`):
     /// keyed by `(cfg_key, slot_uid, tree_nodes, tree_mode)`.
     pub tree_verify_graphs:
@@ -680,8 +688,8 @@ impl Qwen4SlotStateGpu {
     pub fn gdn_ssm_visit_ptr(&self, lin_idx: usize) -> *const c_void {
         debug_assert!(lin_idx < self.gdn_ssm_n_lin);
         unsafe {
-            (self.gdn_ssm_slab.as_ptr() as *const u8)
-                .add(lin_idx * self.gdn_ssm_visit_bytes) as *const c_void
+            (self.gdn_ssm_slab.as_ptr() as *const u8).add(lin_idx * self.gdn_ssm_visit_bytes)
+                as *const c_void
         }
     }
 
@@ -766,8 +774,7 @@ impl Qwen4SlotStateGpu {
         let conv_bytes = conv_dim * (g.ssm_conv_kernel - 1) * 4; // 96 KiB
 
         let ssm_visit_bytes = gdn_ssm_visit_stride(ssm_bytes);
-        let mut gdn_ssm_slab =
-            DeviceBuf::alloc(gdn_ssm_total_slab_bytes(n_lin, ssm_visit_bytes))?;
+        let mut gdn_ssm_slab = DeviceBuf::alloc(gdn_ssm_total_slab_bytes(n_lin, ssm_visit_bytes))?;
         gdn_ssm_slab.zero_async(stream)?;
         let mut gdn_conv = Vec::with_capacity(n_lin);
         let mut ssm_ptrs_h = Vec::with_capacity(n_lin);
@@ -1064,9 +1071,21 @@ impl Qwen4SlotStateGpu {
     pub fn kv_physical_bytes(&self) -> usize {
         self.qsa_k.iter().map(|b| b.physical_bytes()).sum::<usize>()
             + self.qsa_v.iter().map(|b| b.physical_bytes()).sum::<usize>()
-            + self.qsa_k_scl.iter().map(|b| b.physical_bytes()).sum::<usize>()
-            + self.qsa_v_scl.iter().map(|b| b.physical_bytes()).sum::<usize>()
-            + self.qsa_idx_k_blk.iter().map(|b| b.physical_bytes()).sum::<usize>()
+            + self
+                .qsa_k_scl
+                .iter()
+                .map(|b| b.physical_bytes())
+                .sum::<usize>()
+            + self
+                .qsa_v_scl
+                .iter()
+                .map(|b| b.physical_bytes())
+                .sum::<usize>()
+            + self
+                .qsa_idx_k_blk
+                .iter()
+                .map(|b| b.physical_bytes())
+                .sum::<usize>()
     }
 
     /// Total reserved virtual QSA KV + indexer bytes for this slot.
@@ -1082,15 +1101,31 @@ impl Qwen4SlotStateGpu {
     pub fn kv_shared_chunks(&self) -> usize {
         self.qsa_k.iter().map(|b| b.shared_chunks()).sum::<usize>()
             + self.qsa_v.iter().map(|b| b.shared_chunks()).sum::<usize>()
-            + self.qsa_k_scl.iter().map(|b| b.shared_chunks()).sum::<usize>()
-            + self.qsa_v_scl.iter().map(|b| b.shared_chunks()).sum::<usize>()
-            + self.qsa_idx_k_blk.iter().map(|b| b.shared_chunks()).sum::<usize>()
+            + self
+                .qsa_k_scl
+                .iter()
+                .map(|b| b.shared_chunks())
+                .sum::<usize>()
+            + self
+                .qsa_v_scl
+                .iter()
+                .map(|b| b.shared_chunks())
+                .sum::<usize>()
+            + self
+                .qsa_idx_k_blk
+                .iter()
+                .map(|b| b.shared_chunks())
+                .sum::<usize>()
     }
 
     /// Deep-clone the live GPU KV + GDN SSM + PLE recurrent state from `src` into `self`
     /// (with zero-copy CoW 2 MiB VMM page sharing when `BARBATOS_QWEN4_PAGED_KV=1`!).
     /// Used by `fork_think` to launch simultaneous parallel thought branches across sibling GPU slots.
-    pub fn clone_state_from(&mut self, src: &mut Qwen4SlotStateGpu, stream: &CudaStream) -> Result<()> {
+    pub fn clone_state_from(
+        &mut self,
+        src: &mut Qwen4SlotStateGpu,
+        stream: &CudaStream,
+    ) -> Result<()> {
         if src.pos > self.max_ctx {
             bail!(
                 "cannot clone slot state: src.pos={} exceeds dst.max_ctx={}",
@@ -1183,8 +1218,16 @@ impl Qwen4SlotStateGpu {
                 src.priv_writable_hi = 0;
             }
             for i in 0..src.qsa_k.len() {
-                self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
-                self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
+                self.qsa_k[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_k[i],
+                    kv_copy_bytes,
+                    stream,
+                )?;
+                self.qsa_v[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_v[i],
+                    kv_copy_bytes,
+                    stream,
+                )?;
                 if !src.qsa_k_scl.is_empty() {
                     self.qsa_k_scl[i].share_prefix_and_copy_tail(
                         &mut src.qsa_k_scl[i],
@@ -1426,8 +1469,11 @@ impl Qwen4SlotStateGpu {
             } else {
                 src.prefix_snap.as_ref().unwrap()
             };
-            let needed =
-                Self::snap_alloc_bytes(&ps_ref.gdn_ssm_slab, &ps_ref.gdn_conv, &ps_ref.ple_conv_hist);
+            let needed = Self::snap_alloc_bytes(
+                &ps_ref.gdn_ssm_slab,
+                &ps_ref.gdn_conv,
+                &ps_ref.ple_conv_hist,
+            );
             let min_free = super::graphs::snap_alloc_min_free_bytes();
             if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
                 tracing::warn!(
@@ -1801,14 +1847,22 @@ impl Qwen4SlotStateGpu {
         };
         // Invalidate any local/pooled snapshot strictly beyond `chosen_pos`, since KV positions
         // `>= chosen_pos` will be overwritten as prefill/decode continues.
-        if self.conv_snap.as_ref().is_some_and(|cs| cs.pos > chosen_pos) {
+        if self
+            .conv_snap
+            .as_ref()
+            .is_some_and(|cs| cs.pos > chosen_pos)
+        {
             if let Some(ref mut cs) = self.conv_snap {
                 cs.pos = 0;
                 cs.tokens.clear();
             }
             self.spec.invalidate_conv_snap();
         }
-        if self.prefix_snap.as_ref().is_some_and(|ps| ps.pos > chosen_pos) {
+        if self
+            .prefix_snap
+            .as_ref()
+            .is_some_and(|ps| ps.pos > chosen_pos)
+        {
             if let Some(ref mut ps) = self.prefix_snap {
                 ps.pos = 0;
                 ps.tokens.clear();
@@ -2019,10 +2073,16 @@ mod bm_prefix_snap_tests {
 
         // Warm continuation extending conv_snap chooses conv_snap (pos 8).
         let warm = [10u32, 20, 30, 40, 50, 60, 70, 80, 90];
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp1), Some((true, 8)));
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &warm, fp1),
+            Some((true, 8))
+        );
 
         // Exact equal length (no suffix token to prefill) must NOT match conv_snap; falls back to sys (pos 4).
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &conv_toks, fp1), Some((false, 4)));
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &conv_toks, fp1),
+            Some((false, 4))
+        );
         assert_eq!(select_recurrent_snap_hit(None, sys, &sys_toks, fp1), None);
 
         // Single-token edit inside system prefix (e.g., memory replacement / one space / delimiter)
@@ -2030,16 +2090,28 @@ mod bm_prefix_snap_tests {
         let edited_sys = [10u32, 20, 999, 40, 50, 60, 70, 80, 90];
         assert_eq!(select_recurrent_snap_hit(conv, sys, &edited_sys, fp1), None);
         let edited_delim = [10u32, 20, 30, 41, 50];
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &edited_delim, fp1), None);
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &edited_delim, fp1),
+            None
+        );
 
         // Branching after system prefix (e.g., fork / compaction / retry) hits prefix_snap (use_conv=false),
         // signaling caller to invalidate stale conv_snap.
         let branched = [10u32, 20, 30, 40, 99, 100];
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &branched, fp1), Some((false, 4)));
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &branched, fp1),
+            Some((false, 4))
+        );
 
         // Overlay or loop-pass mismatch cannot spuriously match even with identical tokens.
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_overlay), None);
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_passes2), None);
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &warm, fp_overlay),
+            None
+        );
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &warm, fp_passes2),
+            None
+        );
     }
 
     #[test]

@@ -112,8 +112,8 @@ fn deterministic_mxf4_layout_checks() {
     // --- Test 1a: identity matrix, constant-per-row activations -> exact row/col/split-half check ---
     // Each row has a distinct constant value, so output must equal that value in every column of the row.
     let row_vals: [f32; ROWS] = [
-        0.25, -0.5, 0.75, -1.0, 1.25, -1.5, 1.75, -2.0,
-        2.25, 0.5, -0.75, 1.0, -1.25, 1.5, -1.75, 2.0,
+        0.25, -0.5, 0.75, -1.0, 1.25, -1.5, 1.75, -2.0, 2.25, 0.5, -0.75, 1.0, -1.25, 1.5, -1.75,
+        2.0,
     ];
     let mut a_host = vec![0.0f32; ROWS * K_DIM];
     for r in 0..ROWS {
@@ -125,7 +125,9 @@ fn deterministic_mxf4_layout_checks() {
     let mut a_dev = DeviceBuf::alloc(a_host.len() * 4).unwrap();
     let mut b_dev = DeviceBuf::alloc(b_id_host.len()).unwrap();
     let mut out_dev = DeviceBuf::alloc(ROWS * N_OUT * 4).unwrap();
-    a_dev.copy_from_host_async(f32_as_bytes(&a_host), &stream).unwrap();
+    a_dev
+        .copy_from_host_async(f32_as_bytes(&a_host), &stream)
+        .unwrap();
     b_dev.copy_from_host_async(&b_id_host, &stream).unwrap();
     stream.sync().unwrap();
 
@@ -143,7 +145,9 @@ fn deterministic_mxf4_layout_checks() {
     })
     .unwrap();
     let mut out_host = vec![0.0f32; ROWS * N_OUT];
-    out_dev.copy_to_host_async(f32_as_bytes_mut(&mut out_host), &stream).unwrap();
+    out_dev
+        .copy_to_host_async(f32_as_bytes_mut(&mut out_host), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     let mut max_err_identity = 0.0f32;
@@ -151,7 +155,10 @@ fn deterministic_mxf4_layout_checks() {
         for j in 0..N_OUT {
             let got = out_host[r * N_OUT + j];
             let want = row_vals[r];
-            assert!(got.is_finite(), "identity output non-finite at r={r} j={j}: {got}");
+            assert!(
+                got.is_finite(),
+                "identity output non-finite at r={r} j={j}: {got}"
+            );
             max_err_identity = max_err_identity.max((got - want).abs());
             assert!(
                 (got - want).abs() < 2e-3,
@@ -168,13 +175,14 @@ fn deterministic_mxf4_layout_checks() {
     b_dev.copy_from_host_async(&b_delta_host, &stream).unwrap();
     let mut a_delta = vec![0.0f32; ROWS * K_DIM];
     let delta_vals: [f32; ROWS] = [
-        0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0,
-        0.0, 0.25, -0.25, 3.0, -3.0, 4.0, -4.0, 6.0,
+        0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 0.0, 0.25, -0.25, 3.0, -3.0, 4.0, -4.0, 6.0,
     ];
     for r in 0..ROWS {
         a_delta[r * K_DIM + K0] = delta_vals[r];
     }
-    a_dev.copy_from_host_async(f32_as_bytes(&a_delta), &stream).unwrap();
+    a_dev
+        .copy_from_host_async(f32_as_bytes(&a_delta), &stream)
+        .unwrap();
     stream.sync().unwrap();
     check(unsafe {
         barbatos_moe_mxf4_matmul_test_f32(
@@ -189,7 +197,9 @@ fn deterministic_mxf4_layout_checks() {
         )
     })
     .unwrap();
-    out_dev.copy_to_host_async(f32_as_bytes_mut(&mut out_host), &stream).unwrap();
+    out_dev
+        .copy_to_host_async(f32_as_bytes_mut(&mut out_host), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     let mut max_delta_err = 0.0f32;
@@ -197,7 +207,10 @@ fn deterministic_mxf4_layout_checks() {
     for r in 0..ROWS {
         for j in 0..N_OUT {
             let got = out_host[r * N_OUT + j];
-            assert!(got.is_finite(), "delta output non-finite at r={r} j={j}: {got}");
+            assert!(
+                got.is_finite(),
+                "delta output non-finite at r={r} j={j}: {got}"
+            );
             if j == J0 {
                 let want = 3.0f32 * delta_vals[r];
                 max_delta_err = max_delta_err.max((got - want).abs());
@@ -320,7 +333,8 @@ fn run_moe_case(
     let mut d_out_mxf = DeviceBuf::alloc(rows * n_embd * 4).unwrap();
     let mut scratch_gu = DeviceBuf::alloc(rows * k * n_ff * 4).unwrap();
     let mut scratch_aux = DeviceBuf::alloc(36 * 1024 * 1024).unwrap();
-    d_x.copy_from_host_async(f32_as_bytes(&x_h), stream).unwrap();
+    d_x.copy_from_host_async(f32_as_bytes(&x_h), stream)
+        .unwrap();
     d_ids
         .copy_from_host_async(
             unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
@@ -470,50 +484,52 @@ fn bench_one(
     let ev0 = CudaEvent::new().unwrap();
     let ev1 = CudaEvent::new().unwrap();
 
-    let run_ref = |scratch_gu: &mut DeviceBuf, scratch_aux: &mut DeviceBuf, out_dev: &mut DeviceBuf| {
-        check(unsafe {
-            ffi::barbatos_moe_forward_overlay(
-                x_dev.as_ptr() as *const f32,
-                ids_dev.as_ptr() as *const i32,
-                wts_dev.as_ptr() as *const f32,
-                ptrs_d.as_ptr() as *const u64,
-                scratch_gu.as_mut_ptr() as *mut f32,
-                out_dev.as_mut_ptr() as *mut f32,
-                scratch_aux.as_mut_ptr(),
-                rows as i32,
-                n_embd as i32,
-                n_ff as i32,
-                k as i32,
-                40,
-                0.0,
-                0.0,
-                stream.raw(),
-            )
-        })
-        .unwrap();
-    };
-    let run_mxf = |scratch_gu: &mut DeviceBuf, scratch_aux: &mut DeviceBuf, out_dev: &mut DeviceBuf| {
-        check(unsafe {
-            barbatos_moe_prefill_mxf4_f32(
-                x_dev.as_ptr() as *const f32,
-                ids_dev.as_ptr() as *const i32,
-                wts_dev.as_ptr() as *const f32,
-                ptrs_d.as_ptr() as *const u64,
-                scratch_gu.as_mut_ptr() as *mut f32,
-                out_dev.as_mut_ptr() as *mut f32,
-                scratch_aux.as_mut_ptr(),
-                36 * 1024 * 1024,
-                rows as i32,
-                n_embd as i32,
-                n_ff as i32,
-                k as i32,
-                0.0,
-                0.0,
-                stream.raw(),
-            )
-        })
-        .unwrap();
-    };
+    let run_ref =
+        |scratch_gu: &mut DeviceBuf, scratch_aux: &mut DeviceBuf, out_dev: &mut DeviceBuf| {
+            check(unsafe {
+                ffi::barbatos_moe_forward_overlay(
+                    x_dev.as_ptr() as *const f32,
+                    ids_dev.as_ptr() as *const i32,
+                    wts_dev.as_ptr() as *const f32,
+                    ptrs_d.as_ptr() as *const u64,
+                    scratch_gu.as_mut_ptr() as *mut f32,
+                    out_dev.as_mut_ptr() as *mut f32,
+                    scratch_aux.as_mut_ptr(),
+                    rows as i32,
+                    n_embd as i32,
+                    n_ff as i32,
+                    k as i32,
+                    40,
+                    0.0,
+                    0.0,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        };
+    let run_mxf =
+        |scratch_gu: &mut DeviceBuf, scratch_aux: &mut DeviceBuf, out_dev: &mut DeviceBuf| {
+            check(unsafe {
+                barbatos_moe_prefill_mxf4_f32(
+                    x_dev.as_ptr() as *const f32,
+                    ids_dev.as_ptr() as *const i32,
+                    wts_dev.as_ptr() as *const f32,
+                    ptrs_d.as_ptr() as *const u64,
+                    scratch_gu.as_mut_ptr() as *mut f32,
+                    out_dev.as_mut_ptr() as *mut f32,
+                    scratch_aux.as_mut_ptr(),
+                    36 * 1024 * 1024,
+                    rows as i32,
+                    n_embd as i32,
+                    n_ff as i32,
+                    k as i32,
+                    0.0,
+                    0.0,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        };
 
     for _ in 0..3 {
         run_ref(&mut *scratch_gu, &mut *scratch_aux, &mut *out_dev);
@@ -572,15 +588,7 @@ fn wide_verify_moe_mxf4_parity_and_bench() {
     for &rows in &[128usize, 512, 2048] {
         let mut seed = rng;
         let (ref_h, mxf_h) = run_moe_case(
-            rows,
-            N_EMBD,
-            N_FF,
-            K,
-            N_EXPERT,
-            8,
-            &ptrs_d,
-            &mut seed,
-            &stream,
+            rows, N_EMBD, N_FF, K, N_EXPERT, 8, &ptrs_d, &mut seed, &stream,
         );
         rng = seed;
         parity_report("MoE mxf4 vs FP16", rows, N_EMBD, N_FF, &ref_h, &mxf_h);
@@ -608,7 +616,8 @@ fn wide_verify_moe_mxf4_parity_and_bench() {
         for r in 0..rows {
             let mut chosen = Vec::with_capacity(K);
             while chosen.len() < K {
-                let e = ((r / 2) * 3 + chosen.len() * 17
+                let e = ((r / 2) * 3
+                    + chosen.len() * 17
                     + (next_u32(&mut seed) as usize % (N_EXPERT / 4)))
                     % N_EXPERT;
                 if !chosen.contains(&(e as i32)) {
@@ -626,7 +635,8 @@ fn wide_verify_moe_mxf4_parity_and_bench() {
         let mut d_out = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
         let mut scratch_gu = DeviceBuf::alloc(rows * K * N_FF * 4).unwrap();
         let mut scratch_aux = DeviceBuf::alloc(36 * 1024 * 1024).unwrap();
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         d_ids
             .copy_from_host_async(
                 unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },

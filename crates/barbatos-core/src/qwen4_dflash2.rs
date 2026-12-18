@@ -15,10 +15,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Context, Result};
-use barbatos_loader::ModelPack;
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
+use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
+use barbatos_loader::ModelPack;
 use serde::Deserialize;
 
 use crate::qwen4::rejection::DraftTokenDist;
@@ -68,11 +68,15 @@ pub const QDF2_MAX_COMMIT_ROWS: usize = 409;
 // Fused KV commit stages one contiguous K/V projection per layer. The source
 // stride is the runtime tap allocation, not the global prefill ceiling.
 fn fused_commit_limit(tap_rows: usize, layers: usize) -> usize {
-    QDF2_MAX_COMMIT_ROWS.min(tap_rows).min(QWEN4_MAX_EXEC_ROWS / layers.max(1))
+    QDF2_MAX_COMMIT_ROWS
+        .min(tap_rows)
+        .min(QWEN4_MAX_EXEC_ROWS / layers.max(1))
 }
 
 fn kv_workspace_rows(tap_rows: usize, layers: usize, block_rows: usize) -> usize {
-    tap_rows.max(block_rows).max(fused_commit_limit(tap_rows, layers) * layers)
+    tap_rows
+        .max(block_rows)
+        .max(fused_commit_limit(tap_rows, layers) * layers)
 }
 
 #[cfg(test)]
@@ -141,7 +145,7 @@ mod wide_spec_tests {
     #[test]
     fn overlap_commit_note_and_truncate_hi_ring_invariants() {
         let cap = QDF2_RING_CAP; // 4096
-        // 1. Start of conversation: pos0=0, verify K=8, keep_len=3
+                                 // 1. Start of conversation: pos0=0, verify K=8, keep_len=3
         let (lo, hi) = ring_note_bounds(0, 0, cap, 0, 8);
         assert_eq!((lo, hi), (0, 8));
         let (lo, hi) = ring_truncate_hi_bounds(lo, hi, 3);
@@ -271,13 +275,13 @@ pub(crate) fn parse_vocab_rank_file(contents: &str) -> Result<Vec<u32>> {
         return Ok(Vec::new());
     }
     if trimmed.starts_with('[') {
-        let ids: Vec<u32> = serde_json::from_str(trimmed)
-            .context("parsing JSON array vocab rank file")?;
+        let ids: Vec<u32> =
+            serde_json::from_str(trimmed).context("parsing JSON array vocab rank file")?;
         return Ok(ids);
     }
     if trimmed.starts_with('{') {
-        let v: serde_json::Value = serde_json::from_str(trimmed)
-            .context("parsing JSON object vocab rank file")?;
+        let v: serde_json::Value =
+            serde_json::from_str(trimmed).context("parsing JSON object vocab rank file")?;
         let arr = v
             .get("token_ids")
             .or_else(|| v.get("ids"))
@@ -307,7 +311,10 @@ pub(crate) fn parse_vocab_rank_file(contents: &str) -> Result<Vec<u32>> {
             continue;
         }
         let id = first.parse::<u32>().with_context(|| {
-            format!("invalid token ID '{first}' at vocab rank line {}", line_no + 1)
+            format!(
+                "invalid token ID '{first}' at vocab rank line {}",
+                line_no + 1
+            )
         })?;
         ids.push(id);
     }
@@ -428,11 +435,7 @@ pub fn build_draft_col_map(
             if col_map.len() >= base_slots {
                 break;
             }
-            if !*used_slot
-                && pieces
-                    .get(id)
-                    .is_some_and(|p| is_ascii_code_or_punct(p))
-            {
+            if !*used_slot && pieces.get(id).is_some_and(|p| is_ascii_code_or_punct(p)) {
                 *used_slot = true;
                 col_map.push(id as i32);
             }
@@ -613,9 +616,15 @@ pub struct Qwen4Dflash2SubConfig {
     pub final_logit_softcapping: Option<f32>,
 }
 
-fn default_block_size() -> usize { 8 }
-fn default_selector_rank() -> usize { 256 }
-fn default_selector_top_k() -> usize { 16 }
+fn default_block_size() -> usize {
+    8
+}
+fn default_selector_rank() -> usize {
+    256
+}
+fn default_selector_top_k() -> usize {
+    16
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Qwen4Dflash2Config {
@@ -635,9 +644,15 @@ pub struct Qwen4Dflash2Config {
     pub dflash_config: Qwen4Dflash2SubConfig,
 }
 
-fn default_eps() -> f32 { 1e-6 }
-fn default_window() -> usize { 2048 }
-fn default_rope_theta() -> f32 { 10_000_000.0 }
+fn default_eps() -> f32 {
+    1e-6
+}
+fn default_window() -> usize {
+    2048
+}
+fn default_rope_theta() -> f32 {
+    10_000_000.0
+}
 
 #[derive(Debug, Deserialize)]
 struct StHeaderEntry {
@@ -655,8 +670,8 @@ struct SafetensorsView {
 
 impl SafetensorsView {
     fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)
-            .with_context(|| format!("opening safetensors {}", path.display()))?;
+        let mut file =
+            File::open(path).with_context(|| format!("opening safetensors {}", path.display()))?;
         let file_len = file
             .metadata()
             .with_context(|| format!("stat safetensors {}", path.display()))?
@@ -1156,7 +1171,10 @@ fn upload_f32(
     let (dtype, _shape, raw) = st.read_tensor(name)?;
     let v = bf16_bytes_to_f32_vec(&raw, &dtype)?;
     if v.len() != expected_elems {
-        bail!("tensor '{name}' has {} elems, expected {expected_elems}", v.len());
+        bail!(
+            "tensor '{name}' has {} elems, expected {expected_elems}",
+            v.len()
+        );
     }
     let bytes = expected_elems * 4;
     let mut dev = DeviceBuf::alloc(bytes)?;
@@ -1228,13 +1246,19 @@ fn upload_bf16_as_q8_soa(
         .and_then(|n| n.checked_mul(2))
         .ok_or_else(|| anyhow!("tensor '{name}' BF16 byte size overflow"))?;
     if raw.len() != bf16_bytes {
-        bail!("tensor '{name}' has {} bytes, expected {bf16_bytes}", raw.len());
+        bail!(
+            "tensor '{name}' has {} bytes, expected {bf16_bytes}",
+            raw.len()
+        );
     }
     let q8_bytes = n_rows * (dim / 32) * 34;
 
     if let (Some(ref mut stg), Some(ref mut tmp)) = (staging.as_mut(), tmp_bf16.as_mut()) {
         if bf16_bytes > tmp.bytes() {
-            bail!("tmp_bf16 buffer {} < {bf16_bytes} for '{name}'", tmp.bytes());
+            bail!(
+                "tmp_bf16 buffer {} < {bf16_bytes} for '{name}'",
+                tmp.bytes()
+            );
         }
         let chunk = stg.bytes();
         let mut off = 0usize;
@@ -1367,9 +1391,8 @@ fn upload_bf16_as_linear(
     total_vram: &mut u64,
 ) -> Result<Qwen4Dflash2Linear> {
     if !use_nvfp4 {
-        let dev = upload_bf16_as_q8_soa(
-            st, name, n_rows, dim, staging, tmp_bf16, stream, total_vram,
-        )?;
+        let dev =
+            upload_bf16_as_q8_soa(st, name, n_rows, dim, staging, tmp_bf16, stream, total_vram)?;
         return Ok(Qwen4Dflash2Linear::Q8Soa(dev));
     }
     if dim == 0 || !dim.is_multiple_of(64) {
@@ -1427,9 +1450,9 @@ pub struct Qwen4Dflash2Weights {
     pub hidden_norm: DeviceBuf,     // F32 [2048]
     pub norm: DeviceBuf,            // F32 [2048]
     pub mask_vec: DeviceBuf,        // F32 [2048]
-    pub selector_hidden: DeviceBuf,        // BF16 [256, 2048]
-    pub selector_pred: Option<DeviceBuf>,  // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
-    pub selector_succ: Option<DeviceBuf>,  // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
+    pub selector_hidden: DeviceBuf, // BF16 [256, 2048]
+    pub selector_pred: Option<DeviceBuf>, // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
+    pub selector_succ: Option<DeviceBuf>, // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
     pub cpu_selector: Option<CpuSelectorTables>,
     pub layers: Vec<Qwen4Dflash2LayerWeights>,
 }
@@ -1498,8 +1521,13 @@ impl Qwen4Dflash2Weights {
             stream,
             &mut total_vram,
         )?;
-        let hidden_norm =
-            upload_f32(&mut st, "hidden_norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
+        let hidden_norm = upload_f32(
+            &mut st,
+            "hidden_norm.weight",
+            QDF2_WIDTH,
+            stream,
+            &mut total_vram,
+        )?;
         let norm = upload_f32(&mut st, "norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
         let selector_hidden = upload_bf16_raw(
             &mut st,
@@ -1542,21 +1570,145 @@ impl Qwen4Dflash2Weights {
         for l in 0..cfg.num_hidden_layers {
             let p = format!("layers.{l}");
             layers.push(Qwen4Dflash2LayerWeights {
-                wq: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.q_proj.weight"), q_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wk: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.k_proj.weight"), kv_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wv: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.v_proj.weight"), kv_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wo: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.o_proj.weight"), QDF2_WIDTH, q_dim, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                gate: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.gate_proj.weight"), n_ff, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                up: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.up_proj.weight"), n_ff, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                down: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.down_proj.weight"), QDF2_WIDTH, n_ff, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                conv_a: upload_bf16_as_q8_soa(&mut st, &format!("{p}.attention_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                conv_f: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                base_a: upload_f32(&mut st, &format!("{p}.attention_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
-                base_f: upload_f32(&mut st, &format!("{p}.mlp_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
-                attn_norm: upload_f32(&mut st, &format!("{p}.input_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
-                post_norm: upload_f32(&mut st, &format!("{p}.post_attention_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
-                q_norm: upload_f32(&mut st, &format!("{p}.self_attn.q_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
-                k_norm: upload_f32(&mut st, &format!("{p}.self_attn.k_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
+                wq: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    q_dim,
+                    QDF2_WIDTH,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wk: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    kv_dim,
+                    QDF2_WIDTH,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wv: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    kv_dim,
+                    QDF2_WIDTH,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wo: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    QDF2_WIDTH,
+                    q_dim,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                gate: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    n_ff,
+                    QDF2_WIDTH,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                up: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.mlp.up_proj.weight"),
+                    n_ff,
+                    QDF2_WIDTH,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                down: upload_bf16_as_linear(
+                    &mut st,
+                    &format!("{p}.mlp.down_proj.weight"),
+                    QDF2_WIDTH,
+                    n_ff,
+                    nvfp4_enabled,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                conv_a: upload_bf16_as_q8_soa(
+                    &mut st,
+                    &format!("{p}.attention_conv.kernel_projection.weight"),
+                    QDF2_DYN,
+                    QDF2_WIDTH,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                conv_f: upload_bf16_as_q8_soa(
+                    &mut st,
+                    &format!("{p}.mlp_conv.kernel_projection.weight"),
+                    QDF2_DYN,
+                    QDF2_WIDTH,
+                    &mut staging,
+                    &mut tmp_bf16,
+                    stream,
+                    &mut total_vram,
+                )?,
+                base_a: upload_f32(
+                    &mut st,
+                    &format!("{p}.attention_conv.base_kernel"),
+                    4 * QDF2_WIDTH,
+                    stream,
+                    &mut total_vram,
+                )?,
+                base_f: upload_f32(
+                    &mut st,
+                    &format!("{p}.mlp_conv.base_kernel"),
+                    4 * QDF2_WIDTH,
+                    stream,
+                    &mut total_vram,
+                )?,
+                attn_norm: upload_f32(
+                    &mut st,
+                    &format!("{p}.input_layernorm.weight"),
+                    QDF2_WIDTH,
+                    stream,
+                    &mut total_vram,
+                )?,
+                post_norm: upload_f32(
+                    &mut st,
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    QDF2_WIDTH,
+                    stream,
+                    &mut total_vram,
+                )?,
+                q_norm: upload_f32(
+                    &mut st,
+                    &format!("{p}.self_attn.q_norm.weight"),
+                    QDF2_HEAD_DIM,
+                    stream,
+                    &mut total_vram,
+                )?,
+                k_norm: upload_f32(
+                    &mut st,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    QDF2_HEAD_DIM,
+                    stream,
+                    &mut total_vram,
+                )?,
             });
         }
 
@@ -1735,7 +1887,8 @@ impl Qwen4Dflash2SlotState {
                     vs.push(DeviceBuf::alloc(v.bytes())?);
                 }
                 Ok((ks, vs))
-            })();
+            })(
+            );
             let (ks, vs) = match alloc_res {
                 Ok(bufs) => bufs,
                 Err(e) => {
@@ -1806,7 +1959,11 @@ impl Qwen4Dflash2SlotState {
         )
     }
 
-    pub fn restore_prefix_snap(&mut self, expected_pos: usize, stream: &CudaStream) -> Result<bool> {
+    pub fn restore_prefix_snap(
+        &mut self,
+        expected_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<bool> {
         Self::restore_ring_snap(
             &self.prefix_snap,
             &mut self.k_ring,
@@ -1859,24 +2016,24 @@ pub struct Qwen4Dflash2Runtime {
     c_raw: DeviceBuf,  // [QWEN4_MAX_EXEC_ROWS, 2048] F32
 
     // Block-8 draft scratch, sized to the active policy before graph capture.
-    x: DeviceBuf,        // [B*8, 2048] F32
-    xn: DeviceBuf,       // [B*8, 2048] F32
-    z: DeviceBuf,        // [B*8, 2048] F32
-    dyn_buf: DeviceBuf,  // [B*8, 512] F32
-    q: DeviceBuf,        // [B*8, 2048] F32
-    q_rot: DeviceBuf,    // [B*8, 2048] F32
-    kb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
-    vb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
-    mlp_h: DeviceBuf,    // [B*8, 6144] F32
+    x: DeviceBuf,                     // [B*8, 2048] F32
+    xn: DeviceBuf,                    // [B*8, 2048] F32
+    z: DeviceBuf,                     // [B*8, 2048] F32
+    dyn_buf: DeviceBuf,               // [B*8, 512] F32
+    q: DeviceBuf,                     // [B*8, 2048] F32
+    q_rot: DeviceBuf,                 // [B*8, 2048] F32
+    kb: DeviceBuf,                    // [QWEN4_MAX_EXEC_ROWS, 256] F32
+    vb: DeviceBuf,                    // [QWEN4_MAX_EXEC_ROWS, 256] F32
+    mlp_h: DeviceBuf,                 // [B*8, 6144] F32
     mlp_up: Option<DeviceBuf>, // [B*8, 6144] F32 (allocated only when NVFP4 DFlash2 weights are active)
     nvfp4_scratch: Option<DeviceBuf>, // NVFP4 activation quant scratch (allocated only when NVFP4 active)
-    act_q8: DeviceBuf,   // [QWEN4_MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
-    hd: DeviceBuf,       // [MAX_BATCH_DRAFTS, 2048] F32
-    g: DeviceBuf,        // [MAX_BATCH_DRAFTS, 256] F32
-    logits: DeviceBuf,   // [MAX_BATCH_DRAFTS, 248320] F32
-    top_scr: DeviceBuf,  // [MAX_BATCH_DRAFTS, chunks, 17] float2
-    cand: DeviceBuf,     // [MAX_BATCH_DRAFTS, 32] i32
-    tail_lse: DeviceBuf, // [MAX_BATCH_DRAFTS, 2] f32
+    act_q8: DeviceBuf,                // [QWEN4_MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
+    hd: DeviceBuf,                    // [MAX_BATCH_DRAFTS, 2048] F32
+    g: DeviceBuf,                     // [MAX_BATCH_DRAFTS, 256] F32
+    logits: DeviceBuf,                // [MAX_BATCH_DRAFTS, 248320] F32
+    top_scr: DeviceBuf,               // [MAX_BATCH_DRAFTS, chunks, 17] float2
+    cand: DeviceBuf,                  // [MAX_BATCH_DRAFTS, 32] i32
+    tail_lse: DeviceBuf,              // [MAX_BATCH_DRAFTS, 2] f32
 
     // Device & pinned I/O (zero pageable H2D/D2H on hot path!)
     meta_dev: DeviceBuf,         // [B * 3] i32: {anchor_id, pos0, lo}
@@ -1892,22 +2049,22 @@ pub struct Qwen4Dflash2Runtime {
     rings_pinned: PinnedBuf,     // [n_layers * B * 2] u64 (draft path)
 
     // Sampled draft selector staging for exact speculative rejection (tiny: ~6 KiB total)
-    draft_sample_params_dev: DeviceBuf,     // [B] SampleTopKpParamsGpu
-    draft_sample_params_pinned: PinnedBuf,  // [B] SampleTopKpParamsGpu
-    draft_q_ids_dev: DeviceBuf,             // [MAX_BATCH_DRAFTS, 16] i32
-    draft_q_probs_dev: DeviceBuf,           // [MAX_BATCH_DRAFTS, 16] f32
-    draft_q_ids_pinned: PinnedBuf,          // [MAX_BATCH_DRAFTS, 16] i32
-    draft_q_probs_pinned: PinnedBuf,        // [MAX_BATCH_DRAFTS, 16] f32
+    draft_sample_params_dev: DeviceBuf, // [B] SampleTopKpParamsGpu
+    draft_sample_params_pinned: PinnedBuf, // [B] SampleTopKpParamsGpu
+    draft_q_ids_dev: DeviceBuf,         // [MAX_BATCH_DRAFTS, 16] i32
+    draft_q_probs_dev: DeviceBuf,       // [MAX_BATCH_DRAFTS, 16] f32
+    draft_q_ids_pinned: PinnedBuf,      // [MAX_BATCH_DRAFTS, 16] i32
+    draft_q_probs_pinned: PinnedBuf,    // [MAX_BATCH_DRAFTS, 16] f32
     cached_pen_ptrs: Option<(usize, usize, usize)>,
 
     // Dedicated commit-taps staging buffers (disjoint from draft_block_many pinned/device staging
     // so async post-sync commit_taps_batch can overlap safely with the next draft_block_many H2D!)
-    k_norm_ptrs_dev: DeviceBuf,      // [n_layers] u64 (static, uploaded once)
-    commit_meta_dev: DeviceBuf,      // [QDF2_MAX_COMMIT_ROWS * 3] i32: {src_row, dst_pos, lane_idx}
-    commit_meta_pinned: PinnedBuf,   // [QDF2_MAX_COMMIT_ROWS * 3] i32
-    commit_k_rings_dev: DeviceBuf,   // [n_layers * QDF2_MAX_COMMIT_LANES] u64
-    commit_v_rings_dev: DeviceBuf,   // [n_layers * QDF2_MAX_COMMIT_LANES] u64
-    commit_rings_pinned: PinnedBuf,  // [n_layers * QDF2_MAX_COMMIT_LANES * 2] u64
+    k_norm_ptrs_dev: DeviceBuf, // [n_layers] u64 (static, uploaded once)
+    commit_meta_dev: DeviceBuf, // [QDF2_MAX_COMMIT_ROWS * 3] i32: {src_row, dst_pos, lane_idx}
+    commit_meta_pinned: PinnedBuf, // [QDF2_MAX_COMMIT_ROWS * 3] i32
+    commit_k_rings_dev: DeviceBuf, // [n_layers * QDF2_MAX_COMMIT_LANES] u64
+    commit_v_rings_dev: DeviceBuf, // [n_layers * QDF2_MAX_COMMIT_LANES] u64
+    commit_rings_pinned: PinnedBuf, // [n_layers * QDF2_MAX_COMMIT_LANES * 2] u64
 
     // Fork/join side stream & notiming events for parallel lm_head || selector_hidden inside captured graphs
     side_stream: CudaStream,
@@ -2117,7 +2274,16 @@ fn qdf2_nvfp4_f32(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mat, x_f32, out_f32, rows, out_dim, in_dim, nvfp4_scratch, st);
+        let _ = (
+            mat,
+            x_f32,
+            out_f32,
+            rows,
+            out_dim,
+            in_dim,
+            nvfp4_scratch,
+            st,
+        );
         bail!("NVFP4 DFlash2 dense weights are only supported on Linux CUDA");
     }
 }
@@ -2184,10 +2350,7 @@ impl Qwen4Dflash2Runtime {
                     )
                 };
                 let b_ff = unsafe {
-                    ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(
-                        max_blk_rows as i32,
-                        n_ff as i32,
-                    )
+                    ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(max_blk_rows as i32, n_ff as i32)
                 };
                 b_fc.max(b_ff).max(256)
             };
@@ -2330,8 +2493,7 @@ impl Qwen4Dflash2Runtime {
             "DFlash2 tap_idx {tap_idx} out of bounds (QDF2_TAPS={QDF2_TAPS})"
         );
         unsafe {
-            (self.tap_buf.as_mut_ptr() as *mut f32)
-                .add(tap_idx * self.max_exec_rows * QDF2_WIDTH)
+            (self.tap_buf.as_mut_ptr() as *mut f32).add(tap_idx * self.max_exec_rows * QDF2_WIDTH)
         }
     }
 
@@ -2500,7 +2662,9 @@ impl Qwen4Dflash2Runtime {
                 pos0s.len()
             );
         }
-        let total_rows = counts.iter().try_fold(0usize, |n, &count| n.checked_add(count))
+        let total_rows = counts
+            .iter()
+            .try_fold(0usize, |n, &count| n.checked_add(count))
             .ok_or_else(|| anyhow!("DFlash2 commit row count overflow"))?;
         if total_rows == 0 {
             return Ok(());
@@ -2633,8 +2797,12 @@ impl Qwen4Dflash2Runtime {
                     stream.sync()?;
                     measurement.synced();
                     CudaGraphExec::begin_capture(stream)?;
-                    let res =
-                        self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream);
+                    let res = self.launch_commit_taps_batch_kernels(
+                        ring_stride,
+                        total_rows,
+                        cap0,
+                        stream,
+                    );
                     measurement.recorded();
                     let graph = CudaGraphExec::end_capture(stream);
                     measurement.instantiated();
@@ -3156,7 +3324,11 @@ impl Qwen4Dflash2Runtime {
             let k_rings_l = unsafe { (self.k_rings_dev.as_ptr() as *const u64).add(l * batch) };
             let v_rings_l = unsafe { (self.v_rings_dev.as_ptr() as *const u64).add(l * batch) };
             let prune_l4 = prune_l4_on && (l + 1 == n_layers) && n_drafts < QDF2_MAX_DRAFTS;
-            let out_rows_per_blk = if prune_l4 { (n_drafts + 1) as i32 } else { QDF2_BLOCK as i32 };
+            let out_rows_per_blk = if prune_l4 {
+                (n_drafts + 1) as i32
+            } else {
+                QDF2_BLOCK as i32
+            };
             let post_rows = (batch as i32) * out_rows_per_blk;
 
             check(unsafe {
@@ -3582,7 +3754,11 @@ impl Qwen4Dflash2Runtime {
                 b_i,
                 nd,
                 self.hd.as_mut_ptr() as *mut f32,
-                if use_q8_head { self.act_q8.as_mut_ptr() } else { std::ptr::null_mut() },
+                if use_q8_head {
+                    self.act_q8.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
                 st,
             )
         })?;
@@ -3850,7 +4026,11 @@ impl Qwen4Dflash2Runtime {
     /// `col_map` construction (guaranteed Qwen4 special tokens + optional frequency rank file
     /// `BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE` or low-ID BPE + ASCII/code/punct prioritization)
     /// and an O(1) inverse `tok_to_col` map for exact penalty alignment.
-    fn ensure_draft_head(&mut self, target_weights: &Qwen4Weights, stream: &CudaStream) -> Result<()> {
+    fn ensure_draft_head(
+        &mut self,
+        target_weights: &Qwen4Weights,
+        stream: &CudaStream,
+    ) -> Result<()> {
         if self.draft_head_init_done {
             return Ok(());
         }
@@ -3898,8 +4078,9 @@ impl Qwen4Dflash2Runtime {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let ranked_ids: Option<Vec<u32>> = if let Some(ref path) = rank_file_path {
-            let contents = std::fs::read_to_string(path)
-                .with_context(|| format!("reading BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE '{path}'"))?;
+            let contents = std::fs::read_to_string(path).with_context(|| {
+                format!("reading BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE '{path}'")
+            })?;
             Some(parse_vocab_rank_file(&contents)?)
         } else {
             None
@@ -3927,9 +4108,8 @@ impl Qwen4Dflash2Runtime {
         let mut tok_to_col_dev: Option<DeviceBuf> = None;
         if let Some(ref dcm) = cmap_opt {
             let mut cm = DeviceBuf::alloc(dv * 4)?;
-            let cm_bytes = unsafe {
-                std::slice::from_raw_parts(dcm.col_map.as_ptr() as *const u8, dv * 4)
-            };
+            let cm_bytes =
+                unsafe { std::slice::from_raw_parts(dcm.col_map.as_ptr() as *const u8, dv * 4) };
             cm.copy_from_host_async(cm_bytes, stream)?;
             let mut t2c = DeviceBuf::alloc(n_vocab * 4)?;
             let t2c_bytes = unsafe {
@@ -3943,7 +4123,7 @@ impl Qwen4Dflash2Runtime {
 
         let st = stream.raw();
         let blocks_per_row = QDF2_WIDTH / 32; // 64
-        let qs_row_bytes = QDF2_WIDTH;        // 2048
+        let qs_row_bytes = QDF2_WIDTH; // 2048
         let ds_row_bytes = blocks_per_row * 2; // 128
         let src_qs_total = n_vocab * qs_row_bytes;
         let dst_qs_total = dv * qs_row_bytes;
@@ -4250,8 +4430,14 @@ impl Qwen4Dflash2Runtime {
         stream: &CudaStream,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let mut slots = [df2_slot];
-        let mut out =
-            self.draft_block_many(&mut slots, &[anchor_id], &[pos0], n_drafts, target_weights, stream)?;
+        let mut out = self.draft_block_many(
+            &mut slots,
+            &[anchor_id],
+            &[pos0],
+            n_drafts,
+            target_weights,
+            stream,
+        )?;
         Ok(out.pop().unwrap())
     }
 
@@ -4276,7 +4462,10 @@ impl Qwen4Dflash2Runtime {
             None,
             stream,
         )?;
-        Ok(out.into_iter().map(|(ids, confs, _)| (ids, confs)).collect())
+        Ok(out
+            .into_iter()
+            .map(|(ids, confs, _)| (ids, confs))
+            .collect())
     }
 
     /// Single-lane penalty-aware & optionally sampled DFlash2 drafting for exact speculative rejection.
@@ -4396,7 +4585,11 @@ impl Qwen4Dflash2Runtime {
             std::slice::from_raw_parts_mut(self.meta_pinned.as_mut_ptr() as *mut i32, batch * 3)
         };
         for bi in 0..batch {
-            meta_i32[bi * 3] = if cpu_embd { bi as i32 } else { anchors[bi] as i32 };
+            meta_i32[bi * 3] = if cpu_embd {
+                bi as i32
+            } else {
+                anchors[bi] as i32
+            };
             meta_i32[bi * 3 + 1] = pos0s[bi] as i32;
             meta_i32[bi * 3 + 2] = df2_slots[bi].lo as i32;
         }
@@ -4423,9 +4616,9 @@ impl Qwen4Dflash2Runtime {
             stream,
         )?;
 
-        let graph_flags: u8 = (if apply_pen { 1 } else { 0 }) | (if sampled_select { 2 } else { 0 });
-        let has_short_head =
-            self.draft_head_q8_soa.is_some() || self.draft_head_nvfp4.is_some();
+        let graph_flags: u8 =
+            (if apply_pen { 1 } else { 0 }) | (if sampled_select { 2 } else { 0 });
+        let has_short_head = self.draft_head_q8_soa.is_some() || self.draft_head_nvfp4.is_some();
         let gkey = (batch, n_drafts, has_short_head, graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
@@ -4436,7 +4629,10 @@ impl Qwen4Dflash2Runtime {
         let shape = GraphShape::new(GraphBank::Draft, batch, n_drafts, gkey.2);
         let mut ran_via_graph = false;
         if !disable_graph {
-            if self.draft_many_graphs.try_hit(gkey, |graph| graph.launch(stream))? {
+            if self
+                .draft_many_graphs
+                .try_hit(gkey, |graph| graph.launch(stream))?
+            {
                 self.graph_probe.hit(shape);
                 self.graph_replays += 1;
                 ran_via_graph = true;
@@ -4495,7 +4691,8 @@ impl Qwen4Dflash2Runtime {
                                 |exec| exec.launch(stream),
                             )?;
                             self.graph_probe.filled(
-                                shape, measurement,
+                                shape,
+                                measurement,
                                 before_insert.saturating_sub(self.draft_many_graphs.len()),
                             );
                             self.graph_captures += 1;
@@ -4627,7 +4824,8 @@ impl Qwen4Dflash2Runtime {
             .dflash_config
             .final_logit_softcapping
             .unwrap_or(0.0);
-        let (pred_ptr, succ_ptr) = match (&self.weights.selector_pred, &self.weights.selector_succ) {
+        let (pred_ptr, succ_ptr) = match (&self.weights.selector_pred, &self.weights.selector_succ)
+        {
             (Some(p), Some(s)) => (p.as_ptr() as *const u16, s.as_ptr() as *const u16),
             _ => (std::ptr::null(), std::ptr::null()),
         };
@@ -4788,18 +4986,21 @@ impl Qwen4Dflash2Runtime {
         let q_bytes = total_nd * QDF2_TOPK * 4;
         #[cfg(not(target_os = "macos"))]
         if sampled_select {
-            self.draft_q_ids_dev
-                .copy_to_host_async(&mut self.draft_q_ids_pinned.as_mut_slice()[..q_bytes], stream)?;
-            self.draft_q_probs_dev
-                .copy_to_host_async(&mut self.draft_q_probs_pinned.as_mut_slice()[..q_bytes], stream)?;
+            self.draft_q_ids_dev.copy_to_host_async(
+                &mut self.draft_q_ids_pinned.as_mut_slice()[..q_bytes],
+                stream,
+            )?;
+            self.draft_q_probs_dev.copy_to_host_async(
+                &mut self.draft_q_probs_pinned.as_mut_slice()[..q_bytes],
+                stream,
+            )?;
         }
         #[cfg(target_os = "macos")]
         let _ = q_bytes;
         stream.sync()?;
 
-        let ids_i32 = unsafe {
-            std::slice::from_raw_parts(self.ids_pinned.as_ptr() as *const i32, total_nd)
-        };
+        let ids_i32 =
+            unsafe { std::slice::from_raw_parts(self.ids_pinned.as_ptr() as *const i32, total_nd) };
         let confs_f32 = unsafe {
             std::slice::from_raw_parts(self.conf_pinned.as_ptr() as *const f32, total_nd)
         };
@@ -4872,12 +5073,48 @@ mod batch_stats_tests {
         s.record_lane(17, 2);
         s.record_lane(24, 1);
 
-        assert_eq!(s.b1, Qwen4Dflash2BucketStat { steps: 2, accepted: 9 });
-        assert_eq!(s.b2_6, Qwen4Dflash2BucketStat { steps: 2, accepted: 7 });
-        assert_eq!(s.b7_8, Qwen4Dflash2BucketStat { steps: 2, accepted: 5 });
-        assert_eq!(s.b9_12, Qwen4Dflash2BucketStat { steps: 2, accepted: 3 });
-        assert_eq!(s.b13_16, Qwen4Dflash2BucketStat { steps: 2, accepted: 4 });
-        assert_eq!(s.b17_24, Qwen4Dflash2BucketStat { steps: 2, accepted: 3 });
+        assert_eq!(
+            s.b1,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 9
+            }
+        );
+        assert_eq!(
+            s.b2_6,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 7
+            }
+        );
+        assert_eq!(
+            s.b7_8,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 5
+            }
+        );
+        assert_eq!(
+            s.b9_12,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 3
+            }
+        );
+        assert_eq!(
+            s.b13_16,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 4
+            }
+        );
+        assert_eq!(
+            s.b17_24,
+            Qwen4Dflash2BucketStat {
+                steps: 2,
+                accepted: 3
+            }
+        );
 
         let j = s.to_json_value();
         assert_eq!(j["b1"]["steps"], 2);
@@ -4909,7 +5146,10 @@ mod drafter_turbo_tests {
         assert_eq!(m.tok_to_col.len(), n_vocab);
         let mut seen = vec![false; n_vocab];
         for (col, &tok) in m.col_map.iter().enumerate() {
-            assert!(tok >= 0 && (tok as usize) < n_vocab, "tok {tok} out of range");
+            assert!(
+                tok >= 0 && (tok as usize) < n_vocab,
+                "tok {tok} out of range"
+            );
             let u = tok as usize;
             assert!(!seen[u], "duplicate token {u} in col_map");
             seen[u] = true;
@@ -4963,7 +5203,10 @@ mod drafter_turbo_tests {
     #[test]
     fn vocab_rank_file_parsers() {
         assert_eq!(parse_vocab_rank_file("").unwrap(), Vec::<u32>::new());
-        assert_eq!(parse_vocab_rank_file("[10, 42, 7]").unwrap(), vec![10, 42, 7]);
+        assert_eq!(
+            parse_vocab_rank_file("[10, 42, 7]").unwrap(),
+            vec![10, 42, 7]
+        );
         assert_eq!(
             parse_vocab_rank_file(r#"{"token_ids": [3, 1, 4]}"#).unwrap(),
             vec![3, 1, 4]
@@ -4973,7 +5216,10 @@ mod drafter_turbo_tests {
             vec![9, 8]
         );
         let tsv = "# top tokens\n\n100\t50000\n200, 40000\n300 30000\n400\n";
-        assert_eq!(parse_vocab_rank_file(tsv).unwrap(), vec![100, 200, 300, 400]);
+        assert_eq!(
+            parse_vocab_rank_file(tsv).unwrap(),
+            vec![100, 200, 300, 400]
+        );
         assert!(parse_vocab_rank_file("not_a_number").is_err());
     }
 
@@ -4983,7 +5229,9 @@ mod drafter_turbo_tests {
         // Key Qwen4 control/special token IDs in 248_044..248_108:
         // <|endoftext|>=248044, <|im_start|>=248045, <|im_end|>=248046,
         // <think>=248068, </think>=248069, <tool_call>=248070, </tool_call>=248071
-        let required_specials = [248_044i32, 248_045, 248_046, 248_068, 248_069, 248_070, 248_071];
+        let required_specials = [
+            248_044i32, 248_045, 248_046, 248_068, 248_069, 248_070, 248_071,
+        ];
         for &dv in &[32_768usize, 65_536, 98_304] {
             let m = build_draft_col_map(N_VOCAB, dv, true, None, None, &[]).unwrap();
             assert_bijective_and_aligned(&m, N_VOCAB, dv);
@@ -4991,7 +5239,10 @@ mod drafter_turbo_tests {
             assert_eq!(m.special_count, QDF2_SPECIAL_COUNT);
             for &sid in &required_specials {
                 let col = m.tok_to_col[sid as usize];
-                assert!(col >= (dv - QDF2_SPECIAL_COUNT) as i32, "special {sid} missing from dv={dv}");
+                assert!(
+                    col >= (dv - QDF2_SPECIAL_COUNT) as i32,
+                    "special {sid} missing from dv={dv}"
+                );
                 assert_eq!(m.col_map[col as usize], sid);
             }
             // Mid-vocab token at index (dv - 64) must NOT alias onto special column!
@@ -5007,8 +5258,8 @@ mod drafter_turbo_tests {
         // and high-ID frequent tokens (> 100_000).
         let mut ranked: Vec<u32> = vec![
             150_000, 150_000, // duplicate
-            999_999,          // out of range
-            248_068,          // special (must stay in special suffix without duplication!)
+            999_999, // out of range
+            248_068, // special (must stay in special suffix without duplication!)
             120_005, 80_001, 42, 7,
         ];
         for id in 50_000u32..60_000u32 {
@@ -5066,9 +5317,15 @@ mod drafter_turbo_tests {
             assert_eq!(col, id as i32);
         }
         // High-ID ASCII code token 95_001 (odd, well past naive 65K cutoff!) is promoted into 64K!
-        assert!(m.tok_to_col[95_001] >= 0, "ASCII code token 95_001 should be promoted");
+        assert!(
+            m.tok_to_col[95_001] >= 0,
+            "ASCII code token 95_001 should be promoted"
+        );
         // High-ID non-ASCII token 95_000 (even) is excluded in favor of ASCII code tokens!
-        assert_eq!(m.tok_to_col[95_000], -1, "non-ASCII token 95_000 should be excluded");
+        assert_eq!(
+            m.tok_to_col[95_000], -1,
+            "non-ASCII token 95_000 should be excluded"
+        );
         // All Qwen4 special tokens remain present!
         assert!(m.tok_to_col[248_046] >= 0);
         assert!(m.tok_to_col[248_068] >= 0);
@@ -5085,7 +5342,7 @@ mod drafter_turbo_tests {
             + (2048 * 2048)             // wo
             + (6144 * 2048)             // gate
             + (6144 * 2048)             // up
-            + (2048 * 6144);            // down
+            + (2048 * 6144); // down
         let fc_elems = 2048 * 10_240;
         let total_elems = 5 * layer_elems + fc_elems;
         let q8_mib = (total_elems / 32 * 34) as f64 / (1024.0 * 1024.0);
@@ -5095,6 +5352,9 @@ mod drafter_turbo_tests {
 
         // 64K NVFP4 draft head: 65536 * 2048 / 64 * 36 = 72.0 MiB!
         let head_64k_nvfp4_mib = (65_536usize * (2048 / 64) * 36) as f64 / (1024.0 * 1024.0);
-        assert!((head_64k_nvfp4_mib - 72.0).abs() < 0.01, "head_64k_nvfp4_mib={head_64k_nvfp4_mib}");
+        assert!(
+            (head_64k_nvfp4_mib - 72.0).abs() < 0.01,
+            "head_64k_nvfp4_mib={head_64k_nvfp4_mib}"
+        );
     }
 }

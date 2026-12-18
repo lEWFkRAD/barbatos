@@ -167,7 +167,11 @@ pub(crate) fn for_each_pretokenized_chunk<'a>(
         pos = if chunk_end > pos {
             chunk_end
         } else {
-            let step = text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            let step = text[pos..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
             pos + step
         };
     }

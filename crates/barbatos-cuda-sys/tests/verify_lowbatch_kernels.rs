@@ -152,12 +152,8 @@ fn unpack_q8_1_from_gpu(raw: &[u8], rows: usize, in_dim: usize) -> (Vec<i8>, Vec
             for j in 0..32 {
                 xq[r * in_dim + b * 32 + j] = raw[off + j] as i8;
             }
-            xd[r * n_blocks + b] = f32::from_le_bytes([
-                raw[off + 32],
-                raw[off + 33],
-                raw[off + 34],
-                raw[off + 35],
-            ]);
+            xd[r * n_blocks + b] =
+                f32::from_le_bytes([raw[off + 32], raw[off + 33], raw[off + 34], raw[off + 35]]);
         }
     }
     (xq, xd)
@@ -416,10 +412,12 @@ fn track1_lean_nvfp4_moe_parity_graph_and_bench() {
         let mut d_out_opt = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
         let mut d_out_graph = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
 
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         let ids_b: Vec<u8> = ids_h.iter().flat_map(|v| v.to_le_bytes()).collect();
         d_ids.copy_from_host_async(&ids_b, &stream).unwrap();
-        d_ws.copy_from_host_async(f32_as_bytes(&ws_h), &stream).unwrap();
+        d_ws.copy_from_host_async(f32_as_bytes(&ws_h), &stream)
+            .unwrap();
 
         // Reference (scratch_q8_1 = null)
         check(unsafe {
@@ -581,7 +579,8 @@ fn track2_q8_dense_hc_shexp_parity_graph_and_bench() {
             let mut d_q8 = DeviceBuf::alloc(rows * (in_dim / 32) * 48).unwrap();
             let mut d_out = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
             let mut d_out_gr = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
-            d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+            d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+                .unwrap();
 
             check(unsafe {
                 ffi::barbatos_quantize_q8_1_f32(
@@ -755,7 +754,10 @@ fn track2_q8_dense_hc_shexp_parity_graph_and_bench() {
 
         let (hq, hd) = unpack_q8_1_from_gpu(&hq8_b, rows, HC_DIM);
         let z_raw = q8_gemm_cpu_ref(&down_qs, &down_ds, &hq, &hd, rows, LOWRANK, HC_DIM);
-        let z_ref: Vec<f32> = z_raw.iter().map(|&v| silu_f32(v / HC_COUNT as f32)).collect();
+        let z_ref: Vec<f32> = z_raw
+            .iter()
+            .map(|&v| silu_f32(v / HC_COUNT as f32))
+            .collect();
         let mut inj_ref = vec![0.0f32; rows * HC_COUNT];
         for r in 0..rows {
             for s in 0..HC_COUNT {
@@ -940,7 +942,8 @@ fn track2_q8_dense_hc_shexp_parity_graph_and_bench() {
         let mut d_sh = DeviceBuf::alloc(rows * N_FF * 4).unwrap();
         let mut d_sig = DeviceBuf::alloc(rows * 4).unwrap();
         let mut d_out = DeviceBuf::alloc(rows * H_DIM * 4).unwrap();
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         d_out
             .copy_from_host_async(f32_as_bytes(&base_out_h), &stream)
             .unwrap();
@@ -981,7 +984,11 @@ fn track2_q8_dense_hc_shexp_parity_graph_and_bench() {
         let (xq, xd) = unpack_q8_1_from_gpu(&q8_b, rows, H_DIM);
         let g = q8_gemm_cpu_ref(&wg_qs, &wg_ds, &xq, &xd, rows, N_FF, H_DIM);
         let u = q8_gemm_cpu_ref(&wu_qs, &wu_ds, &xq, &xd, rows, N_FF, H_DIM);
-        let h_f32: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| silu_f32(gv) * uv).collect();
+        let h_f32: Vec<f32> = g
+            .iter()
+            .zip(&u)
+            .map(|(&gv, &uv)| silu_f32(gv) * uv)
+            .collect();
         let n_hb = N_FF / 32;
         let mut hq = vec![0i8; rows * N_FF];
         let mut hd = vec![0.0f32; rows * n_hb];
@@ -1020,10 +1027,7 @@ fn track2_q8_dense_hc_shexp_parity_graph_and_bench() {
             .zip(&got)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        let max_abs = ref_out
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0f32, f32::max);
+        let max_abs = ref_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         assert!(
             max_err < 2.5e-3 * max_abs.max(1.0),
             "shexp_fused_multi rows={rows} parity failed: max_err={max_err} max_abs={max_abs}"
@@ -1091,12 +1095,18 @@ fn track3_gdn_vsplit_parity_graph_and_bench() {
     };
     assert_ne!(rc_bad, 0, "head_dim=64 must fail");
 
-    let ssm_a_h: Vec<f32> = (0..NUM_V).map(|_| -0.15 - lcg_f32(&mut rng, 0.1).abs()).collect();
+    let ssm_a_h: Vec<f32> = (0..NUM_V)
+        .map(|_| -0.15 - lcg_f32(&mut rng, 0.1).abs())
+        .collect();
     let dt_bias_h: Vec<f32> = (0..NUM_V).map(|_| lcg_f32(&mut rng, 0.3)).collect();
     let mut d_ssm_a = DeviceBuf::alloc(NUM_V * 4).unwrap();
     let mut d_dt_bias = DeviceBuf::alloc(NUM_V * 4).unwrap();
-    d_ssm_a.copy_from_host_async(f32_as_bytes(&ssm_a_h), &stream).unwrap();
-    d_dt_bias.copy_from_host_async(f32_as_bytes(&dt_bias_h), &stream).unwrap();
+    d_ssm_a
+        .copy_from_host_async(f32_as_bytes(&ssm_a_h), &stream)
+        .unwrap();
+    d_dt_bias
+        .copy_from_host_async(f32_as_bytes(&dt_bias_h), &stream)
+        .unwrap();
 
     // Test B=1 (single log + commit, v_splits=4) and B=2, 3, 6 (batch_log + commit_batch_all, v_splits=2 & 1)
     for &batch in &[1usize, 2, 3, 6] {
@@ -1164,9 +1174,15 @@ fn track3_gdn_vsplit_parity_graph_and_bench() {
         let mut d_out = DeviceBuf::alloc(total_rows * NUM_V * HEAD_DIM * 4).unwrap();
         let mut d_out_gr = DeviceBuf::alloc(total_rows * NUM_V * HEAD_DIM * 4).unwrap();
         let mut d_keep = DeviceBuf::alloc(batch * 4).unwrap();
-        d_qkv.copy_from_host_async(f32_as_bytes(&qkv_h), &stream).unwrap();
-        d_alpha.copy_from_host_async(f32_as_bytes(&alpha_h), &stream).unwrap();
-        d_beta.copy_from_host_async(f32_as_bytes(&beta_h), &stream).unwrap();
+        d_qkv
+            .copy_from_host_async(f32_as_bytes(&qkv_h), &stream)
+            .unwrap();
+        d_alpha
+            .copy_from_host_async(f32_as_bytes(&alpha_h), &stream)
+            .unwrap();
+        d_beta
+            .copy_from_host_async(f32_as_bytes(&beta_h), &stream)
+            .unwrap();
         let keep_b: Vec<u8> = keep_lens_h.iter().flat_map(|v| v.to_le_bytes()).collect();
         d_keep.copy_from_host_async(&keep_b, &stream).unwrap();
 
@@ -1289,7 +1305,10 @@ fn track3_gdn_vsplit_parity_graph_and_bench() {
             let mut gr_b = vec![0u8; out_b.len()];
             d_out_gr.copy_to_host_async(&mut gr_b, &stream).unwrap();
             stream.sync().unwrap();
-            assert_eq!(out_b, gr_b, "GDN batch={batch} graph replay not bit-identical");
+            assert_eq!(
+                out_b, gr_b,
+                "GDN batch={batch} graph replay not bit-identical"
+            );
 
             // Micro-benchmark recurrence_log (FP32)
             let us = bench_graph_us(&stream, 20, 15, |s| {

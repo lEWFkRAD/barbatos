@@ -10,9 +10,9 @@
 
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 #[cfg(test)]
 use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -211,13 +211,8 @@ impl TirWorkerSupervisor {
         let pythonpath = build_pythonpath(&cfg.script_path);
         let mut child = spawn_tokio_worker(&cfg.script_path, &socket_path, &pythonpath)?;
 
-        let ready_res = wait_for_tokio_worker_ready(
-            &mut child,
-            &socket_path,
-            cfg.ready_timeout,
-            None,
-        )
-        .await;
+        let ready_res =
+            wait_for_tokio_worker_ready(&mut child, &socket_path, cfg.ready_timeout, None).await;
         if let Err(err) = ready_res {
             terminate_tokio_child(&mut child).await;
             cleanup_owned_paths(&socket_path, true, owns_dir.as_deref());
@@ -369,7 +364,11 @@ impl TirWorkerSupervisor {
             terminate_sync_child(&mut child);
         }
         self.current_pid.store(0, Ordering::SeqCst);
-        cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
+        cleanup_owned_paths(
+            &self.socket_path,
+            self.owns_socket,
+            self.owns_dir.as_deref(),
+        );
         self.owns_socket = false;
         self.owns_dir = None;
     }
@@ -394,7 +393,11 @@ impl TirWorkerSupervisor {
                 }
             }
         }
-        cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
+        cleanup_owned_paths(
+            &self.socket_path,
+            self.owns_socket,
+            self.owns_dir.as_deref(),
+        );
         self.owns_socket = false;
         self.owns_dir = None;
     }
@@ -560,7 +563,9 @@ async fn wait_for_tokio_worker_ready(
     ))
 }
 
-fn resolve_socket_location(socket_opt: Option<PathBuf>) -> Result<(PathBuf, bool, Option<PathBuf>)> {
+fn resolve_socket_location(
+    socket_opt: Option<PathBuf>,
+) -> Result<(PathBuf, bool, Option<PathBuf>)> {
     if let Some(path) = socket_opt {
         return Ok((path, false, None));
     }
@@ -604,9 +609,8 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
             }
         }
 
-        let meta = fs::symlink_metadata(dir).with_context(|| {
-            format!("failed to stat private TIR socket dir {}", dir.display())
-        })?;
+        let meta = fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to stat private TIR socket dir {}", dir.display()))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(anyhow!(
                 "refusing to use non-directory or symlink as private TIR socket dir: {}",
@@ -661,11 +665,13 @@ fn cleanup_owned_paths(socket_path: &Path, owns_socket: bool, owns_dir: Option<&
     }
 }
 
-fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<TokioChild> {
+fn spawn_tokio_worker(
+    script_path: &Path,
+    socket_path: &Path,
+    pythonpath: &str,
+) -> Result<TokioChild> {
     let mut cmd = TokioCommand::new("python3");
-    cmd.arg(script_path)
-        .arg("--socket")
-        .arg(socket_path);
+    cmd.arg(script_path).arg("--socket").arg(socket_path);
     if let Some(url) = resolve_hindsight_url() {
         cmd.arg("--hindsight-url").arg(url);
     }
@@ -706,9 +712,7 @@ fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) 
 #[cfg(test)]
 fn spawn_sync_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<Child> {
     let mut cmd = Command::new("python3");
-    cmd.arg(script_path)
-        .arg("--socket")
-        .arg(socket_path);
+    cmd.arg(script_path).arg("--socket").arg(socket_path);
     if let Some(url) = resolve_hindsight_url() {
         cmd.arg("--hindsight-url").arg(url);
     }
@@ -761,7 +765,11 @@ pub fn build_pythonpath(script_path: &Path) -> String {
     let extra = std::env::var("BARBATOS_TIR_PYTHONPATH")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("PYTHONPATH").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            std::env::var("PYTHONPATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
 
     let sep = if cfg!(windows) { ";" } else { ":" };
     match extra {
@@ -893,8 +901,7 @@ mod tests {
     fn derives_kernel_pythonpath_from_serve_script() {
         let p = build_pythonpath(Path::new("/opt/basalt-tir-rsi/kernel/serve/tir_worker.py"));
         assert!(
-            p == "/opt/basalt-tir-rsi/kernel"
-                || p.starts_with("/opt/basalt-tir-rsi/kernel:"),
+            p == "/opt/basalt-tir-rsi/kernel" || p.starts_with("/opt/basalt-tir-rsi/kernel:"),
             "unexpected PYTHONPATH: {p}"
         );
     }
@@ -902,7 +909,9 @@ mod tests {
     #[test]
     fn hindsight_url_and_bank_resolution_defaults() {
         // Default URL is always passed when no explicit override is configured.
-        if std::env::var("BARBATOS_HINDSIGHT_URL").is_err() && std::env::var("HINDSIGHT_URL").is_err() {
+        if std::env::var("BARBATOS_HINDSIGHT_URL").is_err()
+            && std::env::var("HINDSIGHT_URL").is_err()
+        {
             assert_eq!(
                 resolve_hindsight_url().as_deref(),
                 Some(DEFAULT_HINDSIGHT_URL)
@@ -910,7 +919,9 @@ mod tests {
             assert_eq!(DEFAULT_HINDSIGHT_URL, "http://127.0.0.1:9177");
         }
         // Bank is optional and absent unless configured.
-        if std::env::var("BARBATOS_HINDSIGHT_BANK").is_err() && std::env::var("HINDSIGHT_BANK").is_err() {
+        if std::env::var("BARBATOS_HINDSIGHT_BANK").is_err()
+            && std::env::var("HINDSIGHT_BANK").is_err()
+        {
             assert!(resolve_hindsight_bank().is_none());
         }
     }
@@ -1067,7 +1078,10 @@ sock.close()
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(restarted, "background supervisor must restart crashed worker");
+        assert!(
+            restarted,
+            "background supervisor must restart crashed worker"
+        );
 
         sup.shutdown_async().await;
         assert!(!sock.exists());

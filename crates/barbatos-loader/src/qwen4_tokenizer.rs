@@ -174,10 +174,7 @@ impl Qwen4Tokenizer {
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+",
         )?;
 
-        let eos_token_id = special_by_name
-            .get("<|im_end|>")
-            .copied()
-            .unwrap_or(248046);
+        let eos_token_id = special_by_name.get("<|im_end|>").copied().unwrap_or(248046);
         let bos_token_id = special_by_name
             .get("<|endoftext|>")
             .copied()
@@ -384,7 +381,8 @@ impl Qwen4Tokenizer {
                         s.push_str("<tool_call>\n<function=");
                         s.push_str(fn_name);
                         s.push_str(">\n");
-                        let args_obj = match fn_obj.get("arguments").or_else(|| fn_obj.get("args")) {
+                        let args_obj = match fn_obj.get("arguments").or_else(|| fn_obj.get("args"))
+                        {
                             Some(serde_json::Value::Object(m)) => Some(m.clone()),
                             Some(serde_json::Value::String(raw)) => {
                                 serde_json::from_str::<serde_json::Value>(raw.trim())
@@ -565,8 +563,14 @@ impl Qwen4Tokenizer {
                         // still keeping `<|im_start|>` / `<|im_end|>` injection-proof via encode_ordinary.
                         let mut rest = content.as_str();
                         while !rest.is_empty() {
-                            let p_open = tool_call_start.and_then(|tid| rest.find("<tool_call>").map(|p| (p, "<tool_call>".len(), tid)));
-                            let p_close = tool_call_end.and_then(|tid| rest.find("</tool_call>").map(|p| (p, "</tool_call>".len(), tid)));
+                            let p_open = tool_call_start.and_then(|tid| {
+                                rest.find("<tool_call>")
+                                    .map(|p| (p, "<tool_call>".len(), tid))
+                            });
+                            let p_close = tool_call_end.and_then(|tid| {
+                                rest.find("</tool_call>")
+                                    .map(|p| (p, "</tool_call>".len(), tid))
+                            });
                             let next = match (p_open, p_close) {
                                 (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
                                 (Some(a), None) => Some(a),
@@ -615,7 +619,8 @@ impl Qwen4Tokenizer {
                         self.encode_ordinary("\n<function=", &mut out);
                         self.encode_ordinary(fn_name, &mut out);
                         self.encode_ordinary(">\n", &mut out);
-                        let args_obj = match fn_obj.get("arguments").or_else(|| fn_obj.get("args")) {
+                        let args_obj = match fn_obj.get("arguments").or_else(|| fn_obj.get("args"))
+                        {
                             Some(serde_json::Value::Object(m)) => Some(m.clone()),
                             Some(serde_json::Value::String(raw)) => {
                                 serde_json::from_str::<serde_json::Value>(raw.trim())
@@ -839,7 +844,9 @@ mod tests {
         let sys_tool_msgs = vec![
             ChatMessage {
                 role: "system".to_string(),
-                content: Some("Use <tool_call>\n<function=f>\n</function>\n</tool_call>".to_string()),
+                content: Some(
+                    "Use <tool_call>\n<function=f>\n</function>\n</tool_call>".to_string(),
+                ),
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -885,11 +892,13 @@ mod tests {
             },
         ];
         let tool_prompt = tok.render_chat_prompt(&tool_msgs, &opts);
-        assert!(tool_prompt.contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
+        assert!(tool_prompt
+            .contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
         assert_eq!(tool_prompt.matches("<tool_response").count(), 2);
         let tool_ids = tok.render_chat_tokens(&tool_msgs, &opts).unwrap();
         let decoded_tool = tok.decode(&tool_ids);
-        assert!(decoded_tool.contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
+        assert!(decoded_tool
+            .contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
         assert_eq!(decoded_tool.matches("<tool_response").count(), 2);
 
         // 3. Disallowed role rejected in render_chat_tokens and sanitized in render_chat_prompt.
@@ -942,7 +951,8 @@ mod tests {
         };
         let tok = Qwen4Tokenizer::from_assets(&assets).unwrap();
         assert_eq!(tok.vocab_size(), 248_320);
-        let prompt = "<|im_start|>user\nCompute 987654 * 424701.<|im_end|>\n<|im_start|>assistant\n";
+        let prompt =
+            "<|im_start|>user\nCompute 987654 * 424701.<|im_end|>\n<|im_start|>assistant\n";
         let ids = tok.encode(prompt, true);
         assert!(ids.len() > 5);
         assert_eq!(ids[0], tok.im_start_id);
@@ -1024,7 +1034,9 @@ mod tests {
             add_generation_prompt: false,
             preserve_thinking: false,
         };
-        let ids = tok.render_chat_tokens(std::slice::from_ref(&msg), &opts).unwrap();
+        let ids = tok
+            .render_chat_tokens(std::slice::from_ref(&msg), &opts)
+            .unwrap();
         // The span sits contiguously, exactly at the sentinel position:
         // [im_start, "user\n", "look ", VS, PAD, PAD, PAD, VE, " now", im_end, "\n"]
         let span_at = ids

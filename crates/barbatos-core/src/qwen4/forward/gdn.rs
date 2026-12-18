@@ -458,8 +458,7 @@ impl Qwen4Executor {
             Qwen4SlotTarget::Batch(slots) => {
                 let b_len = slots.len();
                 let conv_ptrs = unsafe {
-                    (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
-                        .add(lin_idx * b_len)
+                    (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64).add(lin_idx * b_len)
                 };
                 let ssm_ptrs = unsafe {
                     (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
@@ -609,8 +608,7 @@ impl Qwen4Executor {
                 let b_len = slots.len();
                 let k = *k_steps;
                 let conv_ptrs = unsafe {
-                    (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
-                        .add(lin_idx * b_len)
+                    (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64).add(lin_idx * b_len)
                 };
                 let ssm_ptrs = unsafe {
                     (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
@@ -794,17 +792,15 @@ impl Qwen4Executor {
                 {
                     let b_len = slots.len();
                     let conv_ptrs = unsafe {
-                        (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
-                            .add(lin_idx * b_len)
+                        (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64).add(lin_idx * b_len)
                     };
                     let ssm_ptrs = unsafe {
                         (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
                             .add((n_lin_visits + lin_idx) * b_len)
                     };
-                    let bsnap = self
-                        .batch_spec
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("batch_spec not allocated for PackedSpec"))?;
+                    let bsnap = self.batch_spec.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("batch_spec not allocated for PackedSpec")
+                    })?;
                     let conv_snap_visit = if *total_snaps == 0 {
                         std::ptr::null_mut()
                     } else {
@@ -1039,7 +1035,8 @@ impl Qwen4Executor {
                     if gdn_fp16 {
                         ffi::barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
                             (self.scratch.qkv_silu.as_ptr() as *const f32).add(p * conv_dim),
-                            (self.scratch.gdn_alpha.as_ptr() as *const f32).add(p * g.ssm_val_heads),
+                            (self.scratch.gdn_alpha.as_ptr() as *const f32)
+                                .add(p * g.ssm_val_heads),
                             (self.scratch.gdn_beta.as_ptr() as *const f32).add(p * g.ssm_val_heads),
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
@@ -1054,7 +1051,8 @@ impl Qwen4Executor {
                     } else {
                         ffi::barbatos_qwen4_gdn_recurrence_batch_f32(
                             (self.scratch.qkv_silu.as_ptr() as *const f32).add(p * conv_dim),
-                            (self.scratch.gdn_alpha.as_ptr() as *const f32).add(p * g.ssm_val_heads),
+                            (self.scratch.gdn_alpha.as_ptr() as *const f32)
+                                .add(p * g.ssm_val_heads),
                             (self.scratch.gdn_beta.as_ptr() as *const f32).add(p * g.ssm_val_heads),
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
@@ -1163,8 +1161,7 @@ impl Qwen4Executor {
                             (self.scratch.qkv_silu.as_ptr() as *const f32).add(p * conv_dim),
                             (self.scratch.gdn_alpha.as_ptr() as *const f32)
                                 .add(p * g.ssm_val_heads),
-                            (self.scratch.gdn_beta.as_ptr() as *const f32)
-                                .add(p * g.ssm_val_heads),
+                            (self.scratch.gdn_beta.as_ptr() as *const f32).add(p * g.ssm_val_heads),
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
                             ssm_ptrs,
@@ -1182,8 +1179,7 @@ impl Qwen4Executor {
                             (self.scratch.qkv_silu.as_ptr() as *const f32).add(p * conv_dim),
                             (self.scratch.gdn_alpha.as_ptr() as *const f32)
                                 .add(p * g.ssm_val_heads),
-                            (self.scratch.gdn_beta.as_ptr() as *const f32)
-                                .add(p * g.ssm_val_heads),
+                            (self.scratch.gdn_beta.as_ptr() as *const f32).add(p * g.ssm_val_heads),
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
                             ssm_ptrs,

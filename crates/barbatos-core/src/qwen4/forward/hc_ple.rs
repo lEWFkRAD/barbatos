@@ -41,11 +41,12 @@ pub(super) fn should_fuse_last_layer_output_hc(
     }
     compute_last_logits
         && (rows == 1
-            || (is_batch && rows <= super::super::QWEN4_MAX_BATCH_DECODE_128 && has_fast_output_head))
+            || (is_batch
+                && rows <= super::super::QWEN4_MAX_BATCH_DECODE_128
+                && has_fast_output_head))
 }
 
 impl Qwen4Executor {
-
     pub(super) fn run_hc_pre(
         g: &barbatos_loader::Qwen4ModelGeometry,
         scratch: &mut Qwen4Scratch,
@@ -180,27 +181,24 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
-            let used_fused_up_mix = if cfg!(not(target_os = "macos"))
-                && rows >= 32
-                && hc_c == 4
-                && (lr & 127) == 0
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
-                        up_q8.as_ptr(),
-                        scratch.q8_act.as_ptr(),
-                        scratch.h_norm.as_ptr() as *const f32,
-                        scratch.branch_in.as_mut_ptr() as *mut f32,
-                        rows,
-                        h_dim,
-                        lr,
-                        st,
-                    )
-                })?;
-                true
-            } else {
-                false
-            };
+            let used_fused_up_mix =
+                if cfg!(not(target_os = "macos")) && rows >= 32 && hc_c == 4 && (lr & 127) == 0 {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
+                            up_q8.as_ptr(),
+                            scratch.q8_act.as_ptr(),
+                            scratch.h_norm.as_ptr() as *const f32,
+                            scratch.branch_in.as_mut_ptr() as *mut f32,
+                            rows,
+                            h_dim,
+                            lr,
+                            st,
+                        )
+                    })?;
+                    true
+                } else {
+                    false
+                };
             if !used_fused_up_mix {
                 check(unsafe {
                     ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -849,8 +847,7 @@ impl Qwen4Executor {
                                     ple_w.conv1d.as_ptr() as *const u16,
                                     slot.ple_conv_hist.as_ptr() as *const f32,
                                     ts.ple_conv_snaps.as_mut_ptr() as *mut f32,
-                                    ts.tree_meta_dev.as_ptr()
-                                        as *const ffi::BarbatosQwen4TreeMeta,
+                                    ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta,
                                     *tree_nodes as i32,
                                     hc_dim,
                                     st,
@@ -1025,10 +1022,9 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        let bsnap = self
-                            .batch_spec
-                            .as_mut()
-                            .ok_or_else(|| anyhow::anyhow!("batch_spec not allocated for MixedSpec"))?;
+                        let bsnap = self.batch_spec.as_mut().ok_or_else(|| {
+                            anyhow::anyhow!("batch_spec not allocated for MixedSpec")
+                        })?;
                         let ple_snaps_base = bsnap.ple_conv_snaps.as_mut_ptr() as *mut f32;
                         let ple_max_snaps = bsnap.ple_max_snaps as i32;
                         check(unsafe {
@@ -1187,9 +1183,7 @@ impl Qwen4Executor {
                         as *const std::ffi::c_void
                 };
                 let bytes = tap_rows * QDF2_WIDTH * 4;
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st)
-                })?;
+                check(unsafe { ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st) })?;
             }
         }
         prof.lap(ProfBucket::Hc, &self.stream)?;

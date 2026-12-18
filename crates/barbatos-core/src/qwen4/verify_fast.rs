@@ -356,7 +356,10 @@ mod tests {
         // Non-CUDA, mismatched rows, or wrong geometry must stay off.
         assert_eq!(off.for_target(false, 24, Some((24, 2)), 48, G), off);
         assert_eq!(off.for_target(true, 24, Some((24, 2)), 47, G), off);
-        assert_eq!(off.for_target(true, 24, Some((24, 2)), 48, (1024, 4, 256, 512)), off);
+        assert_eq!(
+            off.for_target(true, 24, Some((24, 2)), 48, (1024, 4, 256, 512)),
+            off
+        );
         assert_eq!(off.for_target(true, 16, Some((17, 2)), 34, G), off);
     }
 }

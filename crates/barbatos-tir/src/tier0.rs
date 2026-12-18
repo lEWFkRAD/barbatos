@@ -112,7 +112,10 @@ impl Tier0Engine {
         if s > self.prompt_lines.len() {
             return String::new();
         }
-        let capped_end = end.max(s).min(s.saturating_add(199)).min(self.prompt_lines.len());
+        let capped_end = end
+            .max(s)
+            .min(s.saturating_add(199))
+            .min(self.prompt_lines.len());
         let mut out = String::new();
         for idx in s..=capped_end {
             if !out.is_empty() {
@@ -276,29 +279,29 @@ impl Tier0Engine {
 
         let io_res = tokio::time::timeout(self.python_timeout, io_fut).await;
         let (status, stdout_bytes, stderr_bytes) = match io_res {
-                Ok(Ok(res)) => res,
-                Ok(Err(e)) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Tier0Result {
-                        ok: false,
-                        output: format!("ERROR: sandbox I/O failed: {e}"),
-                        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    };
-                }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Tier0Result {
-                        ok: false,
-                        output: format!(
-                            "ERROR: timeout after {:.1}s",
-                            self.python_timeout.as_secs_f64()
-                        ),
-                        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    };
-                }
-            };
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Tier0Result {
+                    ok: false,
+                    output: format!("ERROR: sandbox I/O failed: {e}"),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Tier0Result {
+                    ok: false,
+                    output: format!(
+                        "ERROR: timeout after {:.1}s",
+                        self.python_timeout.as_secs_f64()
+                    ),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+        };
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
@@ -449,7 +452,10 @@ impl Tier0Engine {
                 })
             }
         } else {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt.block_on(self.execute(tool_name, args)),
                 Err(e) => Tier0Result {
                     ok: false,

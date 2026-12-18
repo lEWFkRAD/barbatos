@@ -36,7 +36,8 @@ pub const MAX_ACTIVE_OVERLAYS: usize = 16;
 pub const BASE_OVERLAY_ID: OverlayId = OverlayId(0);
 
 /// Exact byte length of a flat `[24][128]` `u64` GPU pointer table (`24,576` bytes).
-pub const EXPERT_PTR_TABLE_BYTES: usize = NUM_LAYERS * EXPERTS_PER_LAYER * std::mem::size_of::<u64>();
+pub const EXPERT_PTR_TABLE_BYTES: usize =
+    NUM_LAYERS * EXPERTS_PER_LAYER * std::mem::size_of::<u64>();
 
 /// Unique overlay identifier (`OverlayId(0)` is always the immutable base model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -345,7 +346,10 @@ impl ExpertOverlayRegistry {
         }
 
         ensure!(!tag.trim().is_empty(), "overlay tag must not be empty");
-        ensure!(tag != "base", "overlay tag 'base' is reserved for OverlayId(0)");
+        ensure!(
+            tag != "base",
+            "overlay tag 'base' is reserved for OverlayId(0)"
+        );
         ensure!(
             !blobs.is_empty(),
             "overlay '{tag}' must contain at least one expert patch"
@@ -362,7 +366,11 @@ impl ExpertOverlayRegistry {
                 p.expert
             );
             if !seen.insert((p.layer, p.expert)) {
-                bail!("duplicate expert patch (layer={}, expert={})", p.layer, p.expert);
+                bail!(
+                    "duplicate expert patch (layer={}, expert={})",
+                    p.layer,
+                    p.expert
+                );
             }
         }
 
@@ -536,7 +544,10 @@ impl ExpertOverlayRegistry {
         let mut next_table = (**w).clone();
         next_table.active_default = id;
         *w = Arc::new(next_table);
-        info!(overlay_id = id.0, "promoted expert overlay as active default");
+        info!(
+            overlay_id = id.0,
+            "promoted expert overlay as active default"
+        );
         Ok(())
     }
 
@@ -549,7 +560,10 @@ impl ExpertOverlayRegistry {
             let mut next_table = (**w).clone();
             next_table.active_default = BASE_OVERLAY_ID;
             *w = Arc::new(next_table);
-            info!(previous_overlay_id = prev.0, "rolled back active default to base model");
+            info!(
+                previous_overlay_id = prev.0,
+                "rolled back active default to base model"
+            );
         }
     }
 
@@ -610,11 +624,7 @@ impl ExpertOverlayRegistry {
             if !holders.is_empty() {
                 let mut sorted: Vec<&str> = holders.iter().map(String::as_str).collect();
                 sorted.sort();
-                bail!(
-                    "cannot unload overlay {}: pinned by {:?}",
-                    id.0,
-                    sorted
-                );
+                bail!("cannot unload overlay {}: pinned by {:?}", id.0, sorted);
             }
         }
         let mut w = self.table.write();
@@ -780,7 +790,12 @@ mod tests {
         let drop_flag = Arc::clone(&dropped);
         let patch_addr = 0xDEAD_BEEF_0000u64;
 
-        let patches = vec![ExpertPatch::new(4, 73, ExpertFormat::Nvfp4, vec![1, 2, 3, 4])];
+        let patches = vec![ExpertPatch::new(
+            4,
+            73,
+            ExpertFormat::Nvfp4,
+            vec![1, 2, 3, 4],
+        )];
         let id = reg
             .mount_prequantized_overlay("shadow-v8", patches, move |p| {
                 Ok(UploadedExpert::from_mock(
@@ -812,7 +827,10 @@ mod tests {
         // Promote shadow -> now default resolves shadow, while "base" still resolves base.
         reg.promote(id).unwrap();
         assert_eq!(reg.resolve_overlay(None).unwrap().id(), id);
-        assert_eq!(reg.resolve_overlay(Some("base")).unwrap().id(), BASE_OVERLAY_ID);
+        assert_eq!(
+            reg.resolve_overlay(Some("base")).unwrap().id(),
+            BASE_OVERLAY_ID
+        );
 
         // Simulate an in-flight decode slot holding `shadow` across rollback + unload!
         reg.rollback_to_base();
@@ -840,7 +858,12 @@ mod tests {
         let reg = ExpertOverlayRegistry::new(make_base_ptrs());
         let mut ids = Vec::new();
         for i in 0..MAX_ACTIVE_OVERLAYS {
-            let p = vec![ExpertPatch::new(0, i as u16, ExpertFormat::Nvfp4, vec![i as u8; 16])];
+            let p = vec![ExpertPatch::new(
+                0,
+                i as u16,
+                ExpertFormat::Nvfp4,
+                vec![i as u8; 16],
+            )];
             let id = reg
                 .mount_prequantized_overlay(format!("ov-{i}"), p, |patch| {
                     Ok(UploadedExpert::from_mock(
@@ -990,7 +1013,10 @@ mod tests {
             .expect("mount GPU overlay");
 
         let handle = reg.resolve_overlay(Some("gpu-smoke-v1")).unwrap();
-        assert_eq!(handle.vram_bytes(), NVFP4_EXPERT_BLOB_BYTES + Q8_0_EXPERT_BLOB_BYTES);
+        assert_eq!(
+            handle.vram_bytes(),
+            NVFP4_EXPERT_BLOB_BYTES + Q8_0_EXPERT_BLOB_BYTES
+        );
 
         let nv_dev_addr = handle.expert_ptr(5, 17);
         let q8_dev_addr = handle.expert_ptr(22, 3);

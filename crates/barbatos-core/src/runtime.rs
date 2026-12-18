@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use barbatos_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, BarbatosKvEncoding, BARBATOS_PAGE_TOKENS};
+use barbatos_cuda_sys::{BarbatosKvEncoding, CudaStream, DeviceBuf, GpuInfo, BARBATOS_PAGE_TOKENS};
 use barbatos_kv::{KvConfig, KvManager, KvSnapshot, KvTelemetry, PageEncoding, PageId, PageTier};
 use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack,
@@ -33,11 +33,11 @@ use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use crate::dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
 use crate::dual_motor::Qwen4PeerRuntime;
-use crate::qwen4::loop_guard::{ReasoningGuardAction, ReasoningLoopGuard};
 use crate::executor::{
-    sample_token_filtered, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
-    MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE,
+    sample_token_filtered, BatchDecodeItem, Inkling2Executor, LoopScheduleMode, MicroSlotTables,
+    PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE,
 };
+use crate::qwen4::loop_guard::{ReasoningGuardAction, ReasoningLoopGuard};
 use crate::weights::Inkling2Weights;
 
 #[derive(Debug, Clone)]
@@ -66,8 +66,8 @@ impl EngineConfig {
             device_id: 0,
             max_context_tokens: 262144,
             gpu_kv_pages: 20480, // 327,680 tokens FP8 (5.0 GiB FP8 + 720 MiB Res2 -> fits full 262K ctx + 64K warm tabs!)
-            ram_kv_pages: 0,     // external_gpu_arena=true: avoids 2.15 GiB unused host RAM + dummy-zero spills
-            nvme_kv_pages: 0,    // external_gpu_arena=true: avoids 4.3 GiB unused NVMe slab writes
+            ram_kv_pages: 0, // external_gpu_arena=true: avoids 2.15 GiB unused host RAM + dummy-zero spills
+            nvme_kv_pages: 0, // external_gpu_arena=true: avoids 4.3 GiB unused NVMe slab writes
             nvme_slab_path: None,
             micro_state_slots: 20, // 16 active concurrent turns + 4 reserve for TIR rollback / fork_think
             tir_worker_socket: None,
@@ -147,7 +147,12 @@ fn fnv1a_tokens(tokens: &[u32]) -> u64 {
     h
 }
 
-fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok: Option<u32>, user_tok: Option<u32>) -> Option<usize> {
+fn find_system_prefix_end(
+    prompt_ids: &[u32],
+    sys_tok: Option<u32>,
+    end_msg_tok: Option<u32>,
+    user_tok: Option<u32>,
+) -> Option<usize> {
     let (Some(st), Some(et)) = (sys_tok, end_msg_tok) else {
         return None;
     };
@@ -158,7 +163,10 @@ fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok:
     let mut i = 0usize;
     while i < search_limit {
         if prompt_ids[i] == st {
-            if let Some(rel_e) = prompt_ids[i + 1..search_limit].iter().position(|&t| t == et) {
+            if let Some(rel_e) = prompt_ids[i + 1..search_limit]
+                .iter()
+                .position(|&t| t == et)
+            {
                 let end_idx = i + 1 + rel_e + 1;
                 if end_idx >= 64 && end_idx + 4 < prompt_ids.len() {
                     best = Some(end_idx);
@@ -404,7 +412,10 @@ impl BarbatosEngine {
             .get("meta")
             .map(|s| s.sha256_hex())
             .unwrap_or_default();
-        let loop_config_desc = format!("core{}-{}/passes{}", g.loop_start, g.loop_end, g.loop_passes);
+        let loop_config_desc = format!(
+            "core{}-{}/passes{}",
+            g.loop_start, g.loop_end, g.loop_passes
+        );
         let quantization_desc = {
             let l0 = pack.expert_layer(0).map(|l| l.gu_type);
             let l_last = g
@@ -435,7 +446,12 @@ impl BarbatosEngine {
         let dflash2_loaded = dflash2.is_some();
 
         let mut base_ptrs = [[0u64; 128]; NUM_LAYERS];
-        for (l, row) in weights.base_expert_ptrs_host.iter().enumerate().take(NUM_LAYERS) {
+        for (l, row) in weights
+            .base_expert_ptrs_host
+            .iter()
+            .enumerate()
+            .take(NUM_LAYERS)
+        {
             base_ptrs[l] = *row;
         }
         let rsi = Arc::new(ExpertOverlayRegistry::new(base_ptrs));
@@ -453,7 +469,13 @@ impl BarbatosEngine {
                     &stream,
                 )?
             } else {
-                SlotMicroGpu::alloc(g.num_swa_visits, g.visits.len(), g.sliding_window, g.n_embd, &stream)?
+                SlotMicroGpu::alloc(
+                    g.num_swa_visits,
+                    g.visits.len(),
+                    g.sliding_window,
+                    g.n_embd,
+                    &stream,
+                )?
             };
             micro_pool.push(slot);
         }
@@ -489,9 +511,10 @@ impl BarbatosEngine {
         } else {
             Arc::new(TirSecurityGate::disabled())
         };
-        let worker_client = cfg.tir_worker_socket.as_ref().map(|sock| {
-            Arc::new(TirWorkerClient::new(TirWorkerConfig::new(sock.clone())))
-        });
+        let worker_client = cfg
+            .tir_worker_socket
+            .as_ref()
+            .map(|sock| Arc::new(TirWorkerClient::new(TirWorkerConfig::new(sock.clone()))));
 
         let mut exec = Inkling2Executor::new(weights, stream, cfg.max_context_tokens)?;
 
@@ -644,7 +667,9 @@ impl BarbatosEngine {
             preserve_thinking: false,
         };
         let prompt_a = self.tokenizer.render_chat(messages, tools, &opts_a)?;
-        let prompt_ids_a = self.tokenizer.render_chat_tokens(messages, tools, &opts_a)?;
+        let prompt_ids_a = self
+            .tokenizer
+            .render_chat_tokens(messages, tools, &opts_a)?;
         if prompt_ids_a.is_empty() {
             return Err(anyhow!("rendered Motor A prompt produced 0 tokens"));
         }
@@ -792,7 +817,9 @@ impl BarbatosEngine {
             .or_else(|| self.tokenizer.special_token_id("<|content_thought|>"));
         let msg_model_tok = self.tokenizer.special_token_id("<|message_model|>");
         let text_tok = self.tokenizer.special_token_id("<|content_text|>");
-        let invoke_tool_tok = self.tokenizer.special_token_id("<|content_invoke_tool_json|>");
+        let invoke_tool_tok = self
+            .tokenizer
+            .special_token_id("<|content_invoke_tool_json|>");
         let legacy_tool_tok = self.tokenizer.special_token_id("<|content_tool_call|>");
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
         let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
@@ -806,34 +833,33 @@ impl BarbatosEngine {
         }
         let mut has_tool_calls = false;
         let mut tool_call_seq = 0usize;
-        let emit_parsed = |events: Vec<Inkling2StreamEvent>,
-                               has_tc: &mut bool,
-                               tc_seq: &mut usize| {
-            for ev in events {
-                match ev {
-                    Inkling2StreamEvent::Reasoning(s) => {
-                        let _ = tx.send(EngineEvent::ReasoningDelta(s));
-                    }
-                    Inkling2StreamEvent::Content(s) => {
-                        let _ = tx.send(EngineEvent::ContentDelta(s));
-                    }
-                    Inkling2StreamEvent::ToolCall(call) => {
-                        *tc_seq += 1;
-                        *has_tc = true;
-                        let args_json = serde_json::to_string(&call.arguments)
-                            .unwrap_or_else(|_| "{}".to_string());
-                        let _ = tx.send(EngineEvent::ToolCall(serde_json::json!({
-                            "id": format!("call_bary_{}", *tc_seq),
-                            "type": "function",
-                            "function": {
-                                "name": call.name,
-                                "arguments": args_json,
-                            }
-                        })));
+        let emit_parsed =
+            |events: Vec<Inkling2StreamEvent>, has_tc: &mut bool, tc_seq: &mut usize| {
+                for ev in events {
+                    match ev {
+                        Inkling2StreamEvent::Reasoning(s) => {
+                            let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                        }
+                        Inkling2StreamEvent::Content(s) => {
+                            let _ = tx.send(EngineEvent::ContentDelta(s));
+                        }
+                        Inkling2StreamEvent::ToolCall(call) => {
+                            *tc_seq += 1;
+                            *has_tc = true;
+                            let args_json = serde_json::to_string(&call.arguments)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            let _ = tx.send(EngineEvent::ToolCall(serde_json::json!({
+                                "id": format!("call_bary_{}", *tc_seq),
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": args_json,
+                                }
+                            })));
+                        }
                     }
                 }
-            }
-        };
+            };
 
         let t0 = Instant::now();
         let mut logits_a = forward_a(&prompt_ids_a, 0)?;
@@ -862,7 +888,8 @@ impl BarbatosEngine {
                 || Some(id0) == invoke_tool_tok
                 || Some(id0) == legacy_tool_tok;
             if is_structural {
-                let raw_tag = String::from_utf8_lossy(&self.tokenizer.token_bytes(id0)).into_owned();
+                let raw_tag =
+                    String::from_utf8_lossy(&self.tokenizer.token_bytes(id0)).into_owned();
                 let events = stream_parser.feed(&raw_tag);
                 emit_parsed(events, &mut has_tool_calls, &mut tool_call_seq);
                 ledger.motor_a_tokens += 1;
@@ -883,7 +910,8 @@ impl BarbatosEngine {
             // Never run cross-tokenizer Byte-Trie fusion inside a native Inkling tool-call JSON block
             // (Motor A emits JSON while Motor B emits XML `<tool_call>`), or when tools are active
             // and the model is immediately after `<|message_model|>` naming a tool.
-            let allow_bary = !stream_parser.in_tool_call() && (tools.is_empty() || stream_parser.in_thought());
+            let allow_bary =
+                !stream_parser.in_tool_call() && (tools.is_empty() || stream_parser.in_thought());
             let (commit_text, next_tokens_a): (String, Vec<u32>) = if allow_bary
                 && matches!(
                     dec.action,
@@ -945,7 +973,9 @@ impl BarbatosEngine {
                         id != peer.tokenizer.eos_token_id && id != peer.tokenizer.im_end_id
                     })
                     .map(|(&id, &p)| (peer.tokenizer.token_bytes(id), p))
-                    .filter(|(b, _)| !b.is_empty() && !b.starts_with(b"<think>") && !b.starts_with(b"</think>"))
+                    .filter(|(b, _)| {
+                        !b.is_empty() && !b.starts_with(b"<think>") && !b.starts_with(b"</think>")
+                    })
                     .collect();
 
                 let fused = peer.coordinator.fuse_byte_barycenter(
@@ -956,24 +986,29 @@ impl BarbatosEngine {
                     top_b.entropy,
                     &mut ledger,
                 );
-                let _ = peer.coordinator.append_journal(&crate::dual_motor::RequestJournalEntry {
-                    timestamp_ms: crate::dual_motor::DualMotorCoordinator::now_ms(),
-                    request_id: format!("bary-step-{steps}"),
-                    pack_sha256_a: self.model_sha256.clone(),
-                    pack_sha256_b: peer.pack_sha256.clone(),
-                    driver: crate::dual_motor::MotorId::Inkling,
-                    action: crate::dual_motor::DualMotorCoordinator::evoi_action_label(dec.action).to_string(),
-                    prompt_hash: fnv1a_tokens(&prompt_ids_a),
-                    uncertainty: dec.uncertainty,
-                    topk_ids_a: ids_a[..ids_a.len().min(8)].to_vec(),
-                    topk_probs_a: probs_a[..probs_a.len().min(8)].to_vec(),
-                    topk_ids_b: top_b.token_ids[..top_b.token_ids.len().min(8)].to_vec(),
-                    topk_probs_b: top_b.probs[..top_b.probs.len().min(8)].to_vec(),
-                    hidden_a_2304: None,
-                    hidden_b_2048: top_b.hidden_state,
-                    committed_text: fused.text.clone(),
-                    cost: ledger.clone(),
-                });
+                let _ = peer
+                    .coordinator
+                    .append_journal(&crate::dual_motor::RequestJournalEntry {
+                        timestamp_ms: crate::dual_motor::DualMotorCoordinator::now_ms(),
+                        request_id: format!("bary-step-{steps}"),
+                        pack_sha256_a: self.model_sha256.clone(),
+                        pack_sha256_b: peer.pack_sha256.clone(),
+                        driver: crate::dual_motor::MotorId::Inkling,
+                        action: crate::dual_motor::DualMotorCoordinator::evoi_action_label(
+                            dec.action,
+                        )
+                        .to_string(),
+                        prompt_hash: fnv1a_tokens(&prompt_ids_a),
+                        uncertainty: dec.uncertainty,
+                        topk_ids_a: ids_a[..ids_a.len().min(8)].to_vec(),
+                        topk_probs_a: probs_a[..probs_a.len().min(8)].to_vec(),
+                        topk_ids_b: top_b.token_ids[..top_b.token_ids.len().min(8)].to_vec(),
+                        topk_probs_b: top_b.probs[..top_b.probs.len().min(8)].to_vec(),
+                        hidden_a_2304: None,
+                        hidden_b_2048: top_b.hidden_state,
+                        committed_text: fused.text.clone(),
+                        cost: ledger.clone(),
+                    });
 
                 let re_a = self.tokenizer.encode(&fused.text, false);
                 if re_a.is_empty() {
@@ -1038,9 +1073,15 @@ impl BarbatosEngine {
     pub fn gpu_vram_mib(&self) -> (f64, f64) {
         if let Ok((free, total)) = barbatos_cuda_sys::mem_info(self.gpu_info.device_id) {
             let used = total.saturating_sub(free);
-            return (used as f64 / (1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0));
+            return (
+                used as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0),
+            );
         }
-        (0.0, self.gpu_info.total_vram_bytes as f64 / (1024.0 * 1024.0))
+        (
+            0.0,
+            self.gpu_info.total_vram_bytes as f64 / (1024.0 * 1024.0),
+        )
     }
 
     pub fn kv_telemetry(&self) -> KvTelemetry {
@@ -1252,7 +1293,9 @@ impl BarbatosEngine {
                 let mut st = self.0.batch_state.lock();
                 st.leader_active = false;
                 while let Some(rem) = st.queue.pop_front() {
-                    let _ = rem.reply.send(Err("continuous batch leader cancelled".to_string()));
+                    let _ = rem
+                        .reply
+                        .send(Err("continuous batch leader cancelled".to_string()));
                 }
             }
         }
@@ -1337,7 +1380,8 @@ impl BarbatosEngine {
                         let _ = st.queue.remove(i);
                         continue;
                     }
-                    let same_tbl = st.queue[i].overlay_table.as_ref().map(Arc::as_ptr) == key_ov_tbl_ptr;
+                    let same_tbl =
+                        st.queue[i].overlay_table.as_ref().map(Arc::as_ptr) == key_ov_tbl_ptr;
                     if st.queue[i].overlay_id == key_ov
                         && st.queue[i].loop_mode == key_mode
                         && same_tbl
@@ -1467,7 +1511,10 @@ impl BarbatosEngine {
                                         batch_idx,
                                         draft: d,
                                         window: w,
-                                        reserve: SpecReserveGuard::new(Arc::clone(&self.kv), reserved),
+                                        reserve: SpecReserveGuard::new(
+                                            Arc::clone(&self.kv),
+                                            reserved,
+                                        ),
                                         pids,
                                         pencs,
                                         row_offset,
@@ -1482,9 +1529,8 @@ impl BarbatosEngine {
                         if !prepared.is_empty() {
                             let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
                             let tv0 = Instant::now();
-                            let ov_refs: Option<Vec<&DeviceBuf>> = batch_ov_table
-                                .as_ref()
-                                .map(|v| v.iter().collect());
+                            let ov_refs: Option<Vec<&DeviceBuf>> =
+                                batch_ov_table.as_ref().map(|v| v.iter().collect());
                             let verified_res: Result<Vec<u32>> = (|| {
                                 let GpuRuntime {
                                     ref mut exec,
@@ -1509,7 +1555,12 @@ impl BarbatosEngine {
                                             res2_page_ids: &prep.pids,
                                             page_encodings: &prep.pencs,
                                         });
-                                        flat_sampling.push((p.temperature, p.top_k, p.top_p, p.min_p));
+                                        flat_sampling.push((
+                                            p.temperature,
+                                            p.top_k,
+                                            p.top_p,
+                                            p.min_p,
+                                        ));
                                     }
                                 }
                                 exec.decode_batch_step_with_sampling(
@@ -1546,7 +1597,8 @@ impl BarbatosEngine {
                                     let df = dflash2.as_mut().unwrap();
                                     let eos_tok = self.tokenizer.eos_token_id;
                                     let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
-                                    let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
+                                    let end_msg_tok =
+                                        self.tokenizer.special_token_id("<|end_message|>");
 
                                     for mut prep in prepared {
                                         let p = &batch[prep.batch_idx];
@@ -1591,8 +1643,10 @@ impl BarbatosEngine {
                                         }
                                         committed_any_taps = true;
                                         spec_stats.dflash2_blocks += 1;
-                                        spec_stats.dflash2_proposed_tokens += prep.draft.len() as u64;
-                                        spec_stats.dflash2_accepted_tokens += accepted_drafts.len() as u64;
+                                        spec_stats.dflash2_proposed_tokens +=
+                                            prep.draft.len() as u64;
+                                        spec_stats.dflash2_accepted_tokens +=
+                                            accepted_drafts.len() as u64;
                                         total_accepted_all += (1 + accepted_drafts.len()) as u64;
                                         results[prep.batch_idx] = Some(Ok(BatchDecodeReply {
                                             accepted_drafts,
@@ -1603,9 +1657,9 @@ impl BarbatosEngine {
                                         let _ = exec.stream.sync();
                                     }
                                     let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
-                                    if *TRACE_BATCH
-                                        .get_or_init(|| std::env::var_os("BARBATOS_TRACE_BATCH").is_some())
-                                    {
+                                    if *TRACE_BATCH.get_or_init(|| {
+                                        std::env::var_os("BARBATOS_TRACE_BATCH").is_some()
+                                    }) {
                                         eprintln!(
                                             "[DF2_BATCH] b_seq={} rows={} acc_tot={} draft={:.2}ms verify={:.2}ms commit={:.2}ms",
                                             live_len, total_rows, total_accepted_all, draft_ms, verify_ms, commit_ms
@@ -1645,9 +1699,8 @@ impl BarbatosEngine {
                                 && self.active_turns.load(Ordering::Relaxed) <= 4
                                 && key_mode == LoopScheduleMode::Exact
                                 && gpu.dflash2.is_some();
-                            let ov_refs: Option<Vec<&DeviceBuf>> = batch_ov_table
-                                .as_ref()
-                                .map(|v| v.iter().collect());
+                            let ov_refs: Option<Vec<&DeviceBuf>> =
+                                batch_ov_table.as_ref().map(|v| v.iter().collect());
                             let step_res: Result<Vec<u32>> = (|| {
                                 let GpuRuntime {
                                     ref mut exec,
@@ -1686,11 +1739,16 @@ impl BarbatosEngine {
                                     arena,
                                     ov_refs.as_deref(),
                                     key_mode,
-                                    if keep_df2_taps { dflash2.as_ref() } else { None },
+                                    if keep_df2_taps {
+                                        dflash2.as_ref()
+                                    } else {
+                                        None
+                                    },
                                 )?;
                                 if keep_df2_taps {
                                     if let Some(df) = dflash2.as_mut() {
-                                        for (si, &(batch_idx, _, _)) in prepared.iter().enumerate() {
+                                        for (si, &(batch_idx, _, _)) in prepared.iter().enumerate()
+                                        {
                                             let p = &batch[batch_idx];
                                             df.commit_taps(
                                                 p.micro_idx,
@@ -1714,8 +1772,7 @@ impl BarbatosEngine {
 
                             match step_res {
                                 Ok(preds) => {
-                                    for ((batch_idx, _, _), pred) in
-                                        prepared.into_iter().zip(preds)
+                                    for ((batch_idx, _, _), pred) in prepared.into_iter().zip(preds)
                                     {
                                         results[batch_idx] = Some(Ok(BatchDecodeReply {
                                             accepted_drafts: Vec::new(),
@@ -1735,7 +1792,9 @@ impl BarbatosEngine {
 
                     results
                         .into_iter()
-                        .map(|r| r.unwrap_or_else(|| Err("batch slot produced no result".to_string())))
+                        .map(|r| {
+                            r.unwrap_or_else(|| Err("batch slot produced no result".to_string()))
+                        })
                         .collect()
                 });
 
@@ -1815,7 +1874,8 @@ impl BarbatosEngine {
             .clamp(0.0, 1.0);
 
         static PROF_TTFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let prof_ttft = *PROF_TTFT.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_TTFT").is_some());
+        let prof_ttft =
+            *PROF_TTFT.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_TTFT").is_some());
         let t_req0 = Instant::now();
         let chat_opts = ChatTemplateOptions {
             reasoning_effort: req.reasoning_effort.clone(),
@@ -1825,9 +1885,9 @@ impl BarbatosEngine {
         let rendered = self
             .tokenizer
             .render_chat(&req.messages, &req.tools, &chat_opts)?;
-        let prompt_ids = self
-            .tokenizer
-            .render_chat_tokens(&req.messages, &req.tools, &chat_opts)?;
+        let prompt_ids =
+            self.tokenizer
+                .render_chat_tokens(&req.messages, &req.tools, &chat_opts)?;
         let prompt_tokens = prompt_ids.len();
         if prompt_tokens == 0 {
             return Err(anyhow!("rendered prompt produced 0 tokens"));
@@ -1843,7 +1903,10 @@ impl BarbatosEngine {
         // Check 4-slot LRU warm session + CoW prompt/system prefix cache:
         // 1. Exact `X-Basalt-Session` match -> move slot in-place (zero copy).
         // 2. Longest prefix match across ALL warm sessions & `__pfx__:` snapshots -> O(1) CoW fork + D2D micro copy!
-        let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
+        let effective_sid = req
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "__auto__".to_string());
         let mut cached_prompt_tokens = 0usize;
         type TurnSlotSetup = (u64, usize, usize, Option<Arc<Vec<DeviceBuf>>>);
         let (slot_id, micro_idx, prefill_start, overlay_table) =
@@ -1858,12 +1921,14 @@ impl BarbatosEngine {
 
                 let mut reused = None;
                 if effective_sid != "__auto__" {
-                    if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
-                        cached_sid == &effective_sid
-                            && cached.overlay_id == overlay_id
-                            && prompt_ids.len() > cached.tokens.len()
-                            && prompt_ids.starts_with(&cached.tokens)
-                    }) {
+                    if let Some(pos_idx) =
+                        gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
+                            cached_sid == &effective_sid
+                                && cached.overlay_id == overlay_id
+                                && prompt_ids.len() > cached.tokens.len()
+                                && prompt_ids.starts_with(&cached.tokens)
+                        })
+                    {
                         let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
                         cached_prompt_tokens = cached.tokens.len();
                         reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
@@ -1885,7 +1950,8 @@ impl BarbatosEngine {
                         .map(|(idx, _)| idx);
                     if let Some(idx) = best_idx {
                         let is_pfx = gpu.warm_sessions[idx].0.starts_with("__pfx__:");
-                        let same_auto = gpu.warm_sessions[idx].0 == "__auto__" && effective_sid == "__auto__";
+                        let same_auto =
+                            gpu.warm_sessions[idx].0 == "__auto__" && effective_sid == "__auto__";
                         if same_auto && !is_pfx {
                             // Move anonymous follow-up slot in-place (zero copy)
                             let (_, cached) = gpu.warm_sessions.remove(idx).unwrap();
@@ -1953,7 +2019,8 @@ impl BarbatosEngine {
                     // Evict LRU warm sessions whenever micro-state pool or GPU KV pages are tight
                     let needed_pages = prompt_tokens.div_ceil(BARBATOS_PAGE_TOKENS) + 2;
                     while !gpu.warm_sessions.is_empty()
-                        && (self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
+                        && (self.kv.telemetry().active_slots
+                            >= self.max_active_slots.saturating_sub(1)
                             || self.kv.telemetry().free_gpu_pages < needed_pages
                             || (self.active_turns.load(Ordering::Relaxed) >= 4
                                 && self.kv.telemetry().active_slots + 2 > self.max_active_slots))
@@ -1993,9 +2060,13 @@ impl BarbatosEngine {
             let sys_tok = self.tokenizer.special_token_id("<|message_system|>");
             let end_msg_t = self.tokenizer.special_token_id("<|end_message|>");
             let user_tok = self.tokenizer.special_token_id("<|message_user|>");
-            if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t, user_tok) {
+            if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t, user_tok)
+            {
                 let sys_aligned = (sys_end / BARBATOS_PAGE_TOKENS) * BARBATOS_PAGE_TOKENS;
-                if sys_aligned >= 64 && sys_aligned > prefill_start && sys_aligned + 4 < prompt_tokens {
+                if sys_aligned >= 64
+                    && sys_aligned > prefill_start
+                    && sys_aligned + 4 < prompt_tokens
+                {
                     checkpoints.push((sys_aligned, true));
                 }
             }
@@ -2039,7 +2110,10 @@ impl BarbatosEngine {
         let mut ms_pf_gpu = 0.0f64;
         let mut ms_snap = 0.0f64;
         let mut ms_step1 = 0.0f64;
-        let max_swa_slice = self.micro_swa_cap.saturating_sub(self.sliding_window).max(1);
+        let max_swa_slice = self
+            .micro_swa_cap
+            .saturating_sub(self.sliding_window)
+            .max(1);
         for (ckpt_end, do_snapshot) in checkpoints {
             if tx.is_closed() {
                 return Ok(());
@@ -2098,9 +2172,8 @@ impl BarbatosEngine {
                                 df.reset_slot(micro_idx);
                             }
                         }
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
-                            .as_ref()
-                            .map(|v| v.iter().collect());
+                        let ov_refs: Option<Vec<&DeviceBuf>> =
+                            overlay_table.as_ref().map(|v| v.iter().collect());
                         let df_arg = if need_df2_this_slice {
                             dflash2.as_mut().map(|df| (df, micro_idx))
                         } else {
@@ -2167,7 +2240,8 @@ impl BarbatosEngine {
                     {
                         let tsn = Instant::now();
                         let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
-                        let pfx_key = format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
+                        let pfx_key =
+                            format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
                         if !gpu
                             .warm_sessions
                             .iter()
@@ -2331,7 +2405,8 @@ impl BarbatosEngine {
         let _decoding_guard = AtomicCounterGuard(&self.decoding_turns);
 
         // Queue of already-verified speculative tokens ready to emit
-        let mut pending_verified: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let mut pending_verified: std::collections::VecDeque<u32> =
+            std::collections::VecDeque::new();
 
         while completion_tokens < max_steps {
             if tx.is_closed() {
@@ -2422,7 +2497,11 @@ impl BarbatosEngine {
                         if self.kv.telemetry().free_gpu_pages < needed_pages {
                             tokio::task::block_in_place(|| {
                                 let mut gpu = self.gpu.lock();
-                                self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                                self.evict_warm_sessions_for_pages(
+                                    &mut gpu,
+                                    needed_pages,
+                                    Some(slot_id),
+                                );
                             });
                         }
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
@@ -2442,7 +2521,9 @@ impl BarbatosEngine {
                                 true,
                                 true,
                             )?
-                            .ok_or_else(|| anyhow!("WrapToModelHeader forward_chunk returned no logits"))
+                            .ok_or_else(|| {
+                                anyhow!("WrapToModelHeader forward_chunk returned no logits")
+                            })
                         })?;
                         if greedy {
                             next_ready_id = Some(sample_token_filtered(
@@ -2484,7 +2565,11 @@ impl BarbatosEngine {
                         if self.kv.telemetry().free_gpu_pages < needed_pages {
                             tokio::task::block_in_place(|| {
                                 let mut gpu = self.gpu.lock();
-                                self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                                self.evict_warm_sessions_for_pages(
+                                    &mut gpu,
+                                    needed_pages,
+                                    Some(slot_id),
+                                );
                             });
                         }
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
@@ -2504,7 +2589,9 @@ impl BarbatosEngine {
                                 true,
                                 true,
                             )?
-                            .ok_or_else(|| anyhow!("ForceOpenAnswer forward_chunk returned no logits"))
+                            .ok_or_else(|| {
+                                anyhow!("ForceOpenAnswer forward_chunk returned no logits")
+                            })
                         })?;
                         if greedy {
                             next_ready_id = Some(sample_token_filtered(
@@ -2571,7 +2658,8 @@ impl BarbatosEngine {
                                 // Already emitting outer tool calls in this turn: keep parallel calls outer.
                                 TirDispatchDecision::PassThroughToOuter {
                                     call,
-                                    reason: "parallel outer tool call in active tool turn".to_string(),
+                                    reason: "parallel outer tool call in active tool turn"
+                                        .to_string(),
                                 }
                             } else {
                                 tir_fsm.decide(&call)
@@ -2588,16 +2676,16 @@ impl BarbatosEngine {
                                     } else {
                                         reason_guard.note_tool_call();
                                         outer_tool_call_seq += 1;
-                                        let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
-                                            &call,
-                                            outer_tool_call_seq,
-                                        )));
+                                        let _ = tx.send(EngineEvent::ToolCall(
+                                            format_openai_tool_call(&call, outer_tool_call_seq),
+                                        ));
                                         has_outer_tool_calls = true;
                                     }
                                 }
                                 other => {
                                     if tir_accepted >= max_batch {
-                                        let (tool_name, _) = barbatos_tir::batch::decision_name_and_summary(&other);
+                                        let (tool_name, _) =
+                                            barbatos_tir::batch::decision_name_and_summary(&other);
                                         kernel_batch.push(TirDispatchDecision::RefusedTier1 {
                                             tool_name,
                                             reason: format!(
@@ -2605,7 +2693,8 @@ impl BarbatosEngine {
                                             ),
                                         });
                                     } else if tir_accepted >= remaining_budget {
-                                        let (tool_name, _) = barbatos_tir::batch::decision_name_and_summary(&other);
+                                        let (tool_name, _) =
+                                            barbatos_tir::batch::decision_name_and_summary(&other);
                                         kernel_batch.push(TirDispatchDecision::RefusedTier1 {
                                             tool_name,
                                             reason: format!(
@@ -2663,8 +2752,13 @@ impl BarbatosEngine {
                                     let t0 = Instant::now();
                                     let res = tier0.execute(&tool_name, &arguments).await;
                                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker =
-                                        format_hop_marker(&tool_name, &summary, &res.output, ms, true);
+                                    let marker = format_hop_marker(
+                                        &tool_name,
+                                        &summary,
+                                        &res.output,
+                                        ms,
+                                        true,
+                                    );
                                     let _ = tx.send(EngineEvent::ReasoningDelta(marker));
                                     inject_text.push_str(&format_inkling2_tool_result(
                                         &tool_name,
@@ -2692,7 +2786,10 @@ impl BarbatosEngine {
                                             Err(e) => (format!("ERROR: tir_worker: {e}"), true),
                                         }
                                     } else {
-                                        ("ERROR: tir_worker socket not configured".to_string(), true)
+                                        (
+                                            "ERROR: tir_worker socket not configured".to_string(),
+                                            true,
+                                        )
                                     };
                                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                                     let marker =
@@ -2914,7 +3011,9 @@ impl BarbatosEngine {
                                         let snap_seq_len = snap.seq_len;
                                         tokio::task::block_in_place(|| -> Result<()> {
                                             let mut gpu = self.gpu.lock();
-                                            if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
+                                            if snap_micro < gpu.micro_pool.len()
+                                                && snap_micro != micro_idx
+                                            {
                                                 let GpuRuntime {
                                                     ref exec,
                                                     ref mut micro_pool,
@@ -2924,7 +3023,8 @@ impl BarbatosEngine {
                                                     let (a, b) = micro_pool.split_at_mut(micro_idx);
                                                     (&a[snap_micro], &mut b[0])
                                                 } else {
-                                                    let (a, b) = micro_pool.split_at_mut(snap_micro);
+                                                    let (a, b) =
+                                                        micro_pool.split_at_mut(snap_micro);
                                                     (&b[0], &mut a[micro_idx])
                                                 };
                                                 src.copy_into(dst, &exec.stream)?;
@@ -2936,15 +3036,15 @@ impl BarbatosEngine {
                                             Ok(())
                                         })?;
                                         seq_tokens.truncate(snap_seq_len);
-                                        let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
+                                        let _ =
+                                            tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
                                         inject_text = format!("{tombstone_block}\n");
                                         rolled_back = true;
                                     }
                                 }
                             }
                             KvAction::Fold {
-                                telemetry_marker,
-                                ..
+                                telemetry_marker, ..
                             } => {
                                 let pages = self.kv.slot_pages(slot_id).unwrap_or_default();
                                 if pages.len() > 4 {
@@ -2983,9 +3083,10 @@ impl BarbatosEngine {
                                 let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                                 seq_tokens.extend_from_slice(&inj_ids);
                                 let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                                let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
-                                    let mut gpu = self.gpu.lock();
-                                    self.forward_chunk_synced(
+                                let logits =
+                                    tokio::task::block_in_place(|| -> Result<Vec<f32>> {
+                                        let mut gpu = self.gpu.lock();
+                                        self.forward_chunk_synced(
                                         &mut gpu,
                                         &inj_ids,
                                         pos0,
@@ -3000,7 +3101,7 @@ impl BarbatosEngine {
                                     .ok_or_else(|| {
                                         anyhow!("TIR injection forward_chunk returned no logits")
                                     })
-                                })?;
+                                    })?;
                                 if greedy {
                                     next_ready_id = Some(sample_token_filtered(
                                         &logits, 0.0, eff_top_k, eff_top_p, eff_min_p,
@@ -3024,15 +3125,13 @@ impl BarbatosEngine {
 
             // Check reasoning cycle / budget guard when safely aligned at a non-speculative boundary.
             if stream_parser.in_thought() && Some(next_id) != thought_tok {
-                let guard_act =
-                    reason_guard.on_reasoning_token(next_id, !from_pending && pending_verified.is_empty());
+                let guard_act = reason_guard
+                    .on_reasoning_token(next_id, !from_pending && pending_verified.is_empty());
                 if !matches!(guard_act, ReasoningGuardAction::None) {
                     let (inj_text, log_label, detail) = match guard_act {
-                        ReasoningGuardAction::WrapToModelHeader { reason, detail } => (
-                            "<|end_message|><|message_model|>",
-                            reason,
-                            detail,
-                        ),
+                        ReasoningGuardAction::WrapToModelHeader { reason, detail } => {
+                            ("<|end_message|><|message_model|>", reason, detail)
+                        }
                         ReasoningGuardAction::ForceOpenAnswer {
                             include_end_msg,
                             reason,
@@ -3080,7 +3179,11 @@ impl BarbatosEngine {
                     if self.kv.telemetry().free_gpu_pages < needed_pages {
                         tokio::task::block_in_place(|| {
                             let mut gpu = self.gpu.lock();
-                            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                            self.evict_warm_sessions_for_pages(
+                                &mut gpu,
+                                needed_pages,
+                                Some(slot_id),
+                            );
                         });
                     }
                     let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
@@ -3180,7 +3283,14 @@ impl BarbatosEngine {
                         } = *gpu;
                         if let Some(df) = dflash2.as_mut() {
                             if df.can_draft(micro_idx, pos) {
-                                df.draft_block(micro_idx, next_id, pos, rem.min(DF2_MAX_DRAFTS), &exec.weights, &exec.stream)
+                                df.draft_block(
+                                    micro_idx,
+                                    next_id,
+                                    pos,
+                                    rem.min(DF2_MAX_DRAFTS),
+                                    &exec.weights,
+                                    &exec.stream,
+                                )
                             } else {
                                 Ok(Vec::new())
                             }
@@ -3204,18 +3314,22 @@ impl BarbatosEngine {
                         tokio::task::block_in_place(|| -> Result<(usize, usize, u32)> {
                             let mut gpu = self.gpu.lock();
                             let needed_pages = window.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
-                            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                            self.evict_warm_sessions_for_pages(
+                                &mut gpu,
+                                needed_pages,
+                                Some(slot_id),
+                            );
 
                             let (reserved, pids, pencs) =
                                 self.kv.begin_spec_verify(slot_id, window.len())?;
-                            let mut reserve_guard = SpecReserveGuard::new(Arc::clone(&self.kv), reserved);
+                            let mut reserve_guard =
+                                SpecReserveGuard::new(Arc::clone(&self.kv), reserved);
 
                             gpu.spec_stats.dflash2_blocks += 1;
                             gpu.spec_stats.dflash2_proposed_tokens += draft.len() as u64;
                             let r2 = pids.clone();
-                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
-                                .as_ref()
-                                .map(|v| v.iter().collect());
+                            let ov_refs: Option<Vec<&DeviceBuf>> =
+                                overlay_table.as_ref().map(|v| v.iter().collect());
 
                             let verified = {
                                 let GpuRuntime {
@@ -3275,7 +3389,14 @@ impl BarbatosEngine {
                                 ..
                             } = *gpu;
                             if let Some(df) = dflash2.as_mut() {
-                                df.commit_taps(micro_idx, exec.pos_dev(), 0, 1 + accepted, pos, &exec.stream)?;
+                                df.commit_taps(
+                                    micro_idx,
+                                    exec.pos_dev(),
+                                    0,
+                                    1 + accepted,
+                                    pos,
+                                    &exec.stream,
+                                )?;
                                 exec.stream.sync()?;
                             }
                             Ok((accepted, matched_total, verified[matched_total]))
@@ -3308,9 +3429,8 @@ impl BarbatosEngine {
                             ..
                         } = *gpu;
                         self.sync_kv_cow_copies(arena, &exec.stream)?;
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
-                            .as_ref()
-                            .map(|v| v.iter().collect());
+                        let ov_refs: Option<Vec<&DeviceBuf>> =
+                            overlay_table.as_ref().map(|v| v.iter().collect());
                         exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
                         exec.decode_step_sampled_graph(
                             next_id,
@@ -3390,7 +3510,9 @@ impl BarbatosEngine {
                     true
                 } else if is_bg {
                     // Background turn may only evict another background warm session.
-                    if let Some(bg_idx) = gpu.warm_sessions.iter().position(|(_, s)| s.is_background) {
+                    if let Some(bg_idx) =
+                        gpu.warm_sessions.iter().position(|(_, s)| s.is_background)
+                    {
                         let (_, old) = gpu.warm_sessions.remove(bg_idx).unwrap();
                         if old.slot_id != slot_id {
                             let _ = self.kv.free_slot(old.slot_id);
@@ -3633,7 +3755,10 @@ impl BarbatosEngine {
                 ref mut micro_pool,
                 ..
             } = *gpu;
-            if snap_micro < micro_pool.len() && micro_idx < micro_pool.len() && snap_micro != micro_idx {
+            if snap_micro < micro_pool.len()
+                && micro_idx < micro_pool.len()
+                && snap_micro != micro_idx
+            {
                 let (src, dst) = if micro_idx < snap_micro {
                     let (a, b) = micro_pool.split_at_mut(snap_micro);
                     (&a[micro_idx], &mut b[0])

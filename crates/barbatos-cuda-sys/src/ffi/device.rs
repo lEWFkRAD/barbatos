@@ -1,16 +1,12 @@
 //! Device management, streams, memory, CUDA graphs, events, sampling, and penalties FFI.
 
-use std::ffi::{c_char, c_void};
 use crate::wrappers::RawGpuInfo;
+use std::ffi::{c_char, c_void};
 
 extern "C" {
     pub fn barbatos_cuda_device_count() -> i32;
     pub fn barbatos_cuda_init(device_id: i32, out_info: *mut RawGpuInfo) -> i32;
-    pub fn barbatos_cuda_mem_info(
-        device_id: i32,
-        out_free: *mut u64,
-        out_total: *mut u64,
-    ) -> i32;
+    pub fn barbatos_cuda_mem_info(device_id: i32, out_free: *mut u64, out_total: *mut u64) -> i32;
     pub fn barbatos_cuda_stream_create(out_stream: *mut *mut c_void) -> i32;
     pub fn barbatos_cuda_stream_destroy(stream: *mut c_void) -> i32;
     pub fn barbatos_cuda_stream_sync(stream: *mut c_void) -> i32;
@@ -61,7 +57,11 @@ extern "C" {
     pub fn barbatos_vmm_granularity(device_id: i32, out_granularity: *mut usize) -> i32;
     pub fn barbatos_vmm_reserve(aligned_bytes: usize, alignment: usize, out_va: *mut u64) -> i32;
     pub fn barbatos_vmm_free_va(va: u64, aligned_bytes: usize) -> i32;
-    pub fn barbatos_vmm_alloc_chunk(device_id: i32, chunk_bytes: usize, out_handle: *mut u64) -> i32;
+    pub fn barbatos_vmm_alloc_chunk(
+        device_id: i32,
+        chunk_bytes: usize,
+        out_handle: *mut u64,
+    ) -> i32;
     pub fn barbatos_vmm_release_chunk(handle: u64) -> i32;
     pub fn barbatos_vmm_map(
         va: u64,

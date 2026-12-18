@@ -10,7 +10,6 @@ use super::slot::Qwen4LoopFingerprint;
 use super::spec_trait::{Qwen4Drafter, SpecMethod};
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 
-
 /// Whether the zero-stampede dedicated batch-driver thread + async worker delta overlap
 /// is enabled (default ON; set `BARBATOS_QWEN4_ASYNC_OVERLAP=0` to revert to legacy
 /// caller-elected leader-follower scheduling and synchronous delta delivery).
@@ -268,7 +267,6 @@ impl Qwen4BatchQueue {
     }
 }
 
-
 impl Qwen4PeerRuntime {
     /// Return `(continuous_batch_steps, continuous_batch_tokens)` executed across multi-lane Qwen4 batches (`B >= 2`).
     pub fn continuous_batch_stats(&self) -> (u64, u64) {
@@ -281,7 +279,8 @@ impl Qwen4PeerRuntime {
     /// Return `(piggyback_steps, piggyback_prefill_tokens)` executed via mixed prefill+decode steps.
     pub fn piggyback_stats(&self) -> (u64, u64) {
         (
-            self.piggyback_steps.load(std::sync::atomic::Ordering::Relaxed),
+            self.piggyback_steps
+                .load(std::sync::atomic::Ordering::Relaxed),
             self.piggyback_prefill_tokens
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
@@ -665,10 +664,8 @@ impl Qwen4PeerRuntime {
                 .unwrap_or(st.prefill_queue.len());
             st.prefill_queue.insert(pos, req);
         }
-        self.queued_prefill_len.store(
-            st.prefill_queue.len(),
-            std::sync::atomic::Ordering::Release,
-        );
+        self.queued_prefill_len
+            .store(st.prefill_queue.len(), std::sync::atomic::Ordering::Release);
         if st.driver_active {
             if st.driver_idle || st.driver_coalescing {
                 self.batch_cv.notify_one();
@@ -736,7 +733,9 @@ impl Qwen4PeerRuntime {
             // allow up to 1-2ms safety ceiling when sibling prompts are finishing prefill or
             // >=4 lanes are active so Linux CFS wake jitter never splits a full batch, while
             // tracking `wake_target` so the dedicated driver wakes on the EXACT last arrival!
-            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Acquire);
+            let dec_now = self
+                .decoding_turns
+                .load(std::sync::atomic::Ordering::Acquire);
             let pref_now = self
                 .prefilling_turns
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -761,7 +760,9 @@ impl Qwen4PeerRuntime {
             if st.queue.len() < target_now {
                 let deadline = std::time::Instant::now() + wait_cap;
                 loop {
-                    let dec_cur = self.decoding_turns.load(std::sync::atomic::Ordering::Acquire);
+                    let dec_cur = self
+                        .decoding_turns
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let target = if dec_cur == 0 && !st.prefill_queue.is_empty() {
                         0
                     } else {
@@ -877,21 +878,15 @@ impl Qwen4PeerRuntime {
                 let slot_ref = unsafe { &mut *pr.slot_ptr };
                 let toks_slice =
                     unsafe { std::slice::from_raw_parts(pr.tokens_ptr, pr.tokens_len) };
-                let r = exec.forward_chunk_with_taps_and_overlay(
-                    slot_ref,
-                    toks_slice,
-                    false,
-                    false,
-                    None,
-                );
+                let r = exec
+                    .forward_chunk_with_taps_and_overlay(slot_ref, toks_slice, false, false, None);
                 if r.is_ok() {
                     let _ = exec.stream.sync();
                 }
                 exec.loop_cfg.passes = orig_passes;
                 r
             };
-            pr.reply
-                .complete(prefill_res.map_err(|e| format!("{e:#}")));
+            pr.reply.complete(prefill_res.map_err(|e| format!("{e:#}")));
             0
         } else if let Some(pr) = prefill_guard.0.take() {
             // Case A: PIGGYBACK MIXED PREFILL + DECODE in ONE shared forward pass!
@@ -934,8 +929,7 @@ impl Qwen4PeerRuntime {
                 let slot_refs: &mut [&mut Qwen4SlotStateGpu] = unsafe {
                     std::slice::from_raw_parts_mut(slot_refs_uninit.as_mut_ptr() as *mut _, b_len)
                 };
-                let has_dflash2 =
-                    exec.spec_method == SpecMethod::Dflash2 && exec.dflash2.is_some();
+                let has_dflash2 = exec.spec_method == SpecMethod::Dflash2 && exec.dflash2.is_some();
                 let all_can_draft = if let Some(ref df2_ref) = exec.dflash2 {
                     slot_refs.iter().all(|s| {
                         s.slot_uid != prefill_slot.slot_uid && df2_ref.can_draft(&s.spec, s.pos)
@@ -998,10 +992,10 @@ impl Qwen4PeerRuntime {
                     for req in batch_guard.0.drain(..) {
                         let res = match out_iter.next() {
                             Some(tok) => Ok(Qwen4BatchReply::SingleTok(tok)),
-                            None => Err(
-                                "qwen4 mixed executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
+                            None => {
+                                Err("qwen4 mixed executor returned fewer results than requests"
+                                    .to_string())
+                            }
                         };
                         req.reply.complete(res);
                     }
@@ -1023,10 +1017,10 @@ impl Qwen4PeerRuntime {
                     for req in batch_guard.0.drain(..) {
                         let res = match out_iter.next() {
                             Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
-                            None => Err(
-                                "qwen4 mixed executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
+                            None => {
+                                Err("qwen4 mixed executor returned fewer results than requests"
+                                    .to_string())
+                            }
                         };
                         req.reply.complete(res);
                     }
@@ -1102,7 +1096,10 @@ impl Qwen4PeerRuntime {
                     None;
 
                 let r = if b_len >= 2
-                    && b_len <= exec.df2_max_batch.min(crate::qwen4::qwen4_batch_spec_max_b())
+                    && b_len
+                        <= exec
+                            .df2_max_batch
+                            .min(crate::qwen4::qwen4_batch_spec_max_b())
                     && allow_batch_spec
                     && min_drafts >= 1
                     && exec.spec_method == SpecMethod::Dflash2
@@ -1119,9 +1116,8 @@ impl Qwen4PeerRuntime {
                         let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP] =
                             [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                         for (bi, r) in batch_guard.0.iter().enumerate() {
-                            histories[bi] = unsafe {
-                                std::slice::from_raw_parts(r.history_ptr, r.history_len)
-                            };
+                            histories[bi] =
+                                unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) };
                         }
                         let out = exec.speculative_batch_step_sampled(
                             slot_refs,
@@ -1148,8 +1144,13 @@ impl Qwen4PeerRuntime {
                     && batch_guard.0[0].max_drafts >= 1
                     && exec.has_active_drafter()
                     && (!batch_guard.0[0].is_background
-                        || (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
-                            && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed)
+                        || (self
+                            .decoding_turns
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            <= 1
+                            && self
+                                .prefilling_turns
+                                .load(std::sync::atomic::Ordering::Relaxed)
                                 == 0))
                 {
                     let max_d = batch_guard.0[0]
@@ -1237,7 +1238,8 @@ impl Qwen4PeerRuntime {
             match step_res {
                 Ok(BatchExecOut::SingleToks(out_toks)) => {
                     for (bi, req) in batch_guard.0.drain(..).enumerate() {
-                        req.reply.complete(Ok(Qwen4BatchReply::SingleTok(out_toks[bi])));
+                        req.reply
+                            .complete(Ok(Qwen4BatchReply::SingleTok(out_toks[bi])));
                     }
                     if b_len >= 2 {
                         self.batch_steps
@@ -1252,10 +1254,10 @@ impl Qwen4PeerRuntime {
                     for req in batch_guard.0.drain(..) {
                         let res = match out_iter.next() {
                             Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
-                            None => Err(
-                                "qwen4 batch executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
+                            None => {
+                                Err("qwen4 batch executor returned fewer results than requests"
+                                    .to_string())
+                            }
                         };
                         req.reply.complete(res);
                     }
@@ -1326,9 +1328,7 @@ impl Qwen4PeerRuntime {
         } else {
             conv_tokens
         };
-        let cost = (effective_tokens as u64)
-            .saturating_mul(1000)
-            / age_secs.saturating_add(30);
+        let cost = (effective_tokens as u64).saturating_mul(1000) / age_secs.saturating_add(30);
         (1, cost)
     }
 
@@ -1514,7 +1514,13 @@ impl Qwen4PeerRuntime {
                     } else {
                         3600
                     };
-                    idle_candidates.push((i, g.is_background, conv_tokens, age_secs, slot_local_hit));
+                    idle_candidates.push((
+                        i,
+                        g.is_background,
+                        conv_tokens,
+                        age_secs,
+                        slot_local_hit,
+                    ));
 
                     if let Some(sid) = session_id {
                         if g.session_id.as_deref() == Some(sid) {
@@ -1544,8 +1550,8 @@ impl Qwen4PeerRuntime {
                             && eff_prefix_hit_pos > 0
                             && cs.pos >= eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
                             && prompt_ids.len() >= eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
-                            && prompt_ids
-                                [eff_prefix_hit_pos..eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                            && prompt_ids[eff_prefix_hit_pos
+                                ..eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
                                 == cs.tokens[eff_prefix_hit_pos
                                     ..eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
                         {
@@ -1553,7 +1559,10 @@ impl Qwen4PeerRuntime {
                                 + SAME_CONV_MIN_EXTRA_TOKENS
                                 + prompt_ids[eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..]
                                     .iter()
-                                    .zip(&cs.tokens[eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..])
+                                    .zip(
+                                        &cs.tokens
+                                            [eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..],
+                                    )
                                     .take_while(|(a, b)| a == b)
                                     .count();
                             if best_same_conv_fallback
@@ -1571,7 +1580,10 @@ impl Qwen4PeerRuntime {
                                      dst: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
                                      dst_local_hit: usize,
                                      pending: &mut Option<PendingSeed<'a>>|
-             -> Option<(usize, parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>)> {
+             -> Option<(
+                usize,
+                parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
+            )> {
                 match choose_external_seed(idx, dst_local_hit, pool_seed_pos, best_sibling_seed) {
                     ExternalSeedChoice::Pool => {
                         *pending = Some(PendingSeed::Pool {
@@ -1615,8 +1627,7 @@ impl Qwen4PeerRuntime {
             if pending_seed.is_none() {
                 if let Some((idx, _, hit_pos)) = best_same_conv_fallback {
                     if let Some(dst) = self.slots[idx].try_lock() {
-                        if let Some(ready) =
-                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        if let Some(ready) = resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
                         {
                             return ready;
                         }
@@ -1626,8 +1637,7 @@ impl Qwen4PeerRuntime {
             if pending_seed.is_none() {
                 if let Some((idx, hit_pos, _)) = best_session_match {
                     if let Some(dst) = self.slots[idx].try_lock() {
-                        if let Some(ready) =
-                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        if let Some(ready) = resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
                         {
                             return ready;
                         }
@@ -1651,15 +1661,15 @@ impl Qwen4PeerRuntime {
                         .iter()
                         .filter(|c| !bg_only || c.1)
                         .min_by_key(|&&(idx, _, conv_tokens, age_secs, local_hit_pos)| {
-                            let has_seed_elsewhere =
-                                (pool_seed_pos >= local_hit_pos && pool_seed_pos > 0)
-                                    || best_sibling_seed
-                                        .map(|(si, sp, _)| {
-                                            sp > local_hit_pos
-                                                || (si != idx && sp > 0)
-                                                || (prefix_seed_count > 1 && local_hit_pos > 0)
-                                        })
-                                        .unwrap_or(false);
+                            let has_seed_elsewhere = (pool_seed_pos >= local_hit_pos
+                                && pool_seed_pos > 0)
+                                || best_sibling_seed
+                                    .map(|(si, sp, _)| {
+                                        sp > local_hit_pos
+                                            || (si != idx && sp > 0)
+                                            || (prefix_seed_count > 1 && local_hit_pos > 0)
+                                    })
+                                    .unwrap_or(false);
                             Self::eviction_victim_score(
                                 conv_tokens,
                                 age_secs,
@@ -1671,8 +1681,7 @@ impl Qwen4PeerRuntime {
                 };
                 if let Some((idx, hit_pos)) = pick_best(true).or_else(|| pick_best(false)) {
                     if let Some(dst) = self.slots[idx].try_lock() {
-                        if let Some(ready) =
-                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        if let Some(ready) = resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
                         {
                             return ready;
                         }
@@ -1703,11 +1712,7 @@ impl Qwen4PeerRuntime {
             }
         };
         match pending_seed {
-            Some(PendingSeed::Pool {
-                idx,
-                mut dst,
-                cp,
-            }) => {
+            Some(PendingSeed::Pool { idx, mut dst, cp }) => {
                 let exec = self.exec.lock();
                 match dst.seed_from_prefix_checkpoint(&cp, &exec.stream) {
                     Ok(true) => {
@@ -1817,9 +1822,7 @@ impl Qwen4PeerRuntime {
                                 ps.pos > 0
                                     && ps.tokens.len() == ps.pos
                                     && !self.prefix_pool.contains_exact_and_touch(
-                                        &ps.tokens,
-                                        ps.loop_fp,
-                                        g.kv_quant,
+                                        &ps.tokens, ps.loop_fp, g.kv_quant,
                                     )
                             });
                         if !unpooled_sys_snap {
@@ -2204,8 +2207,14 @@ mod tests {
     #[test]
     fn adaptive_batch_draft_cap_respects_df2_max_batch_and_override() {
         // B=1 always gets full single-lane QDF2_MAX_DRAFTS regardless of df2_max_batch.
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 3, None), crate::QDF2_MAX_DRAFTS);
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 5, Some(1)), crate::QDF2_MAX_DRAFTS);
+        assert_eq!(
+            Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 3, None),
+            crate::QDF2_MAX_DRAFTS
+        );
+        assert_eq!(
+            Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 5, Some(1)),
+            crate::QDF2_MAX_DRAFTS
+        );
 
         // Default Blackwell df2_max_batch=6 matches active batch_draft_limit(b, max_b); B>=7 -> 0.
         let active_max_b = crate::qwen4::qwen4_batch_spec_max_b();
@@ -2215,7 +2224,10 @@ mod tests {
                 crate::qwen4::batch_draft_limit(b, active_max_b)
             );
         }
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap_for(7, 12, None, 6), 0);
+        assert_eq!(
+            Qwen4PeerRuntime::adaptive_batch_draft_cap_for(7, 12, None, 6),
+            0
+        );
 
         // Lower df2_max_batch=4 disables speculation at B=5..6.
         for b in 2..=4 {
@@ -2306,7 +2318,15 @@ mod tests {
         for max_b in [6, 12, 16, 24] {
             for b in 0..=32 {
                 for configured in 1..=32 {
-                    for requested in [None, Some(0), Some(1), Some(3), Some(5), Some(7), Some(usize::MAX)] {
+                    for requested in [
+                        None,
+                        Some(0),
+                        Some(1),
+                        Some(3),
+                        Some(5),
+                        Some(7),
+                        Some(usize::MAX),
+                    ] {
                         let n = Qwen4PeerRuntime::adaptive_batch_draft_cap_for(
                             b, configured, requested, max_b,
                         );
@@ -2329,7 +2349,9 @@ mod tests {
                         assert!(b * (1 + n) <= crate::qwen4::scratch::staged_rows(max_b));
                         assert!(b * n <= verify_snap_capacity(max_b));
                         for gpu_lanes in 1..=b {
-                            assert!(crate::qwen4_dflash2::draft_fits_one_launch(gpu_lanes, n, max_b));
+                            assert!(crate::qwen4_dflash2::draft_fits_one_launch(
+                                gpu_lanes, n, max_b
+                            ));
                         }
                     }
                 }
@@ -2343,27 +2365,59 @@ mod tests {
             && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1");
         let extended = wide && std::env::var("BARBATOS_QWEN4_SPEC16").as_deref() == Ok("1");
         let spec24 = extended && std::env::var("BARBATOS_QWEN4_SPEC24").as_deref() == Ok("1");
-        let max_b = if spec24 { 24 } else if extended { 16 } else if wide { 12 } else { 6 };
+        let max_b = if spec24 {
+            24
+        } else if extended {
+            16
+        } else if wide {
+            12
+        } else {
+            6
+        };
         assert_eq!(crate::qwen4::qwen4_batch_spec_max_b(), max_b);
         for b in [7, 8] {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 8, Some(3)), if wide { 2 } else { 0 });
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 8, Some(3)),
+                if wide { 2 } else { 0 }
+            );
             assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None), 0);
-            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 2, max_b), wide);
+            assert_eq!(
+                crate::qwen4_dflash2::draft_fits_one_launch(b, 2, max_b),
+                wide
+            );
         }
         for b in 9..=12 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 12, Some(3)), usize::from(wide));
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 12, Some(3)),
+                usize::from(wide)
+            );
             assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 8, None), 0);
-            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b), wide);
+            assert_eq!(
+                crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b),
+                wide
+            );
         }
         for b in 13..=16 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 16, Some(3)), usize::from(extended));
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 16, Some(3)),
+                usize::from(extended)
+            );
             assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 12, None), 0);
-            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b), extended);
+            assert_eq!(
+                crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b),
+                extended
+            );
         }
         for b in 17..=24 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 24, Some(3)), usize::from(spec24));
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 24, Some(3)),
+                usize::from(spec24)
+            );
             assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 16, None), 0);
-            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b), spec24);
+            assert_eq!(
+                crate::qwen4_dflash2::draft_fits_one_launch(b, 1, max_b),
+                spec24
+            );
         }
         assert!(!crate::qwen4_dflash2::draft_fits_one_launch(17, 1, 16));
         assert!(crate::qwen4_dflash2::draft_fits_one_launch(17, 1, 24));
@@ -2443,47 +2497,107 @@ mod tests {
         use crate::qwen4::speculative::mixed_spec_draft_count;
 
         // Opt-in flag OFF always falls back to K=1 mixed path.
-        assert_eq!(mixed_spec_draft_count(false, 4, 256, 16, 16, 2048, 3, None, true, true), 0);
+        assert_eq!(
+            mixed_spec_draft_count(false, 4, 256, 16, 16, 2048, 3, None, true, true),
+            0
+        );
         // Precondition failures cleanly fall back to 0.
-        assert_eq!(mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 3, None, false, true), 0);
-        assert_eq!(mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 3, None, true, false), 0);
-        assert_eq!(mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 0, None, true, true), 0);
-        assert_eq!(mixed_spec_draft_count(true, 0, 256, 16, 16, 2048, 3, None, true, true), 0);
-        assert_eq!(mixed_spec_draft_count(true, 4, 0, 16, 16, 2048, 3, None, true, true), 0);
-        assert_eq!(mixed_spec_draft_count(true, 17, 256, 16, 16, 2048, 3, None, true, true), 0);
-        assert_eq!(mixed_spec_draft_count(true, 13, 256, 12, 16, 2048, 3, None, true, true), 0);
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 3, None, false, true),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 3, None, true, false),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 256, 16, 16, 2048, 0, None, true, true),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 0, 256, 16, 16, 2048, 3, None, true, true),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 0, 16, 16, 2048, 3, None, true, true),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 17, 256, 16, 16, 2048, 3, None, true, true),
+            0
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 13, 256, 12, 16, 2048, 3, None, true, true),
+            0
+        );
 
         // Eligible B=1..=24 tiers match policy caps.
         assert_eq!(
             mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 7, None, true, true),
             crate::qwen4::qwen4_batch_spec_max_k() - 1
         );
-        assert_eq!(mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 2, None, true, true), 2);
+        assert_eq!(
+            mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 2, None, true, true),
+            2
+        );
         for b in 2..=6 {
-            assert_eq!(mixed_spec_draft_count(true, b, 512, 6, 6, 2048, 3, None, true, true), 3);
+            assert_eq!(
+                mixed_spec_draft_count(true, b, 512, 6, 6, 2048, 3, None, true, true),
+                3
+            );
         }
         for b in 7..=8 {
-            assert_eq!(mixed_spec_draft_count(true, b, 512, 12, 12, 2048, 3, None, true, true), 2);
+            assert_eq!(
+                mixed_spec_draft_count(true, b, 512, 12, 12, 2048, 3, None, true, true),
+                2
+            );
         }
         for b in 9..=12 {
-            assert_eq!(mixed_spec_draft_count(true, b, 512, 12, 12, 2048, 3, None, true, true), 1);
+            assert_eq!(
+                mixed_spec_draft_count(true, b, 512, 12, 12, 2048, 3, None, true, true),
+                1
+            );
         }
         for b in 13..=16 {
-            assert_eq!(mixed_spec_draft_count(true, b, 512, 16, 16, 2048, 3, None, true, true), 1);
+            assert_eq!(
+                mixed_spec_draft_count(true, b, 512, 16, 16, 2048, 3, None, true, true),
+                1
+            );
         }
         for b in 17..=24 {
-            assert_eq!(mixed_spec_draft_count(true, b, 512, 24, 24, 2048, 3, None, true, true), 1);
+            assert_eq!(
+                mixed_spec_draft_count(true, b, 512, 24, 24, 2048, 3, None, true, true),
+                1
+            );
         }
         // Env override further caps drafts.
-        assert_eq!(mixed_spec_draft_count(true, 4, 512, 6, 6, 2048, 3, Some(1), true, true), 1);
-        assert_eq!(mixed_spec_draft_count(true, 4, 512, 6, 6, 2048, 3, Some(0), true, true), 0);
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 512, 6, 6, 2048, 3, Some(1), true, true),
+            1
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 512, 6, 6, 2048, 3, Some(0), true, true),
+            0
+        );
 
         // Row ceiling gracefully steps down drafts, then falls back to 0 when P + B*2 > max_exec_rows.
         // B=4, max_exec_rows=2048: n=3 -> 16 rows, n=2 -> 12 rows, n=1 -> 8 rows.
-        assert_eq!(mixed_spec_draft_count(true, 4, 2032, 6, 6, 2048, 3, None, true, true), 3);
-        assert_eq!(mixed_spec_draft_count(true, 4, 2036, 6, 6, 2048, 3, None, true, true), 2);
-        assert_eq!(mixed_spec_draft_count(true, 4, 2040, 6, 6, 2048, 3, None, true, true), 1);
-        assert_eq!(mixed_spec_draft_count(true, 4, 2041, 6, 6, 2048, 3, None, true, true), 0);
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 2032, 6, 6, 2048, 3, None, true, true),
+            3
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 2036, 6, 6, 2048, 3, None, true, true),
+            2
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 2040, 6, 6, 2048, 3, None, true, true),
+            1
+        );
+        assert_eq!(
+            mixed_spec_draft_count(true, 4, 2041, 6, 6, 2048, 3, None, true, true),
+            0
+        );
     }
 
     #[test]
@@ -2622,8 +2736,8 @@ mod tests {
                     let mut last_b = 0usize;
                     loop {
                         if last_b >= 2 && !shut_d.load(Acquire) {
-                            let spin_deadline = std::time::Instant::now()
-                                + std::time::Duration::from_micros(80);
+                            let spin_deadline =
+                                std::time::Instant::now() + std::time::Duration::from_micros(80);
                             loop {
                                 if shut_d.load(Acquire) {
                                     break;
@@ -2691,16 +2805,17 @@ mod tests {
                         let step_idx = steps_d.fetch_add(1, Relaxed) + 1;
                         let b_len = batch.len();
                         let should_panic = panic_on_step.load(Acquire) == step_idx;
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let mut guard = MockReplyGuard(batch);
-                            if should_panic {
-                                panic!("simulated driver step panic at step {step_idx}");
-                            }
-                            for req in guard.0.drain(..) {
-                                let out = req.token.wrapping_mul(31).wrapping_add(req.lane_id);
-                                req.reply.complete(Ok(out));
-                            }
-                        }));
+                        let res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                let mut guard = MockReplyGuard(batch);
+                                if should_panic {
+                                    panic!("simulated driver step panic at step {step_idx}");
+                                }
+                                for req in guard.0.drain(..) {
+                                    let out = req.token.wrapping_mul(31).wrapping_add(req.lane_id);
+                                    req.reply.complete(Ok(out));
+                                }
+                            }));
                         last_b = if res.is_ok() { b_len } else { 0 };
                     }
                     exited_d.store(true, Release);
@@ -2799,7 +2914,12 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert!(driver.steps_executed.load(std::sync::atomic::Ordering::Relaxed) >= STEPS as usize);
+        assert!(
+            driver
+                .steps_executed
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= STEPS as usize
+        );
     }
 
     #[test]
@@ -2830,7 +2950,9 @@ mod tests {
                 }
                 // Wait for all 64 threads to clear round 1, then verify round 2 succeeds cleanly!
                 b2.wait();
-                let r2 = drv.submit(lane, 42).expect("driver must recover after panic");
+                let r2 = drv
+                    .submit(lane, 42)
+                    .expect("driver must recover after panic");
                 assert_eq!(r2, 42u32.wrapping_mul(31).wrapping_add(lane));
                 drv.decoding_turns
                     .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -2850,10 +2972,8 @@ mod tests {
     #[test]
     fn async_driver_clean_drop_shutdown_joins_without_thread_leak() {
         for round in 0..8 {
-            let driver = MockAsyncBatchDriver::new(
-                64,
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            );
+            let driver =
+                MockAsyncBatchDriver::new(64, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
             let exited = Arc::clone(&driver.driver_exited);
             if round % 2 == 1 {
                 driver
@@ -2882,10 +3002,7 @@ mod tests {
         struct LegacyReq {
             lane_id: u32,
             token: u32,
-            reply: Arc<(
-                std::sync::atomic::AtomicBool,
-                std::sync::Mutex<Option<u32>>,
-            )>,
+            reply: Arc<(std::sync::atomic::AtomicBool, std::sync::Mutex<Option<u32>>)>,
         }
         struct LegacyQueue {
             leader_active: bool,
@@ -2929,8 +3046,11 @@ mod tests {
                             }
                             if !st.leader_active {
                                 st.leader_active = true;
-                                let target = dec.load(std::sync::atomic::Ordering::Relaxed).clamp(1, N_LANES);
-                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                                let target = dec
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    .clamp(1, N_LANES);
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_millis(2);
                                 while st.queue.len() < target {
                                     let now = std::time::Instant::now();
                                     if now >= deadline {
@@ -3037,7 +3157,6 @@ mod tests {
         );
         bg.join().unwrap();
     }
-
 }
 
 #[cfg(test)]
@@ -3067,8 +3186,6 @@ fn select_decode_batch(
         false,
     )
 }
-
-
 
 /// Select the next decode batch from `queue` under the queue lock.
 ///
@@ -3219,7 +3336,13 @@ mod bm_queue_tests {
     use super::*;
     use std::collections::VecDeque;
 
-    fn mk_req(id: usize, is_background: bool, passes: usize, max_drafts: usize, bypasses: u32) -> Qwen4BatchReq {
+    fn mk_req(
+        id: usize,
+        is_background: bool,
+        passes: usize,
+        max_drafts: usize,
+        bypasses: u32,
+    ) -> Qwen4BatchReq {
         Qwen4BatchReq {
             slot_ptr: id as *mut Qwen4SlotStateGpu,
             history_ptr: std::ptr::null(),
@@ -3244,7 +3367,14 @@ mod bm_queue_tests {
         assert_eq!(parse_bg_bypass_limit(Some("-1")), 0);
         assert_eq!(parse_bg_bypass_limit(Some("abc")), 0);
 
-        let rows = [(false, 0), (false, 0), (true, 0), (false, 0), (false, 0), (true, 1)];
+        let rows = [
+            (false, 0),
+            (false, 0),
+            (true, 0),
+            (false, 0),
+            (false, 0),
+            (true, 1),
+        ];
         assert_eq!(due_background_index(rows.into_iter(), 1), Some(5));
         assert_eq!(due_background_index(rows.into_iter(), 99), None);
         let burst = [(false, 90), (true, 3), (true, 7)];
@@ -3253,7 +3383,10 @@ mod bm_queue_tests {
         assert_eq!(due_background_index(std::iter::empty(), 1), None);
         for age in 0..=3 {
             let queue = [(false, 0), (true, age)];
-            assert_eq!(due_background_index(queue.into_iter(), 3), (age == 3).then_some(1));
+            assert_eq!(
+                due_background_index(queue.into_iter(), 3),
+                (age == 3).then_some(1)
+            );
         }
     }
 
@@ -3276,10 +3409,7 @@ mod bm_queue_tests {
         assert_eq!(q[0].bypasses, 5, "limit=0 must not mutate bypasses");
 
         // With matching prefill, all compatible decoders merge regardless of interactive_head.
-        let mut q2 = VecDeque::from([
-            mk_req(10, false, 1, 3, 0),
-            mk_req(20, true, 1, 3, 0),
-        ]);
+        let mut q2 = VecDeque::from([mk_req(10, false, 1, 3, 0), mk_req(20, true, 1, 3, 0)]);
         let b2 = select_decode_batch(&mut q2, |p| p == 1, 8, 6, 0);
         assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20]);
         assert!(q2.is_empty());
@@ -3300,7 +3430,11 @@ mod bm_queue_tests {
         ]);
         let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
         let ids: Vec<u32> = b.iter().map(|r| r.token).collect();
-        assert_eq!(ids, vec![1, 2, 100], "only the single due background request should join interactive batch");
+        assert_eq!(
+            ids,
+            vec![1, 2, 100],
+            "only the single due background request should join interactive batch"
+        );
         // Remaining 3 fresh background requests preserve FIFO order and each aged 0 -> 1.
         let rem: Vec<(u32, u32)> = q.iter().map(|r| (r.token, r.bypasses)).collect();
         assert_eq!(rem, vec![(101, 1), (102, 1), (103, 1)]);
@@ -3343,7 +3477,10 @@ mod bm_queue_tests {
             mk_req(30, true, 1, 3, 0),
         ]);
         let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
-        assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(
+            b.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
         assert!(q.is_empty());
     }
 
@@ -3358,7 +3495,10 @@ mod bm_queue_tests {
         ]);
         // Step 1: speculative lanes batch together [1, 3, 4] with min_drafts=7 (NOT poisoned to 0!).
         let b1 = select_decode_batch_with_isolation(&mut q, |_, _| false, 8, 6, 0, true);
-        assert_eq!(b1.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert_eq!(
+            b1.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].token, 2);
         assert_eq!(q[0].zero_draft_bypasses, 1);
@@ -3371,15 +3511,16 @@ mod bm_queue_tests {
 
         q.push_front(mk_req(6, false, 1, 7, 0));
         let b3 = select_decode_batch_with_isolation(&mut q, |_, _| false, 8, 6, 0, true);
-        assert_eq!(b3.iter().map(|r| r.token).collect::<Vec<_>>(), vec![2], "zero-draft lane must be served after 2 bypasses");
+        assert_eq!(
+            b3.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![2],
+            "zero-draft lane must be served after 2 bypasses"
+        );
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].token, 6);
 
         // On a prefill-piggyback step (K=1 anyway), zero-draft and speculative lanes merge freely!
-        let mut q_pf = VecDeque::from([
-            mk_req(1, false, 1, 7, 0),
-            mk_req(2, false, 1, 0, 0),
-        ]);
+        let mut q_pf = VecDeque::from([mk_req(1, false, 1, 7, 0), mk_req(2, false, 1, 0, 0)]);
         let b_pf = select_decode_batch_with_isolation(&mut q_pf, |p, _| p == 1, 8, 6, 0, true);
         assert_eq!(b_pf.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 2]);
     }
@@ -3504,7 +3645,14 @@ mod bm_queue_tests {
         let before_pos3 = ctrl.acc_probs()[3];
         let before_lat8 = ctrl.latency_ms(1, 8);
         let before_lat4 = ctrl.latency_ms(1, 4);
-        ctrl.observe_step(1, effective_step_drafts(&truncated), &[truncated.n_committed], 9.0, false, None);
+        ctrl.observe_step(
+            1,
+            effective_step_drafts(&truncated),
+            &[truncated.n_committed],
+            9.0,
+            false,
+            None,
+        );
         assert_eq!(ctrl.acc_probs()[3], before_pos3);
         assert_eq!(ctrl.latency_ms(1, 8), before_lat8);
         assert_ne!(ctrl.latency_ms(1, 4), before_lat4);
@@ -3523,13 +3671,25 @@ mod bm_queue_tests {
         let mut pq = VecDeque::from([mk_pf(true, 256), mk_pf(true, 256), mk_pf(true, 256)]);
         let (mut bg_cd, mut int_cd) = (0u32, 0u32);
         // With bg_stride=3: step 0 pops chunk 1, steps 1..=3 run pure DFlash2, step 4 pops chunk 2.
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some());
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some());
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some()
+        );
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none()
+        );
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none()
+        );
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none()
+        );
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some()
+        );
         // Background-only decode pops immediately with zero cooldown.
-        assert!(pop_paced_piggyback_prefill(&mut pq, 1, false, &mut bg_cd, &mut int_cd, 3, 1).is_some());
+        assert!(
+            pop_paced_piggyback_prefill(&mut pq, 1, false, &mut bg_cd, &mut int_cd, 3, 1).is_some()
+        );
         assert!(pq.is_empty());
     }
 
@@ -3546,7 +3706,13 @@ mod bm_queue_tests {
         let order: Vec<&str> = items.into_iter().map(|x| x.0).collect();
         assert_eq!(
             order,
-            vec!["bg_stateless", "bg_new", "stateless_old", "stateless_new", "named_old"]
+            vec![
+                "bg_stateless",
+                "bg_new",
+                "stateless_old",
+                "stateless_new",
+                "named_old"
+            ]
         );
     }
 
@@ -3571,7 +3737,11 @@ mod bm_queue_tests {
             q.push_back(mk_req(id, true, 1, 3, 0));
         }
         let b = select_decode_batch_with_isolation(&mut q, |_, _| false, 64, 16, 3, true);
-        assert_eq!(b.len(), 20, "C=16 interactive + 4 bg must batch together as B=20");
+        assert_eq!(
+            b.len(),
+            20,
+            "C=16 interactive + 4 bg must batch together as B=20"
+        );
         assert!(q.is_empty());
 
         // Low-B (4 interactive + 4 background) MUST still defer background to protect K=4 latency!
@@ -3583,7 +3753,11 @@ mod bm_queue_tests {
             q_low.push_back(mk_req(id, true, 1, 3, 0));
         }
         let b_low = select_decode_batch_with_isolation(&mut q_low, |_, _| false, 64, 16, 3, true);
-        assert_eq!(b_low.len(), 4, "B=4 interactive must still defer background lanes");
+        assert_eq!(
+            b_low.len(),
+            4,
+            "B=4 interactive must still defer background lanes"
+        );
         assert_eq!(q_low.len(), 4);
     }
 
@@ -3597,7 +3771,11 @@ mod bm_queue_tests {
         }
         q.push_back(mk_req(17, false, 1, 0, 0));
         let b = select_decode_batch_with_isolation(&mut q, |_, _| false, 64, 16, 3, true);
-        assert_eq!(b.len(), 17, "B=17 > df2_max_batch must keep zero-draft lane in the same batch");
+        assert_eq!(
+            b.len(),
+            17,
+            "B=17 > df2_max_batch must keep zero-draft lane in the same batch"
+        );
         assert!(q.is_empty());
     }
 

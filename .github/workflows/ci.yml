@@ -29,8 +29,7 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting (advisory)
-        continue-on-error: true
+      - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Cargo check (CPU-safe crates)

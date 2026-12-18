@@ -11,7 +11,9 @@ use super::super::graphs::{
 };
 use super::super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::super::scratch::compute_ple_row_ids;
-use super::super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
+use super::super::slot::{
+    QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP,
+};
 use super::super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS};
 use super::ForwardChunkOpts;
@@ -343,7 +345,9 @@ impl Qwen4Executor {
 
             // Stage decode slot pointer tables (reusing cached Batch layout when unchanged!).
             let cur_uids: Vec<u64> = decode_slots.iter().map(|s| s.slot_uid).collect();
-            let ptrs_dirty = !self.last_batch_ptrs_key.matches_batch(eff_passes, &cur_uids);
+            let ptrs_dirty = !self
+                .last_batch_ptrs_key
+                .matches_batch(eff_passes, &cur_uids);
             if ptrs_dirty {
                 self.last_batch_ptrs_key = super::super::BatchPtrsCacheKey::None;
                 let ple_ptrs_p = unsafe {
@@ -452,12 +456,8 @@ impl Qwen4Executor {
                 b_len,
                 qsa_regime,
             );
-            let shape = GraphShape::new(
-                GraphBank::Piggyback,
-                p_len + b_len,
-                b_len,
-                qsa_regime != 0,
-            );
+            let shape =
+                GraphShape::new(GraphBank::Piggyback, p_len + b_len, b_len, qsa_regime != 0);
             let n_vocab = self.weights.geometry.n_vocab as i32;
             let mut ran_via_graph = false;
             if let Some(graph) = self.mixed_graphs.get(&graph_key) {
@@ -630,5 +630,4 @@ impl Qwen4Executor {
         }
         Ok(out_ids.into_iter().map(|x| x.max(0) as u32).collect())
     }
-
 }

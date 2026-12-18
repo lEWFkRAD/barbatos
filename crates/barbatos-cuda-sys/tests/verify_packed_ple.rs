@@ -85,12 +85,7 @@ fn i32_as_bytes(s: &[i32]) -> &[u8] {
 
 fn lane_desc_as_bytes(s: &[BarbatosPackedLaneDesc]) -> &[u8] {
     assert_eq!(std::mem::size_of::<BarbatosPackedLaneDesc>(), 16);
-    unsafe {
-        std::slice::from_raw_parts(
-            s.as_ptr() as *const u8,
-            std::mem::size_of_val(s),
-        )
-    }
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 
 fn f32_to_f16(x: f32) -> u16 {

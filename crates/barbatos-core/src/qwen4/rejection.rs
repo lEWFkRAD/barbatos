@@ -267,9 +267,7 @@ pub(crate) fn target_distribution_from_logits(
         .filter(|&(_, &lv)| lv >= min_p_thresh)
         .map(|(i, &lv)| (i as u32, lv))
         .collect();
-    cands.sort_by(|&(ia, va), &(ib, vb)| {
-        vb.total_cmp(&va).then_with(|| ia.cmp(&ib))
-    });
+    cands.sort_by(|&(ia, va), &(ib, vb)| vb.total_cmp(&va).then_with(|| ia.cmp(&ib)));
     cands.truncate(eff_k);
     if cands.is_empty() {
         return vec![(best_i as u32, 1.0)];
@@ -339,11 +337,7 @@ pub(crate) fn spec_reject_position_cpu(
         .map(|&(_, p)| p)
         .unwrap_or(0.0);
     let q_d = draft_dist.prob_of(draft_tok);
-    let accept_prob = if q_d > 0.0 {
-        (p_d / q_d).min(1.0)
-    } else {
-        0.0
-    };
+    let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
     let u_acc = u01_from_u64(seed ^ 0x517c_c1b7_2722_0a95);
     if u_acc < accept_prob {
         return (true, draft_tok);
@@ -361,7 +355,10 @@ pub(crate) fn spec_reject_position_cpu(
         }
     }
     if z <= 0.0 {
-        return (false, sample_discrete(target_dist, seed ^ 0x2545_f491_4f6c_dd1d));
+        return (
+            false,
+            sample_discrete(target_dist, seed ^ 0x2545_f491_4f6c_dd1d),
+        );
     }
     let u_rep = u01_from_u64(seed ^ 0x94d0_49bb_1331_11eb);
     let target = u_rep * z;
@@ -404,7 +401,8 @@ pub(crate) fn spec_reject_block_cpu(
                 return (emitted, n_committed);
             }
         } else {
-            let (acc, tok) = spec_reject_position_cpu(&p_i, draft_ids[i], &draft_dists[i], row_seed);
+            let (acc, tok) =
+                spec_reject_position_cpu(&p_i, draft_ids[i], &draft_dists[i], row_seed);
             emitted.push(tok);
             if acc {
                 n_committed += 1;
@@ -431,8 +429,13 @@ pub(crate) fn spec_reject_block_cpu(
 mod tests {
     use super::*;
 
-    fn apply_penalties_cpu(logits: &mut [f32], counts: &[(u32, u16)], sampling: Qwen4SamplingParams) {
-        let has_rp = sampling.repetition_penalty > 0.0 && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
+    fn apply_penalties_cpu(
+        logits: &mut [f32],
+        counts: &[(u32, u16)],
+        sampling: Qwen4SamplingParams,
+    ) {
+        let has_rp =
+            sampling.repetition_penalty > 0.0 && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
         for &(tok, cnt) in counts {
             if (tok as usize) < logits.len() && cnt > 0 {
                 let mut v = logits[tok as usize];
@@ -458,17 +461,16 @@ mod tests {
         // (and intentionally swaps/perturbs logits so q(x) > p(x) on some tokens and
         // q(x) == 0 < p(x) on tokens 16..19!).
         let target_logits: Vec<f32> = vec![
-            4.80, 4.45, 4.15, 3.95, 3.75, 3.55, 3.35, 3.20,
-            3.05, 2.95, 2.85, 2.75, 2.65, 2.55, 2.45, 2.35,
-            3.30, 3.25, 3.15, 3.10, 0.50, 0.20, -0.10, -0.50,
-            -1.0, -1.5, -2.0, -2.5, -3.0, -3.5, -4.0, -4.5,
+            4.80, 4.45, 4.15, 3.95, 3.75, 3.55, 3.35, 3.20, 3.05, 2.95, 2.85, 2.75, 2.65, 2.55,
+            2.45, 2.35, 3.30, 3.25, 3.15, 3.10, 0.50, 0.20, -0.10, -0.50, -1.0, -1.5, -2.0, -2.5,
+            -3.0, -3.5, -4.0, -4.5,
         ];
         // Noisy DFlash2 top-16 candidates: misses tokens 16..19 completely, overestimates
         // tokens 1 and 5, underestimates token 0, and includes out-of-target token 20!
         let draft_ids: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20];
         let draft_logits: [f32; 16] = [
-            4.80, 5.10, 4.20, 3.90, 3.80, 4.15, 3.30, 3.10,
-            2.90, 2.70, 2.60, 2.50, 2.20, 2.10, 2.00, 2.95,
+            4.80, 5.10, 4.20, 3.90, 3.80, 4.15, 3.30, 3.10, 2.90, 2.70, 2.60, 2.50, 2.20, 2.10,
+            2.00, 2.95,
         ];
         (target_logits, draft_ids, draft_logits)
     }
@@ -480,7 +482,9 @@ mod tests {
         let p_exact = target_distribution_from_logits(&target_logits, sampling);
 
         // Verify full vocab includes tokens outside draft top-16 (tokens 16..19)!
-        assert!(p_exact.iter().any(|&(id, p)| (16..20).contains(&id) && p > 0.005));
+        assert!(p_exact
+            .iter()
+            .any(|&(id, p)| (16..20).contains(&id) && p > 0.005));
 
         const N_TRIALS: usize = 100_000;
         let mut counts = vec![0usize; target_logits.len()];
@@ -541,13 +545,8 @@ mod tests {
         );
 
         // Verify empirical acceptance rate matches theoretical sum_x min(p(x), q(x))!
-        let (_, q_ref) = DraftTokenDist::sample_from_top16_logits(
-            &draft_cands,
-            &draft_logits,
-            0.0,
-            sampling,
-            0,
-        );
+        let (_, q_ref) =
+            DraftTokenDist::sample_from_top16_logits(&draft_cands, &draft_logits, 0.0, sampling, 0);
         let theoretical_acc: f64 = p_exact
             .iter()
             .map(|&(id, p)| p.min(q_ref.prob_of(id)))
@@ -608,7 +607,10 @@ mod tests {
         let dof = df.saturating_sub(1);
         let chi2_limit = (dof as f64) + 4.5 * (2.0 * (dof as f64)).sqrt();
         assert!(tv < 0.01, "eff_k==0 TV={tv:.5} exceeded 0.01");
-        assert!(chi2 < chi2_limit, "eff_k==0 chi2={chi2:.2} >= {chi2_limit:.2}");
+        assert!(
+            chi2 < chi2_limit,
+            "eff_k==0 chi2={chi2:.2} >= {chi2_limit:.2}"
+        );
     }
 
     #[test]
@@ -637,7 +639,10 @@ mod tests {
             }
             tv += 0.5 * ((c as f64) / (N_TRIALS as f64) - p_true).abs();
         }
-        assert!(tv < 0.012, "1-hot prompt lookup rejection TV={tv:.5} exceeded 0.012");
+        assert!(
+            tv < 0.012,
+            "1-hot prompt lookup rejection TV={tv:.5} exceeded 0.012"
+        );
     }
 
     #[test]
@@ -647,9 +652,8 @@ mod tests {
             .with_penalties(0.5, 0.0, 1.0);
         // Realistic Qwen4 distribution where top-1 is ~0.48 pre-penalty and penalized by 0.5.
         let base_logits: Vec<f32> = vec![
-            5.40, 4.90, 4.45, 4.10, 3.70, 3.30, 2.90, 2.50,
-            2.10, 1.80, 1.50, 1.20, 0.90, 0.60, 0.30, 0.00,
-            -0.5, -1.0, -1.5, -2.0,
+            5.40, 4.90, 4.45, 4.10, 3.70, 3.30, 2.90, 2.50, 2.10, 1.80, 1.50, 1.20, 0.90, 0.60,
+            0.30, 0.00, -0.5, -1.0, -1.5, -2.0,
         ];
         // Suppose tokens 0 and 2 already appeared in the turn -> presence_penalty=0.5 shifts target!
         let history_counts: [(u32, u16); 2] = [(0, 1), (2, 1)];
@@ -701,8 +705,8 @@ mod tests {
 
         // 3. NEW (Noisy DFlash2 drafter with ~0.25 logit noise + penalties + q_top16 rejection):
         let noise = [
-            -0.20f32, 0.15, -0.10, 0.22, -0.18, 0.12, -0.25, 0.10,
-            0.05, -0.15, 0.20, -0.10, 0.08, -0.12, 0.14, -0.05,
+            -0.20f32, 0.15, -0.10, 0.22, -0.18, 0.12, -0.25, 0.10, 0.05, -0.15, 0.20, -0.10, 0.08,
+            -0.12, 0.14, -0.05,
         ];
         let mut cand_logits_noisy = [0.0f32; 16];
         for i in 0..16 {

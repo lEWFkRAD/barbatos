@@ -32,15 +32,15 @@ pub struct LayerWeights {
     pub attn_v_norm: Option<DeviceBuf>,    // Full: F32 [2304]
 
     // Attention projections (Q8_0)
-    pub attn_q: DeviceBuf,      // Q8_0 [3072, 2304]
-    pub attn_rel: DeviceBuf,    // Q8_0 [384, 2304]
-    pub attn_gate: DeviceBuf,   // Q8_0 [3072, 2304]
-    pub attn_sink: DeviceBuf,   // Q8_0 [24, 2304]
-    pub attn_k: DeviceBuf,      // Q8_0 [1024, 2304]
-    pub attn_v: DeviceBuf,      // Q8_0 [1024, 2304]
+    pub attn_q: DeviceBuf,                   // Q8_0 [3072, 2304]
+    pub attn_rel: DeviceBuf,                 // Q8_0 [384, 2304]
+    pub attn_gate: DeviceBuf,                // Q8_0 [3072, 2304]
+    pub attn_sink: DeviceBuf,                // Q8_0 [24, 2304]
+    pub attn_k: DeviceBuf,                   // Q8_0 [1024, 2304]
+    pub attn_v: DeviceBuf,                   // Q8_0 [1024, 2304]
     pub attn_k_conv_proj: Option<DeviceBuf>, // Full: Q8_0 [32, 2304]
     pub attn_v_conv_proj: Option<DeviceBuf>, // Full: Q8_0 [32, 2304]
-    pub attn_output: DeviceBuf, // Q8_0 [2304, 3072]
+    pub attn_output: DeviceBuf,              // Q8_0 [2304, 3072]
 
     // Attention convs, clips, rel bias (F32)
     pub attn_k_conv: DeviceBuf,    // F32 [1024, 4]
@@ -51,11 +51,11 @@ pub struct LayerWeights {
     pub attn_post_conv: DeviceBuf, // F32 [2304, 4]
 
     // FFN / MoE
-    pub ffn_res_query: DeviceBuf,  // F32 [2304]
-    pub ffn_norm: DeviceBuf,       // F32 [2304]
-    pub router_w: DeviceBuf,       // F32 [128, 2304]
-    pub router_bias: DeviceBuf,    // F32 [128]
-    pub ffn_post_conv: DeviceBuf,  // F32 [2304, 4]
+    pub ffn_res_query: DeviceBuf, // F32 [2304]
+    pub ffn_norm: DeviceBuf,      // F32 [2304]
+    pub router_w: DeviceBuf,      // F32 [128, 2304]
+    pub router_bias: DeviceBuf,   // F32 [128]
+    pub ffn_post_conv: DeviceBuf, // F32 [2304, 4]
 
     // Looped core controllers (layers 6..18 only)
     pub loop_ctrl: Option<LoopCtrlWeights>,
@@ -172,7 +172,8 @@ fn upload_rel_bias_transposed(
             dst[dst_off..dst_off + 4].copy_from_slice(&raw[src_off..src_off + 4]);
         }
     }
-    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("allocating VRAM for transposed {name}"))?;
+    let mut dev = DeviceBuf::alloc(bytes)
+        .with_context(|| format!("allocating VRAM for transposed {name}"))?;
     *total_vram += bytes as u64;
     dev.copy_from_host_async(&staging.as_slice()[..bytes], stream)?;
     stream.sync()?;
@@ -190,7 +191,8 @@ fn upload_tensor(
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
-    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("allocating VRAM for {name} ({bytes} B)"))?;
+    let mut dev = DeviceBuf::alloc(bytes)
+        .with_context(|| format!("allocating VRAM for {name} ({bytes} B)"))?;
     *total_vram += bytes as u64;
 
     if bytes <= staging.bytes() {
@@ -232,11 +234,36 @@ impl Inkling2Weights {
         let mut staging = PinnedBuf::alloc(64 * 1024 * 1024)?; // 64 MiB pinned staging
         let mut total_vram = 0u64;
 
-        let token_embd = upload_tensor(pack, "token_embd.weight", &mut staging, stream, &mut total_vram)?;
-        let token_embd_norm = upload_tensor(pack, "token_embd_norm.weight", &mut staging, stream, &mut total_vram)?;
-        let output_res_query = upload_tensor(pack, "output_res_query.weight", &mut staging, stream, &mut total_vram)?;
-        let output_norm = upload_tensor(pack, "output_norm.weight", &mut staging, stream, &mut total_vram)?;
-        let output_weight = upload_tensor(pack, "output.weight", &mut staging, stream, &mut total_vram)?;
+        let token_embd = upload_tensor(
+            pack,
+            "token_embd.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let token_embd_norm = upload_tensor(
+            pack,
+            "token_embd_norm.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let output_res_query = upload_tensor(
+            pack,
+            "output_res_query.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let output_norm = upload_tensor(
+            pack,
+            "output_norm.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let output_weight =
+            upload_tensor(pack, "output.weight", &mut staging, stream, &mut total_vram)?;
 
         let mut layers = Vec::with_capacity(geo.n_layers);
         let mut base_expert_ptrs_host = Vec::with_capacity(geo.n_layers);
@@ -248,65 +275,239 @@ impl Inkling2Weights {
             let attn_res_query = if l == 0 {
                 None
             } else {
-                Some(upload_tensor(pack, &format!("{p}.attn_res_query.weight"), &mut staging, stream, &mut total_vram)?)
+                Some(upload_tensor(
+                    pack,
+                    &format!("{p}.attn_res_query.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?)
             };
             let (attn_norm, attn_q_norm, attn_k_norm, attn_v_norm) = if is_full {
                 (
                     None,
-                    Some(upload_tensor(pack, &format!("{p}.attn_q_inp_norm.weight"), &mut staging, stream, &mut total_vram)?),
-                    Some(upload_tensor(pack, &format!("{p}.attn_k_inp_norm.weight"), &mut staging, stream, &mut total_vram)?),
-                    Some(upload_tensor(pack, &format!("{p}.attn_v_inp_norm.weight"), &mut staging, stream, &mut total_vram)?),
+                    Some(upload_tensor(
+                        pack,
+                        &format!("{p}.attn_q_inp_norm.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?),
+                    Some(upload_tensor(
+                        pack,
+                        &format!("{p}.attn_k_inp_norm.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?),
+                    Some(upload_tensor(
+                        pack,
+                        &format!("{p}.attn_v_inp_norm.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?),
                 )
             } else {
                 (
-                    Some(upload_tensor(pack, &format!("{p}.attn_norm.weight"), &mut staging, stream, &mut total_vram)?),
+                    Some(upload_tensor(
+                        pack,
+                        &format!("{p}.attn_norm.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?),
                     None,
                     None,
                     None,
                 )
             };
 
-            let attn_q = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_q.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_rel = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_rel.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_gate = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_gate.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_sink = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_sink.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_k = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_k.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_v = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_v.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_q = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_q.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_rel = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_rel.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_gate = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_gate.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_sink = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_sink.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_k = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_k.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_v = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_v.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
             let attn_k_conv_proj = if is_full {
-                Some(upload_q8_0_soa_tensor(pack, &format!("{p}.attn_k_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
+                Some(upload_q8_0_soa_tensor(
+                    pack,
+                    &format!("{p}.attn_k_conv_proj.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?)
             } else {
                 None
             };
             let attn_v_conv_proj = if is_full {
-                Some(upload_q8_0_soa_tensor(pack, &format!("{p}.attn_v_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
+                Some(upload_q8_0_soa_tensor(
+                    pack,
+                    &format!("{p}.attn_v_conv_proj.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?)
             } else {
                 None
             };
-            let attn_output = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_output.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_output = upload_q8_0_soa_tensor(
+                pack,
+                &format!("{p}.attn_output.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
 
-            let attn_k_conv = upload_tensor(pack, &format!("{p}.attn_k_conv.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_v_conv = upload_tensor(pack, &format!("{p}.attn_v_conv.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_q_clip = upload_tensor(pack, &format!("{p}.attn_q_clip.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_rel_clip = upload_tensor(pack, &format!("{p}.attn_rel_clip.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_rel_bias = upload_rel_bias_transposed(pack, &format!("{p}.attn_rel_bias.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_post_conv = upload_tensor(pack, &format!("{p}.attn_post_conv.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_k_conv = upload_tensor(
+                pack,
+                &format!("{p}.attn_k_conv.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_v_conv = upload_tensor(
+                pack,
+                &format!("{p}.attn_v_conv.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_q_clip = upload_tensor(
+                pack,
+                &format!("{p}.attn_q_clip.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_rel_clip = upload_tensor(
+                pack,
+                &format!("{p}.attn_rel_clip.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_rel_bias = upload_rel_bias_transposed(
+                pack,
+                &format!("{p}.attn_rel_bias.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let attn_post_conv = upload_tensor(
+                pack,
+                &format!("{p}.attn_post_conv.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
 
-            let ffn_res_query = upload_tensor(pack, &format!("{p}.ffn_res_query.weight"), &mut staging, stream, &mut total_vram)?;
-            let ffn_norm = upload_tensor(pack, &format!("{p}.ffn_norm.weight"), &mut staging, stream, &mut total_vram)?;
-            let router_w = upload_tensor(pack, &format!("{p}.ffn_gate_inp.weight"), &mut staging, stream, &mut total_vram)?;
-            let router_bias = upload_tensor(pack, &format!("{p}.exp_probs_b.bias"), &mut staging, stream, &mut total_vram)?;
-            let ffn_post_conv = upload_tensor(pack, &format!("{p}.ffn_post_conv.weight"), &mut staging, stream, &mut total_vram)?;
+            let ffn_res_query = upload_tensor(
+                pack,
+                &format!("{p}.ffn_res_query.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let ffn_norm = upload_tensor(
+                pack,
+                &format!("{p}.ffn_norm.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let router_w = upload_tensor(
+                pack,
+                &format!("{p}.ffn_gate_inp.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let router_bias = upload_tensor(
+                pack,
+                &format!("{p}.exp_probs_b.bias"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let ffn_post_conv = upload_tensor(
+                pack,
+                &format!("{p}.ffn_post_conv.weight"),
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
 
             let loop_ctrl = if l >= geo.loop_start && l < geo.loop_end {
-                let msg_query = upload_tensor(pack, &format!("{p}.loop_msg_query.weight"), &mut staging, stream, &mut total_vram)?;
+                let msg_query = upload_tensor(
+                    pack,
+                    &format!("{p}.loop_msg_query.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?;
                 let names = ["q", "k", "v", "ffn"];
                 let mut down = Vec::with_capacity(4);
                 let mut gain = Vec::with_capacity(4);
                 let mut forget = Vec::with_capacity(4);
                 for nm in names {
-                    down.push(upload_tensor(pack, &format!("{p}.loop_{nm}_ctrl_down.weight"), &mut staging, stream, &mut total_vram)?);
-                    gain.push(upload_tensor(pack, &format!("{p}.loop_{nm}_ctrl_gain.weight"), &mut staging, stream, &mut total_vram)?);
-                    forget.push(upload_tensor(pack, &format!("{p}.loop_{nm}_ctrl_forget.weight"), &mut staging, stream, &mut total_vram)?);
+                    down.push(upload_tensor(
+                        pack,
+                        &format!("{p}.loop_{nm}_ctrl_down.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?);
+                    gain.push(upload_tensor(
+                        pack,
+                        &format!("{p}.loop_{nm}_ctrl_gain.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?);
+                    forget.push(upload_tensor(
+                        pack,
+                        &format!("{p}.loop_{nm}_ctrl_forget.weight"),
+                        &mut staging,
+                        stream,
+                        &mut total_vram,
+                    )?);
                 }
                 Some(LoopCtrlWeights {
                     msg_query,
@@ -337,7 +538,11 @@ impl Inkling2Weights {
 
             for e in 0..geo.n_expert {
                 pack.read_expert_blob_into(l, e, &mut staging.as_mut_slice()[..blob_bytes])?;
-                experts_slab.copy_range_h2d_async(e * blob_bytes, &staging.as_slice()[..blob_bytes], stream)?;
+                experts_slab.copy_range_h2d_async(
+                    e * blob_bytes,
+                    &staging.as_slice()[..blob_bytes],
+                    stream,
+                )?;
                 stream.sync()?;
             }
 
@@ -346,9 +551,8 @@ impl Inkling2Weights {
             for (e, slot) in ptrs.iter_mut().enumerate().take(geo.n_expert.min(128)) {
                 *slot = base_addr + (e as u64) * exp_spec.blob_bytes;
             }
-            let ptr_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8)
-            };
+            let ptr_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8) };
             let mut base_expert_ptrs_dev = DeviceBuf::alloc(ptr_bytes.len())?;
             base_expert_ptrs_dev.copy_from_host_async(ptr_bytes, stream)?;
             stream.sync()?;

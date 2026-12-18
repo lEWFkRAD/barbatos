@@ -877,7 +877,10 @@ mod tests {
         }))
         .unwrap();
         let norm = msg.into_chat_message();
-        assert_eq!(norm.reasoning_content.as_deref(), Some("Step-by-step thought"));
+        assert_eq!(
+            norm.reasoning_content.as_deref(),
+            Some("Step-by-step thought")
+        );
         assert_eq!(norm.tool_calls, None);
         assert_eq!(norm.content.as_deref(), Some("Final answer"));
     }

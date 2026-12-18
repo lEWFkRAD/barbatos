@@ -10,9 +10,9 @@ pub mod worker_client;
 pub use batch::{
     build_batch_telemetry_block, canonical_dedup_key, canonical_json, default_max_batch_size,
     execute_single_kernel_decision, execute_tir_batch, is_decision_parallel_eligible,
-    parse_tool_batch_json, plan_tir_batch_waves, BatchCallResult, BatchExecMode,
-    TirBatchExecution, TirBatchJournalCall, TirBatchJournalEntry, TirBatchWave,
-    DEFAULT_MAX_BATCH_SIZE, HARD_MAX_BATCH_SIZE, READONLY_WORKER_METHODS,
+    parse_tool_batch_json, plan_tir_batch_waves, BatchCallResult, BatchExecMode, TirBatchExecution,
+    TirBatchJournalCall, TirBatchJournalEntry, TirBatchWave, DEFAULT_MAX_BATCH_SIZE,
+    HARD_MAX_BATCH_SIZE, READONLY_WORKER_METHODS,
 };
 pub use fsm::{
     format_batch_header_marker, format_batch_hop_marker, format_fold_marker, format_hop_marker,
@@ -106,7 +106,10 @@ mod tests {
                 Some(ip),
                 [
                     ("Host", "127.0.0.1:8012"),
-                    ("X-Basalt-Kernel-Token", "barbatos-super-secret-kernel-token-01"),
+                    (
+                        "X-Basalt-Kernel-Token",
+                        "barbatos-super-secret-kernel-token-01",
+                    ),
                     ("X-Basalt-TIR", "kernel_merge"),
                     ("X-Basalt-Cwd", "/home/jeffrey-watts/barbatos"),
                     ("X-Basalt-Scope", "code"),
@@ -177,10 +180,7 @@ mod tests {
             ("Tailscale-User-Login", "user@example.com"),
             ("Via", "1.1 caddy"),
         ] {
-            let dec = gate.authorize(
-                loopback,
-                [("X-Basalt-Kernel-Token", "tok-abc-123"), hdr],
-            );
+            let dec = gate.authorize(loopback, [("X-Basalt-Kernel-Token", "tok-abc-123"), hdr]);
             assert_eq!(
                 dec,
                 AuthDecision::Denied {
@@ -415,7 +415,10 @@ normal_line=hello_world
         assert_eq!(rpc.method, "fs_inspect");
         assert_eq!(rpc.params["op"], "rg");
         assert_eq!(rpc.params["glob"], "*.rs");
-        assert_eq!(rpc.params["pattern"], "fn foo(x: &str) -> Result<Option<u32>>");
+        assert_eq!(
+            rpc.params["pattern"],
+            "fn foo(x: &str) -> Result<Option<u32>>"
+        );
 
         let rpc = classify_readonly_terminal(
             "find crates -maxdepth 3 -name '*.rs' -not -path '*/target/*' 2>/dev/null | head -15",
@@ -435,15 +438,23 @@ normal_line=hello_world
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0].1.method, "fs_inspect");
         assert_eq!(chain[0].1.params["op"], "ls");
-        assert_eq!(chain[0].1.params["cwd"], "/home/jeffrey-watts/barbatos/crates");
+        assert_eq!(
+            chain[0].1.params["cwd"],
+            "/home/jeffrey-watts/barbatos/crates"
+        );
         assert_eq!(chain[1].1.method, "fs_inspect");
         assert_eq!(chain[1].1.params["op"], "rg");
         assert_eq!(chain[1].1.params["glob"], "*.rs");
 
         // Any mutating or unsafe segment inside a chain MUST reject the entire chain!
         assert!(classify_readonly_terminal_chain("ls crates; rm -rf /tmp/foo", cwd).is_none());
-        assert!(classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd).is_none());
-        assert!(classify_readonly_terminal_chain("ls crates; echo $(whoami); ls crates", cwd).is_none());
+        assert!(
+            classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd)
+                .is_none()
+        );
+        assert!(
+            classify_readonly_terminal_chain("ls crates; echo $(whoami); ls crates", cwd).is_none()
+        );
 
         // Safe leading `cd <dir> && <readonly>` + `2>/dev/null` + `sed -n` + `grep -riE` + `head -20` + `ps`/`ss`
         let rpc = classify_readonly_terminal(
@@ -626,7 +637,10 @@ normal_line=hello_world
         let client = TirWorkerClient::new(
             TirWorkerConfig::new(&sock_path).with_timeout(Duration::from_millis(80)),
         );
-        let err = client.call("fs_inspect", json!({"op": "ls"})).await.unwrap_err();
+        let err = client
+            .call("fs_inspect", json!({"op": "ls"}))
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("timed out"),
             "unexpected error: {err}"
@@ -709,7 +723,9 @@ normal_line=hello_world
             .with_timeout(Duration::from_millis(1200));
 
         // Pure math with auto-printed trailing expression
-        let res = eng.python_calc("from decimal import Decimal\nDecimal('12.50') * 4").await;
+        let res = eng
+            .python_calc("from decimal import Decimal\nDecimal('12.50') * 4")
+            .await;
         assert!(res.ok, "python_calc failed: {}", res.output);
         assert_eq!(res.output, "50.00");
 
@@ -855,7 +871,10 @@ normal_line=hello_world
             arguments: json!({"code": "with open('Cargo.toml', 'r') as f:\n    print(len(f.read()))"}),
             raw_payload: String::new(),
         });
-        assert!(matches!(ro_py, TirDispatchDecision::InterceptTier1Calc { .. }));
+        assert!(matches!(
+            ro_py,
+            TirDispatchDecision::InterceptTier1Calc { .. }
+        ));
 
         let mut_py = fsm.decide(&ToolCall {
             name: "execute_code".into(),
@@ -883,7 +902,10 @@ normal_line=hello_world
             arguments: json!({"path": "a.rs", "old": "1", "new": "2"}),
             raw_payload: String::new(),
         });
-        assert!(matches!(edit, TirDispatchDecision::PassThroughToOuter { .. }));
+        assert!(matches!(
+            edit,
+            TirDispatchDecision::PassThroughToOuter { .. }
+        ));
 
         // Unauthorized caller: Tier 0 still works, Tier 1 kernel syscall is REFUSED, outer tools pass through
         let unauth_fsm = TirSessionFsm::new(TirSessionConfig {
@@ -984,7 +1006,9 @@ normal_line=hello_world
                 assert_eq!(tool_name, "python_calc");
                 assert_eq!(rollback_index, 1);
                 assert!(tombstone_block.contains("<|message_tool|>python_calc<|content_text|>"));
-                assert!(telemetry_marker.contains("[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"));
+                assert!(telemetry_marker.contains(
+                    "[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"
+                ));
             }
             other => panic!("expected KvAction::Rollback, got {other:?}"),
         }
@@ -1281,7 +1305,9 @@ normal_line=hello_world
         assert!(is_denied_sensitive_path("certs/server.pem"));
         assert!(is_denied_sensitive_path("config.yaml"));
         assert!(is_denied_sensitive_path("secrets/db.txt"));
-        assert!(!is_denied_sensitive_path("crates/barbatos-tir/src/security.rs"));
+        assert!(!is_denied_sensitive_path(
+            "crates/barbatos-tir/src/security.rs"
+        ));
         assert!(!is_denied_sensitive_path("Cargo.toml"));
     }
 
@@ -1298,9 +1324,7 @@ normal_line=hello_world
         assert!(r_lines.ok);
         assert!(r_lines.output.contains("2: beta 100"));
 
-        let r_grep = eng
-            .execute("ctx_grep", &json!({"pattern": "gamma"}))
-            .await;
+        let r_grep = eng.execute("ctx_grep", &json!({"pattern": "gamma"})).await;
         assert!(r_grep.ok);
         assert!(r_grep.output.contains("3: gamma 200"));
 
@@ -1465,7 +1489,10 @@ normal_line=hello_world
             assert_eq!(
                 gate.authorize(
                     loopback,
-                    [("X-Basalt-Kernel-Token", "tok-secret-123"), ("Host", bad_host)],
+                    [
+                        ("X-Basalt-Kernel-Token", "tok-secret-123"),
+                        ("Host", bad_host)
+                    ],
                 ),
                 AuthDecision::Denied {
                     reason: AuthDenyReason::InvalidHostHeader
@@ -1835,7 +1862,10 @@ safe_text=hello_world
         });
 
         let client = TirWorkerClient::from_socket(&sock_path);
-        assert!(client.call("sandbox_patch", json!({"patch": "x"})).await.is_err());
+        assert!(client
+            .call("sandbox_patch", json!({"patch": "x"}))
+            .await
+            .is_err());
         assert_eq!(
             req_count.load(Ordering::SeqCst),
             1,
@@ -1917,17 +1947,19 @@ safe_text=hello_world
         // max_chars is clamped into 1..=CUA_INSPECT_MAX_CHARS_LIMIT.
         let zero = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 0})).unwrap();
         assert_eq!(zero["max_chars"], json!(CUA_INSPECT_DEFAULT_MAX_CHARS));
-        let huge =
-            build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999}))
-                .unwrap();
+        let huge = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999}))
+            .unwrap();
         assert_eq!(huge["max_chars"], json!(CUA_INSPECT_MAX_CHARS_LIMIT));
 
         // Empty / non-allowlisted tool and non-object args are hard errors.
         assert!(build_cua_inspect_params(&json!({})).is_err());
         assert!(build_cua_inspect_params(&json!({"tool": "  "})).is_err());
-        let err = build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}}))
-            .unwrap_err();
-        assert!(err.contains("not an allowlisted read-only CUA tool"), "{err}");
+        let err =
+            build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}})).unwrap_err();
+        assert!(
+            err.contains("not an allowlisted read-only CUA tool"),
+            "{err}"
+        );
         let err = build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]}))
             .unwrap_err();
         assert!(err.contains("must be a JSON object"), "{err}");

@@ -88,7 +88,10 @@ fn diff_metrics(a: &[f32], b: &[f32]) -> (f32, f64) {
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        assert!(x.is_finite() && y.is_finite(), "non-finite value: {x} vs {y}");
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value: {x} vs {y}"
+        );
         max_abs = max_abs.max((x - y).abs());
         dot += (x as f64) * (y as f64);
         na += (x as f64) * (x as f64);
@@ -129,21 +132,29 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
     let mut v_rings: Vec<DeviceBuf> = Vec::with_capacity(MAX_B);
 
     // Build two deterministic FP16 templates and vary slightly per lane via offset rotation.
-    let k_host: Vec<u16> = (0..ring_elems).map(|i| f32_to_f16(det_val(i + 17, 0.75))).collect();
-    let v_host: Vec<u16> = (0..ring_elems).map(|i| f32_to_f16(det_val(i + 99_991, 0.50))).collect();
+    let k_host: Vec<u16> = (0..ring_elems)
+        .map(|i| f32_to_f16(det_val(i + 17, 0.75)))
+        .collect();
+    let v_host: Vec<u16> = (0..ring_elems)
+        .map(|i| f32_to_f16(det_val(i + 99_991, 0.50)))
+        .collect();
     for b in 0..MAX_B {
         let mut kr = DeviceBuf::alloc(ring_bytes).unwrap();
         let mut vr = DeviceBuf::alloc(ring_bytes).unwrap();
         // Shift starting position per lane so every lane has distinct KV data without allocating 64 MiB on host.
         let shift = (b * 257 * KV_HEADS * HDIM) % ring_elems;
         let split_b = (ring_elems - shift) * 2;
-        kr.copy_range_h2d_async(0, u16_as_bytes(&k_host[shift..]), &stream).unwrap();
+        kr.copy_range_h2d_async(0, u16_as_bytes(&k_host[shift..]), &stream)
+            .unwrap();
         if shift > 0 {
-            kr.copy_range_h2d_async(split_b, u16_as_bytes(&k_host[..shift]), &stream).unwrap();
+            kr.copy_range_h2d_async(split_b, u16_as_bytes(&k_host[..shift]), &stream)
+                .unwrap();
         }
-        vr.copy_range_h2d_async(0, u16_as_bytes(&v_host[shift..]), &stream).unwrap();
+        vr.copy_range_h2d_async(0, u16_as_bytes(&v_host[shift..]), &stream)
+            .unwrap();
         if shift > 0 {
-            vr.copy_range_h2d_async(split_b, u16_as_bytes(&v_host[..shift]), &stream).unwrap();
+            vr.copy_range_h2d_async(split_b, u16_as_bytes(&v_host[..shift]), &stream)
+                .unwrap();
         }
         k_rings.push(kr);
         v_rings.push(vr);
@@ -153,7 +164,8 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
         .map(|i| det_val(i + 777_777, 1.25))
         .collect();
     let mut d_q = DeviceBuf::alloc(q_host.len() * 4).unwrap();
-    d_q.copy_from_host_async(f32_as_bytes(&q_host), &stream).unwrap();
+    d_q.copy_from_host_async(f32_as_bytes(&q_host), &stream)
+        .unwrap();
 
     let mut d_meta = DeviceBuf::alloc(MAX_B * 3 * 4).unwrap();
     let mut d_k_ptrs = DeviceBuf::alloc(MAX_B * 8).unwrap();
@@ -165,8 +177,12 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
 
     let k_ptr_vec: Vec<u64> = k_rings.iter().map(|b| b.as_ptr() as u64).collect();
     let v_ptr_vec: Vec<u64> = v_rings.iter().map(|b| b.as_ptr() as u64).collect();
-    d_k_ptrs.copy_from_host_async(u64_as_bytes(&k_ptr_vec), &stream).unwrap();
-    d_v_ptrs.copy_from_host_async(u64_as_bytes(&v_ptr_vec), &stream).unwrap();
+    d_k_ptrs
+        .copy_from_host_async(u64_as_bytes(&k_ptr_vec), &stream)
+        .unwrap();
+    d_v_ptrs
+        .copy_from_host_async(u64_as_bytes(&v_ptr_vec), &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     // ---- 1. Invalid-shape rejection checks ----
@@ -286,13 +302,10 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
         // Lane 1: exact sliding-window boundary (pos0=2047, lo=0 -> row 0 starts at 0, rows 1..7 slide!)
         // Lane 2: post-reset block_win (pos0=5120, lo=4900 -> wraparound across 4096 boundary!)
         // Lane 3: full sliding window past wraparound (pos0=6500, lo=2410 -> k_lo_r slides per row!)
-        let meta_edge: [i32; 12] = [
-            0, 13, 0,
-            0, 2047, 0,
-            0, 5120, 4900,
-            0, 6500, 2410,
-        ];
-        d_meta.copy_range_h2d_async(0, i32_as_bytes(&meta_edge), &stream).unwrap();
+        let meta_edge: [i32; 12] = [0, 13, 0, 0, 2047, 0, 0, 5120, 4900, 0, 6500, 2410];
+        d_meta
+            .copy_range_h2d_async(0, i32_as_bytes(&meta_edge), &stream)
+            .unwrap();
         let active_bytes = edge_b * BLK * HEADS * 4 * 48;
         check(unsafe {
             ffi::barbatos_qdf2_block_attn_q8_batch(
@@ -325,13 +338,19 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
         .unwrap();
         let mut h_sc = vec![0u8; active_bytes];
         let mut h_tc = vec![0u8; active_bytes];
-        d_out_scalar.copy_range_d2h_async(0, &mut h_sc, &stream).unwrap();
-        d_out_tc.copy_range_d2h_async(0, &mut h_tc, &stream).unwrap();
+        d_out_scalar
+            .copy_range_d2h_async(0, &mut h_sc, &stream)
+            .unwrap();
+        d_out_tc
+            .copy_range_d2h_async(0, &mut h_tc, &stream)
+            .unwrap();
         stream.sync().unwrap();
         let v_sc = dequant_smem_q8_1(&h_sc);
         let v_tc = dequant_smem_q8_1(&h_tc);
         let (max_err, cos) = diff_metrics(&v_sc, &v_tc);
-        eprintln!("[EDGE] B=4 (short/boundary/block_win/wrap): max_abs_err={max_err:.6e}, cos={cos:.7}");
+        eprintln!(
+            "[EDGE] B=4 (short/boundary/block_win/wrap): max_abs_err={max_err:.6e}, cos={cos:.7}"
+        );
         assert!(max_err < 2e-3, "edge max_abs_err={max_err} >= 2e-3");
         assert!(cos >= 0.9999, "edge cos={cos} < 0.9999");
     }
@@ -351,7 +370,9 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
                 meta_h[bi * 3 + 1] = (ctx + (bi % 4)) as i32;
                 meta_h[bi * 3 + 2] = 0;
             }
-            d_meta.copy_range_h2d_async(0, i32_as_bytes(&meta_h), &stream).unwrap();
+            d_meta
+                .copy_range_h2d_async(0, i32_as_bytes(&meta_h), &stream)
+                .unwrap();
             let active_bytes = b * BLK * HEADS * 4 * 48;
 
             // Eager scalar vs eager TC parity
@@ -410,9 +431,15 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
             let mut h_sc = vec![0u8; active_bytes];
             let mut h_tc = vec![0u8; active_bytes];
             let mut h_gr = vec![0u8; active_bytes];
-            d_out_scalar.copy_range_d2h_async(0, &mut h_sc, &stream).unwrap();
-            d_out_tc.copy_range_d2h_async(0, &mut h_tc, &stream).unwrap();
-            d_out_tc_graph.copy_range_d2h_async(0, &mut h_gr, &stream).unwrap();
+            d_out_scalar
+                .copy_range_d2h_async(0, &mut h_sc, &stream)
+                .unwrap();
+            d_out_tc
+                .copy_range_d2h_async(0, &mut h_tc, &stream)
+                .unwrap();
+            d_out_tc_graph
+                .copy_range_d2h_async(0, &mut h_gr, &stream)
+                .unwrap();
             stream.sync().unwrap();
 
             let v_sc = dequant_smem_q8_1(&h_sc);
@@ -420,9 +447,15 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
             let v_gr = dequant_smem_q8_1(&h_gr);
             let (max_err, cos) = diff_metrics(&v_sc, &v_tc);
             let (gr_err, _) = diff_metrics(&v_tc, &v_gr);
-            assert!(max_err < 2e-3, "B={b} ctx={ctx} max_abs_err={max_err} >= 2e-3");
+            assert!(
+                max_err < 2e-3,
+                "B={b} ctx={ctx} max_abs_err={max_err} >= 2e-3"
+            );
             assert!(cos >= 0.9999, "B={b} ctx={ctx} cos={cos} < 0.9999");
-            assert_eq!(gr_err, 0.0, "B={b} ctx={ctx} CUDA Graph replay diff={gr_err} != 0.0");
+            assert_eq!(
+                gr_err, 0.0,
+                "B={b} ctx={ctx} CUDA Graph replay diff={gr_err} != 0.0"
+            );
 
             // Benchmark scalar vs TC (GPU events)
             for _ in 0..warmup {
@@ -519,24 +552,42 @@ fn layer4_dead_row_prune_is_bit_exact() {
     const MAX_B: usize = 16;
     let eps = 1e-6f32;
 
-    let x_init: Vec<f32> = (0..MAX_B * BLK * WIDTH).map(|i| det_val(i + 101, 0.9)).collect();
-    let z_attn_full: Vec<f32> = (0..MAX_B * BLK * WIDTH).map(|i| det_val(i + 202, 0.8)).collect();
-    let dyn_a_full: Vec<f32> = (0..MAX_B * BLK * DYN).map(|i| det_val(i + 303, 0.3)).collect();
+    let x_init: Vec<f32> = (0..MAX_B * BLK * WIDTH)
+        .map(|i| det_val(i + 101, 0.9))
+        .collect();
+    let z_attn_full: Vec<f32> = (0..MAX_B * BLK * WIDTH)
+        .map(|i| det_val(i + 202, 0.8))
+        .collect();
+    let dyn_a_full: Vec<f32> = (0..MAX_B * BLK * DYN)
+        .map(|i| det_val(i + 303, 0.3))
+        .collect();
     let base_a: Vec<f32> = (0..4 * WIDTH).map(|i| det_val(i + 404, 0.25)).collect();
     let post_norm: Vec<f32> = (0..WIDTH).map(|i| 0.8 + 0.0002 * i as f32).collect();
-    let dyn_f_full: Vec<f32> = (0..MAX_B * BLK * DYN).map(|i| det_val(i + 505, 0.35)).collect();
+    let dyn_f_full: Vec<f32> = (0..MAX_B * BLK * DYN)
+        .map(|i| det_val(i + 505, 0.35))
+        .collect();
     let base_f: Vec<f32> = (0..4 * WIDTH).map(|i| det_val(i + 606, 0.2)).collect();
-    let z_mlp_full: Vec<f32> = (0..MAX_B * BLK * WIDTH).map(|i| det_val(i + 707, 0.7)).collect();
+    let z_mlp_full: Vec<f32> = (0..MAX_B * BLK * WIDTH)
+        .map(|i| det_val(i + 707, 0.7))
+        .collect();
     let final_norm: Vec<f32> = (0..WIDTH).map(|i| 1.1 - 0.0001 * i as f32).collect();
 
     let mut d_base_a = DeviceBuf::alloc(base_a.len() * 4).unwrap();
     let mut d_post_norm = DeviceBuf::alloc(post_norm.len() * 4).unwrap();
     let mut d_base_f = DeviceBuf::alloc(base_f.len() * 4).unwrap();
     let mut d_final_norm = DeviceBuf::alloc(final_norm.len() * 4).unwrap();
-    d_base_a.copy_from_host_async(f32_as_bytes(&base_a), &stream).unwrap();
-    d_post_norm.copy_from_host_async(f32_as_bytes(&post_norm), &stream).unwrap();
-    d_base_f.copy_from_host_async(f32_as_bytes(&base_f), &stream).unwrap();
-    d_final_norm.copy_from_host_async(f32_as_bytes(&final_norm), &stream).unwrap();
+    d_base_a
+        .copy_from_host_async(f32_as_bytes(&base_a), &stream)
+        .unwrap();
+    d_post_norm
+        .copy_from_host_async(f32_as_bytes(&post_norm), &stream)
+        .unwrap();
+    d_base_f
+        .copy_from_host_async(f32_as_bytes(&base_f), &stream)
+        .unwrap();
+    d_final_norm
+        .copy_from_host_async(f32_as_bytes(&final_norm), &stream)
+        .unwrap();
 
     let mut d_x_full = DeviceBuf::alloc(x_init.len() * 4).unwrap();
     let mut d_x_prune = DeviceBuf::alloc(x_init.len() * 4).unwrap();
@@ -611,15 +662,33 @@ fn layer4_dead_row_prune_is_bit_exact() {
             }
         }
 
-        d_x_full.copy_range_h2d_async(0, f32_as_bytes(&x_init[..full_rows * WIDTH]), &stream).unwrap();
-        d_x_prune.copy_range_h2d_async(0, f32_as_bytes(&x_init[..full_rows * WIDTH]), &stream).unwrap();
-        d_z_attn.copy_range_h2d_async(0, f32_as_bytes(&z_attn_full[..full_rows * WIDTH]), &stream).unwrap();
-        d_z_attn_p.copy_range_h2d_async(0, f32_as_bytes(&z_attn_pack), &stream).unwrap();
-        d_dyn_a.copy_range_h2d_async(0, f32_as_bytes(&dyn_a_full[..full_rows * DYN]), &stream).unwrap();
-        d_dyn_f.copy_range_h2d_async(0, f32_as_bytes(&dyn_f_full[..full_rows * DYN]), &stream).unwrap();
-        d_dyn_f_p.copy_range_h2d_async(0, f32_as_bytes(&dyn_f_pack), &stream).unwrap();
-        d_z_mlp.copy_range_h2d_async(0, f32_as_bytes(&z_mlp_full[..full_rows * WIDTH]), &stream).unwrap();
-        d_z_mlp_p.copy_range_h2d_async(0, f32_as_bytes(&z_mlp_pack), &stream).unwrap();
+        d_x_full
+            .copy_range_h2d_async(0, f32_as_bytes(&x_init[..full_rows * WIDTH]), &stream)
+            .unwrap();
+        d_x_prune
+            .copy_range_h2d_async(0, f32_as_bytes(&x_init[..full_rows * WIDTH]), &stream)
+            .unwrap();
+        d_z_attn
+            .copy_range_h2d_async(0, f32_as_bytes(&z_attn_full[..full_rows * WIDTH]), &stream)
+            .unwrap();
+        d_z_attn_p
+            .copy_range_h2d_async(0, f32_as_bytes(&z_attn_pack), &stream)
+            .unwrap();
+        d_dyn_a
+            .copy_range_h2d_async(0, f32_as_bytes(&dyn_a_full[..full_rows * DYN]), &stream)
+            .unwrap();
+        d_dyn_f
+            .copy_range_h2d_async(0, f32_as_bytes(&dyn_f_full[..full_rows * DYN]), &stream)
+            .unwrap();
+        d_dyn_f_p
+            .copy_range_h2d_async(0, f32_as_bytes(&dyn_f_pack), &stream)
+            .unwrap();
+        d_z_mlp
+            .copy_range_h2d_async(0, f32_as_bytes(&z_mlp_full[..full_rows * WIDTH]), &stream)
+            .unwrap();
+        d_z_mlp_p
+            .copy_range_h2d_async(0, f32_as_bytes(&z_mlp_pack), &stream)
+            .unwrap();
 
         // Full 8-row Layer-4 pass
         check(unsafe {
@@ -743,10 +812,18 @@ fn layer4_dead_row_prune_is_bit_exact() {
         let mut h_prune = vec![0u8; hd_bytes];
         let mut h_q8_f = vec![0u8; full_rows * 64 * 48];
         let mut h_q8_p = vec![0u8; act_rows * 64 * 48];
-        d_hd_full.copy_range_d2h_async(0, &mut h_full, &stream).unwrap();
-        d_hd_prune.copy_range_d2h_async(0, &mut h_prune, &stream).unwrap();
-        d_q8_full.copy_range_d2h_async(0, &mut h_q8_f, &stream).unwrap();
-        d_q8_prune.copy_range_d2h_async(0, &mut h_q8_p, &stream).unwrap();
+        d_hd_full
+            .copy_range_d2h_async(0, &mut h_full, &stream)
+            .unwrap();
+        d_hd_prune
+            .copy_range_d2h_async(0, &mut h_prune, &stream)
+            .unwrap();
+        d_q8_full
+            .copy_range_d2h_async(0, &mut h_q8_f, &stream)
+            .unwrap();
+        d_q8_prune
+            .copy_range_d2h_async(0, &mut h_q8_p, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         let f_full = bytes_as_f32(&h_full);
@@ -767,7 +844,10 @@ fn layer4_dead_row_prune_is_bit_exact() {
                 for blk_i in 0..64 {
                     let sb = &h_q8_f[s_off + blk_i * 48..s_off + blk_i * 48 + 36];
                     let pb = &h_q8_p[p_off + blk_i * 48..p_off + blk_i * 48 + 36];
-                    assert_eq!(sb, pb, "L4 conv2_pre Q8_1 mismatch B={b} bi={bi} t={t} blk={blk_i}");
+                    assert_eq!(
+                        sb, pb,
+                        "L4 conv2_pre Q8_1 mismatch B={b} bi={bi} t={t} blk={blk_i}"
+                    );
                 }
             }
         }
@@ -800,13 +880,15 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
         tok_to_col[tok] = c as i32;
     }
 
-    let logits_init: Vec<f32> = (0..ROWS * N_COLS)
-        .map(|i| det_val(i + 555, 8.0))
-        .collect();
+    let logits_init: Vec<f32> = (0..ROWS * N_COLS).map(|i| det_val(i + 555, 8.0)).collect();
     let mut d_logits = DeviceBuf::alloc(logits_init.len() * 4).unwrap();
     let mut d_t2c = DeviceBuf::alloc(N_VOCAB * 4).unwrap();
-    d_logits.copy_from_host_async(f32_as_bytes(&logits_init), &stream).unwrap();
-    d_t2c.copy_from_host_async(i32_as_bytes(&tok_to_col), &stream).unwrap();
+    d_logits
+        .copy_from_host_async(f32_as_bytes(&logits_init), &stream)
+        .unwrap();
+    d_t2c
+        .copy_from_host_async(i32_as_bytes(&tok_to_col), &stream)
+        .unwrap();
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -876,8 +958,12 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
             &stream,
         )
         .unwrap();
-    d_ptoks.copy_from_host_async(i32_as_bytes(&pen_toks), &stream).unwrap();
-    d_pcnts.copy_from_host_async(u16_as_bytes(&pen_cnts), &stream).unwrap();
+    d_ptoks
+        .copy_from_host_async(i32_as_bytes(&pen_toks), &stream)
+        .unwrap();
+    d_pcnts
+        .copy_from_host_async(u16_as_bytes(&pen_cnts), &stream)
+        .unwrap();
 
     // Invalid shape rejection
     assert_ne!(
@@ -912,7 +998,9 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
     })
     .unwrap();
     let mut h_logits_b = vec![0u8; logits_init.len() * 4];
-    d_logits.copy_to_host_async(&mut h_logits_b, &stream).unwrap();
+    d_logits
+        .copy_to_host_async(&mut h_logits_b, &stream)
+        .unwrap();
     stream.sync().unwrap();
     let got_logits = bytes_as_f32(&h_logits_b);
 
@@ -936,7 +1024,11 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
                     } else if cnt > 0 {
                         let mut v = *slot;
                         if has_rp {
-                            v = if v > 0.0 { v / d.repetition_penalty } else { v * d.repetition_penalty };
+                            v = if v > 0.0 {
+                                v / d.repetition_penalty
+                            } else {
+                                v * d.repetition_penalty
+                            };
                         }
                         v -= d.presence_penalty;
                         v -= d.frequency_penalty * (cnt as f32);
@@ -955,7 +1047,9 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
     const DIM: usize = 2048;
     let map_h: Vec<i32> = (0..DST_R).map(|i| ((i * 13 + 7) % SRC_R) as i32).collect();
     let mut d_map = DeviceBuf::alloc(DST_R * 4).unwrap();
-    d_map.copy_from_host_async(i32_as_bytes(&map_h), &stream).unwrap();
+    d_map
+        .copy_from_host_async(i32_as_bytes(&map_h), &stream)
+        .unwrap();
 
     let src_q8: Vec<u8> = (0..SRC_R * (DIM + (DIM / 32) * 2))
         .map(|i| ((i * 31 + 17) & 0xFF) as u8)
@@ -1046,7 +1140,11 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
     let e2m1 = |nib: u8| -> f32 {
         const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         let v = MAG[(nib & 7) as usize];
-        if (nib & 8) != 0 { -v } else { v }
+        if (nib & 8) != 0 {
+            -v
+        } else {
+            v
+        }
     };
     let mut w_f32 = vec![0.0f32; FC_OUT * FC_IN];
     for o in 0..FC_OUT {
@@ -1066,11 +1164,11 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
         let x_h: Vec<f32> = (0..rows * FC_IN).map(|i| det_val(i + 1234, 0.5)).collect();
         let mut d_x = DeviceBuf::alloc(x_h.len() * 4).unwrap();
         let mut d_y = DeviceBuf::alloc(rows * FC_OUT * 4).unwrap();
-        let scr_bytes = unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, FC_IN as i32)
-        };
+        let scr_bytes =
+            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, FC_IN as i32) };
         let mut d_scr = DeviceBuf::alloc(scr_bytes.max(256)).unwrap();
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         check(unsafe {
             ffi::barbatos_qwen4_nvfp4_dense_gemm_f32(
                 d_w_nv.as_ptr(),
@@ -1101,7 +1199,10 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
             }
         }
         let (_, cos) = diff_metrics(&ref_y, &got_y);
-        assert!(cos >= 0.99, "NVFP4 fc in_dim=10240 rows={rows} cos={cos} < 0.99");
+        assert!(
+            cos >= 0.99,
+            "NVFP4 fc in_dim=10240 rows={rows} cos={cos} < 0.99"
+        );
         eprintln!("[NVFP4_FC10240] rows={rows:2}: cos={cos:.6}");
     }
 }

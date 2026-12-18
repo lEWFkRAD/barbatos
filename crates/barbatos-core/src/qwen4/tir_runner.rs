@@ -477,9 +477,8 @@ impl Qwen4PeerRuntime {
                 }
 
                 for (local_i, h) in handles {
-                    wave_results[local_i] = h
-                        .join()
-                        .unwrap_or_else(|_| "[branch panicked]".to_string());
+                    wave_results[local_i] =
+                        h.join().unwrap_or_else(|_| "[branch panicked]".to_string());
                 }
             });
 
@@ -545,7 +544,10 @@ impl Qwen4PeerRuntime {
         is_cancelled: &C,
     ) -> Result<(String, String, usize, bool)> {
         if decisions.len() == 1
-            && matches!(decisions[0], barbatos_tir::TirDispatchDecision::ForkThink { .. })
+            && matches!(
+                decisions[0],
+                barbatos_tir::TirDispatchDecision::ForkThink { .. }
+            )
         {
             let mut rollback_consumed = false;
             if let Some((pos0, prev_ple, keep_block)) = rollback {
@@ -646,7 +648,9 @@ impl Qwen4PeerRuntime {
         let mut off = 0usize;
         while delta_ids.len() - off > tail_cap {
             let rem_lead = (delta_ids.len() - off).saturating_sub(1);
-            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
+            let dec_now = self
+                .decoding_turns
+                .load(std::sync::atomic::Ordering::Relaxed);
             let can_piggyback = piggyback_enabled && dec_now > 0 && overlay.is_none();
             let want_df2_tail = dec_now < self.df2_max_batch;
             let can_piggy_this_chunk = can_piggyback && (!want_df2_tail || off < df2_start);
@@ -725,7 +729,6 @@ impl Qwen4PeerRuntime {
         exec.loop_cfg.passes = orig_passes;
         tok_next
     }
-
 }
 
 /// whenever `max_batch > 1`.
@@ -1050,7 +1053,9 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
         let name = first_line.trim();
         let rest_t = rest.trim();
         if !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             && rest_t.starts_with('{')
         {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest_t) {
@@ -1063,8 +1068,6 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
     None
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,7 +1079,8 @@ mod tests {
         assert_eq!(name, "python_calc");
         assert_eq!(args["code"].as_str().unwrap().trim(), "print(17 * 23 + 19)");
 
-        let engine = barbatos_tir::tier0::Tier0Engine::new("line one\nsecret target=42\nline three");
+        let engine =
+            barbatos_tir::tier0::Tier0Engine::new("line one\nsecret target=42\nline three");
         let r = engine.execute_blocking(&name, &args);
         assert!(r.ok, "python_calc failed: {}", r.output);
         assert_eq!(r.output.trim(), "410");
@@ -1087,7 +1091,6 @@ mod tests {
         let r2 = engine.execute_blocking(&n2, &a2);
         assert!(r2.ok && r2.output.contains("target=42"));
     }
-
 
     #[test]
     fn qwen4_tool_batch_prompt_and_batch_execution_wire_format() {
@@ -1142,9 +1145,15 @@ mod tests {
             std::time::Duration::from_secs(5),
         ));
         assert_eq!(exec.entries.len(), 2);
-        assert!(exec.telemetry_block.contains("[tir:batch:b1 count=2 parallel=2 serialized=0 wall="));
-        assert!(exec.telemetry_block.contains("[ctx_grep batch=b1 idx=0 call=b1-0 mode=parallel]"));
-        assert!(exec.telemetry_block.contains("[ctx_grep batch=b1 idx=1 call=b1-1 mode=parallel]"));
+        assert!(exec
+            .telemetry_block
+            .contains("[tir:batch:b1 count=2 parallel=2 serialized=0 wall="));
+        assert!(exec
+            .telemetry_block
+            .contains("[ctx_grep batch=b1 idx=0 call=b1-0 mode=parallel]"));
+        assert!(exec
+            .telemetry_block
+            .contains("[ctx_grep batch=b1 idx=1 call=b1-1 mode=parallel]"));
         let injection = exec.format_qwen4_injection();
         assert!(injection.contains("ALPHA=42"));
         assert!(injection.contains("BETA=99"));
@@ -1243,10 +1252,8 @@ mod tests {
 
         // Build a minimal workspace on disk: top-level file, a crates/ dir with
         // two real crate names, plus entries the snapshot must exclude.
-        let dir = std::env::temp_dir().join(format!(
-            "barbatos-fork-facts-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("barbatos-fork-facts-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("crates").join("alpha-core")).unwrap();
         std::fs::create_dir_all(dir.join("crates").join("beta")).unwrap();
@@ -1261,8 +1268,14 @@ mod tests {
         assert!(facts.contains("crates"));
         assert!(facts.contains("alpha-core"));
         assert!(facts.contains("beta"));
-        assert!(!facts.contains("target"), "target/ must be excluded: {facts}");
-        assert!(!facts.contains(".hidden"), "dotfiles must be excluded: {facts}");
+        assert!(
+            !facts.contains("target"),
+            "target/ must be excluded: {facts}"
+        );
+        assert!(
+            !facts.contains(".hidden"),
+            "dotfiles must be excluded: {facts}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1290,19 +1303,28 @@ mod tests {
         let sys = by_name("sys_probe");
         let p = props(&sys);
         assert!(p.contains(&"target".to_string()) && !p.contains(&"unit".to_string()));
-        assert_eq!(sys["function"]["parameters"]["required"], serde_json::json!(["probe"]));
+        assert_eq!(
+            sys["function"]["parameters"]["required"],
+            serde_json::json!(["probe"])
+        );
 
         let patch = by_name("sandbox_patch");
         let p = props(&patch);
         for k in ["repo", "file_path", "old_text", "new_text"] {
-            assert!(p.contains(&k.to_string()), "sandbox_patch missing {k}: {p:?}");
+            assert!(
+                p.contains(&k.to_string()),
+                "sandbox_patch missing {k}: {p:?}"
+            );
         }
         assert!(!p.contains(&"patch".to_string()));
 
         let test = by_name("sandbox_test");
         let p = props(&test);
         for k in ["repo", "runner", "target", "timeout_s"] {
-            assert!(p.contains(&k.to_string()), "sandbox_test missing {k}: {p:?}");
+            assert!(
+                p.contains(&k.to_string()),
+                "sandbox_test missing {k}: {p:?}"
+            );
         }
         assert!(!p.contains(&"command".to_string()));
 
@@ -1360,7 +1382,10 @@ mod tests {
         match dec {
             barbatos_tir::TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
                 assert_eq!(tool_name, "fork_think");
-                assert!(reason.contains("currently disabled"), "unexpected reason: {reason}");
+                assert!(
+                    reason.contains("currently disabled"),
+                    "unexpected reason: {reason}"
+                );
             }
             other => panic!("expected RefusedTier1 when fork_enabled=false, got {other:?}"),
         }
@@ -1387,12 +1412,14 @@ mod tests {
         assert_eq!(a2["limit"].as_i64(), Some(50));
 
         // Attribute form `<function name="terminal">` and quoted `<function="terminal">`
-        let attr_form = "<function name=\"terminal\">\n<parameter=command>\nls -la\n</parameter>\n</function>";
+        let attr_form =
+            "<function name=\"terminal\">\n<parameter=command>\nls -la\n</parameter>\n</function>";
         let (n3, a3) = parse_qwen4_tool_call(attr_form).expect("attribute form must parse");
         assert_eq!(n3, "terminal");
         assert_eq!(a3["command"].as_str(), Some("ls -la"));
 
-        let quoted_eq = "<function=\"sys_probe\">\n<parameter=probe>\ngpu\n</parameter>\n</function>";
+        let quoted_eq =
+            "<function=\"sys_probe\">\n<parameter=probe>\ngpu\n</parameter>\n</function>";
         let (n4, a4) = parse_qwen4_tool_call(quoted_eq).expect("quoted `<function=` must parse");
         assert_eq!(n4, "sys_probe");
         assert_eq!(a4["probe"].as_str(), Some("gpu"));

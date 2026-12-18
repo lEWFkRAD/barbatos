@@ -177,8 +177,14 @@ fn check_q8_vs_ref(label: &str, got: &[u8], exp: &[u8], blocks: usize) {
         let o = b * 48;
         let gs = f32::from_le_bytes([got[o + 32], got[o + 33], got[o + 34], got[o + 35]]);
         let es = f32::from_le_bytes([exp[o + 32], exp[o + 33], exp[o + 34], exp[o + 35]]);
-        assert!(gs.is_finite() && es.is_finite(), "{label}: non-finite scale");
-        assert!((gs - es).abs() <= 1e-6 * es.abs().max(1.0), "{label}: scale diff");
+        assert!(
+            gs.is_finite() && es.is_finite(),
+            "{label}: non-finite scale"
+        );
+        assert!(
+            (gs - es).abs() <= 1e-6 * es.abs().max(1.0),
+            "{label}: scale diff"
+        );
         for j in 0..32 {
             let gq = got[o + j] as i8;
             let eq = exp[o + j] as i8;
@@ -227,9 +233,8 @@ fn test_hc_batch64(stream: &CudaStream) {
     let h_inj: Vec<u16> = (0..HC_COUNT * HC_DIM)
         .map(|_| f32_to_bf16_bits(next_f32(&mut st) * 0.125))
         .collect();
-    let inj_bytes = unsafe {
-        std::slice::from_raw_parts(h_inj.as_ptr() as *const u8, h_inj.len() * 2)
-    };
+    let inj_bytes =
+        unsafe { std::slice::from_raw_parts(h_inj.as_ptr() as *const u8, h_inj.len() * 2) };
     let h_norm: Vec<f32> = (0..MAX_ROWS * HC_DIM).map(|_| next_f32(&mut st)).collect();
 
     let d_down = upload(&h_down, stream);
@@ -358,11 +363,24 @@ fn test_hc_batch64(stream: &CudaStream) {
         check_vs_ref(&format!("{label} mixed"), &mixed, &mixed_ref, 1e-4);
         check_q8_vs_ref(&format!("{label} q8"), &q8, &q8_ref, rows * (H_DIM / 32));
         check_tail(&format!("{label} z"), &d_z, rows * LOWRANK * 4, stream);
-        check_tail(&format!("{label} inj"), &d_inj_out, rows * HC_COUNT * 4, stream);
-        check_tail(&format!("{label} mixed"), &d_mixed, rows * H_DIM * 4, stream);
+        check_tail(
+            &format!("{label} inj"),
+            &d_inj_out,
+            rows * HC_COUNT * 4,
+            stream,
+        );
+        check_tail(
+            &format!("{label} mixed"),
+            &d_mixed,
+            rows * H_DIM * 4,
+            stream,
+        );
         let acts_after = read_bytes(&d_acts, acts0.len(), stream);
         let q8_bound = rows * (H_DIM / 32) * 48;
-        assert!(acts_after[q8_bound..] == acts0[q8_bound..], "{label}: acts tail changed");
+        assert!(
+            acts_after[q8_bound..] == acts0[q8_bound..],
+            "{label}: acts tail changed"
+        );
 
         // graph capture + replay
         poison_one(&mut d_z, stream);
@@ -386,8 +404,18 @@ fn test_hc_batch64(stream: &CudaStream) {
         check_bits(&format!("{label} replay vs eager z"), &z2, &z);
         check_bits(&format!("{label} replay vs eager inj"), &inj2, &inj);
         check_bits(&format!("{label} replay vs eager mixed"), &mixed2, &mixed);
-        check_tail(&format!("{label} replay z"), &d_z, rows * LOWRANK * 4, stream);
-        check_tail(&format!("{label} replay mixed"), &d_mixed, rows * H_DIM * 4, stream);
+        check_tail(
+            &format!("{label} replay z"),
+            &d_z,
+            rows * LOWRANK * 4,
+            stream,
+        );
+        check_tail(
+            &format!("{label} replay mixed"),
+            &d_mixed,
+            rows * H_DIM * 4,
+            stream,
+        );
         eprintln!("PASS {label} eager+graph-replay");
     }
 }
@@ -408,9 +436,8 @@ fn test_shexp_batch64(stream: &CudaStream) {
     let gate_inp: Vec<u16> = (0..IN_DIM)
         .map(|_| f32_to_bf16_bits(next_f32(&mut st) * 0.125))
         .collect();
-    let gate_inp_bytes = unsafe {
-        std::slice::from_raw_parts(gate_inp.as_ptr() as *const u8, gate_inp.len() * 2)
-    };
+    let gate_inp_bytes =
+        unsafe { std::slice::from_raw_parts(gate_inp.as_ptr() as *const u8, gate_inp.len() * 2) };
     let x: Vec<f32> = (0..MAX_ROWS * IN_DIM).map(|_| next_f32(&mut st)).collect();
 
     let d_gate = upload(&gate, stream);
@@ -546,7 +573,12 @@ fn test_shexp_batch64(stream: &CudaStream) {
         stream.sync().unwrap();
         let out2 = read_f32(&d_out, rows * OUT_DIM, stream);
         check_bits(&format!("{label} replay vs eager out"), &out2, &out);
-        check_tail(&format!("{label} replay out"), &d_out, rows * OUT_DIM * 4, stream);
+        check_tail(
+            &format!("{label} replay out"),
+            &d_out,
+            rows * OUT_DIM * 4,
+            stream,
+        );
         eprintln!("PASS {label} eager+graph-replay");
     }
 }
@@ -591,7 +623,10 @@ fn test_gemm_preq_batch64(stream: &CudaStream) {
                     stream.raw(),
                 )
             };
-            assert_ne!(rc, 0, "preq_batch64 out_dim={out_dim} must reject rows={bad}");
+            assert_ne!(
+                rc, 0,
+                "preq_batch64 out_dim={out_dim} must reject rows={bad}"
+            );
         }
 
         for &rows in &ROW_CASES {
@@ -633,7 +668,12 @@ fn test_gemm_preq_batch64(stream: &CudaStream) {
             stream.sync().unwrap();
             let eager = read_f32(&d_out, rows * out_dim, stream);
             check_vs_ref(&format!("{label} eager"), &eager, &reference, 1e-3);
-            check_tail(&format!("{label} eager"), &d_out, rows * out_dim * 4, stream);
+            check_tail(
+                &format!("{label} eager"),
+                &d_out,
+                rows * out_dim * 4,
+                stream,
+            );
 
             poison_one(&mut d_out, stream);
             let guard = StreamCaptureGuard::begin(stream).unwrap();
@@ -645,7 +685,12 @@ fn test_gemm_preq_batch64(stream: &CudaStream) {
             let replay = read_f32(&d_out, rows * out_dim, stream);
             check_vs_ref(&format!("{label} replay"), &replay, &reference, 1e-3);
             check_bits(&format!("{label} replay vs eager"), &replay, &eager);
-            check_tail(&format!("{label} replay"), &d_out, rows * out_dim * 4, stream);
+            check_tail(
+                &format!("{label} replay"),
+                &d_out,
+                rows * out_dim * 4,
+                stream,
+            );
             eprintln!("PASS {label} eager+graph-replay");
         }
     }
@@ -711,12 +756,24 @@ fn test_gemm_q6_batch64(stream: &CudaStream) {
     for &bad in &INVALID_ROWS {
         let rc = unsafe {
             ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                w_ptrs[0], out_ptrs[0], d_i32[0],
-                w_ptrs[1], out_ptrs[1], d_i32[1],
-                w_ptrs[2], out_ptrs[2], d_i32[2],
-                w_ptrs[3], out_ptrs[3], d_i32[3],
-                w_ptrs[4], out_ptrs[4], d_i32[4],
-                w_ptrs[5], out_ptrs[5], d_i32[5],
+                w_ptrs[0],
+                out_ptrs[0],
+                d_i32[0],
+                w_ptrs[1],
+                out_ptrs[1],
+                d_i32[1],
+                w_ptrs[2],
+                out_ptrs[2],
+                d_i32[2],
+                w_ptrs[3],
+                out_ptrs[3],
+                d_i32[3],
+                w_ptrs[4],
+                out_ptrs[4],
+                d_i32[4],
+                w_ptrs[5],
+                out_ptrs[5],
+                d_i32[5],
                 d_q8.as_ptr(),
                 bad,
                 IN_DIM as i32,
@@ -758,12 +815,24 @@ fn test_gemm_q6_batch64(stream: &CudaStream) {
         let q6_x = d_q8.as_ptr();
         let call = |stream: &CudaStream| unsafe {
             check(ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                w_ptrs[0], out_ptrs[0], d_i32[0],
-                w_ptrs[1], out_ptrs[1], d_i32[1],
-                w_ptrs[2], out_ptrs[2], d_i32[2],
-                w_ptrs[3], out_ptrs[3], d_i32[3],
-                w_ptrs[4], out_ptrs[4], d_i32[4],
-                w_ptrs[5], out_ptrs[5], d_i32[5],
+                w_ptrs[0],
+                out_ptrs[0],
+                d_i32[0],
+                w_ptrs[1],
+                out_ptrs[1],
+                d_i32[1],
+                w_ptrs[2],
+                out_ptrs[2],
+                d_i32[2],
+                w_ptrs[3],
+                out_ptrs[3],
+                d_i32[3],
+                w_ptrs[4],
+                out_ptrs[4],
+                d_i32[4],
+                w_ptrs[5],
+                out_ptrs[5],
+                d_i32[5],
                 q6_x,
                 rows as i32,
                 IN_DIM as i32,
@@ -778,7 +847,12 @@ fn test_gemm_q6_batch64(stream: &CudaStream) {
             let n = rows * DIMS[k];
             let got = read_f32(&d_out[pos], n, stream);
             check_vs_ref(&format!("{label} eager slot={k}"), &got, &refs[pos], 1e-3);
-            check_tail(&format!("{label} eager slot={k}"), &d_out[pos], n * 4, stream);
+            check_tail(
+                &format!("{label} eager slot={k}"),
+                &d_out[pos],
+                n * 4,
+                stream,
+            );
             eagers.push(got);
         }
 
@@ -796,8 +870,17 @@ fn test_gemm_q6_batch64(stream: &CudaStream) {
         for (pos, &k) in active.iter().enumerate() {
             let n = rows * DIMS[k];
             let got = read_f32(&d_out[pos], n, stream);
-            check_bits(&format!("{label} replay vs eager slot={k}"), &got, &eagers[pos]);
-            check_tail(&format!("{label} replay slot={k}"), &d_out[pos], n * 4, stream);
+            check_bits(
+                &format!("{label} replay vs eager slot={k}"),
+                &got,
+                &eagers[pos],
+            );
+            check_tail(
+                &format!("{label} replay slot={k}"),
+                &d_out[pos],
+                n * 4,
+                stream,
+            );
         }
         eprintln!("PASS {label} eager+graph-replay");
     }
@@ -829,7 +912,10 @@ fn test_bf16_gemm_64(stream: &CudaStream) {
                     stream.raw(),
                 )
             };
-            assert_ne!(rc, 0, "bf16_gemm_64 {out_dim}x{in_dim} must reject rows={bad}");
+            assert_ne!(
+                rc, 0,
+                "bf16_gemm_64 {out_dim}x{in_dim} must reject rows={bad}"
+            );
         }
 
         for &rows in &ROW_CASES {
@@ -871,7 +957,12 @@ fn test_bf16_gemm_64(stream: &CudaStream) {
             stream.sync().unwrap();
             let eager = read_f32(&d_out, rows * out_dim, stream);
             check_vs_ref(&format!("{label} eager"), &eager, &reference, 3e-3);
-            check_tail(&format!("{label} eager"), &d_out, rows * out_dim * 4, stream);
+            check_tail(
+                &format!("{label} eager"),
+                &d_out,
+                rows * out_dim * 4,
+                stream,
+            );
 
             poison_one(&mut d_out, stream);
             let guard = StreamCaptureGuard::begin(stream).unwrap();
@@ -883,7 +974,12 @@ fn test_bf16_gemm_64(stream: &CudaStream) {
             let replay = read_f32(&d_out, rows * out_dim, stream);
             check_vs_ref(&format!("{label} replay"), &replay, &reference, 3e-3);
             check_bits(&format!("{label} replay vs eager"), &replay, &eager);
-            check_tail(&format!("{label} replay"), &d_out, rows * out_dim * 4, stream);
+            check_tail(
+                &format!("{label} replay"),
+                &d_out,
+                rows * out_dim * 4,
+                stream,
+            );
             eprintln!("PASS {label} eager+graph-replay");
         }
     }
@@ -957,13 +1053,16 @@ fn test_moe_decode_bench(stream: &CudaStream) {
 
     for &rows in &[32usize, 48, 64] {
         let mut st = rng ^ (rows as u64).wrapping_mul(0x9e37_79b9);
-        let x_h: Vec<f32> = (0..rows * N_EMBD).map(|_| next_f32(&mut st) * 1.5).collect();
+        let x_h: Vec<f32> = (0..rows * N_EMBD)
+            .map(|_| next_f32(&mut st) * 1.5)
+            .collect();
         let mut ids_h = Vec::with_capacity(rows * K);
         let mut wts_h = Vec::with_capacity(rows * K);
         for r in 0..rows {
             let mut chosen = Vec::with_capacity(K);
             while chosen.len() < K {
-                let e = ((r * 3 + chosen.len() * 31 + next_u32(&mut st) as usize) % N_EXPERT) as i32;
+                let e =
+                    ((r * 3 + chosen.len() * 31 + next_u32(&mut st) as usize) % N_EXPERT) as i32;
                 if !chosen.contains(&e) {
                     chosen.push(e);
                 }
@@ -980,14 +1079,17 @@ fn test_moe_decode_bench(stream: &CudaStream) {
         let mut d_out_mxf = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
         let mut scratch_gu = DeviceBuf::alloc(rows * K * N_FF * 4).unwrap();
         let mut scratch_aux = DeviceBuf::alloc(36 * 1024 * 1024).unwrap();
-        d_x.copy_from_host_async(common::f32_as_bytes(&x_h), stream).unwrap();
+        d_x.copy_from_host_async(common::f32_as_bytes(&x_h), stream)
+            .unwrap();
         d_ids
             .copy_from_host_async(
                 unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
                 stream,
             )
             .unwrap();
-        d_wts.copy_from_host_async(common::f32_as_bytes(&wts_h), stream).unwrap();
+        d_wts
+            .copy_from_host_async(common::f32_as_bytes(&wts_h), stream)
+            .unwrap();
         scratch_gu.zero_async(stream).unwrap();
         scratch_aux.zero_async(stream).unwrap();
         stream.sync().unwrap();
@@ -1001,12 +1103,21 @@ fn test_moe_decode_bench(stream: &CudaStream) {
         let run_ref = |out: &mut DeviceBuf, gu: &mut DeviceBuf, aux: &mut DeviceBuf| {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
-                    x, ids, wts, ptrs,
+                    x,
+                    ids,
+                    wts,
+                    ptrs,
                     gu.as_mut_ptr() as *mut f32,
                     out.as_mut_ptr() as *mut f32,
                     aux.as_mut_ptr(),
-                    rows as i32, N_EMBD as i32, N_FF as i32, K as i32,
-                    40, 0.0, 0.0, raw_st,
+                    rows as i32,
+                    N_EMBD as i32,
+                    N_FF as i32,
+                    K as i32,
+                    40,
+                    0.0,
+                    0.0,
+                    raw_st,
                 )
             })
             .unwrap();
@@ -1014,13 +1125,21 @@ fn test_moe_decode_bench(stream: &CudaStream) {
         let run_mxf = |out: &mut DeviceBuf, gu: &mut DeviceBuf, aux: &mut DeviceBuf| {
             check(unsafe {
                 barbatos_moe_prefill_mxf4_f32(
-                    x, ids, wts, ptrs,
+                    x,
+                    ids,
+                    wts,
+                    ptrs,
                     gu.as_mut_ptr() as *mut f32,
                     out.as_mut_ptr() as *mut f32,
                     aux.as_mut_ptr(),
                     36 * 1024 * 1024,
-                    rows as i32, N_EMBD as i32, N_FF as i32, K as i32,
-                    0.0, 0.0, raw_st,
+                    rows as i32,
+                    N_EMBD as i32,
+                    N_FF as i32,
+                    K as i32,
+                    0.0,
+                    0.0,
+                    raw_st,
                 )
             })
             .unwrap();
@@ -1036,7 +1155,10 @@ fn test_moe_decode_bench(stream: &CudaStream) {
         let mut na = 0.0f64;
         let mut nb = 0.0f64;
         for (&a, &b) in ref_h.iter().zip(mxf_h.iter()) {
-            assert!(a.is_finite() && b.is_finite(), "MoE rows={rows}: non-finite");
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "MoE rows={rows}: non-finite"
+            );
             dot += a as f64 * b as f64;
             na += a as f64 * a as f64;
             nb += b as f64 * b as f64;

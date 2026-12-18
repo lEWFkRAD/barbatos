@@ -25,9 +25,7 @@ const MAX_DECODE_GRAPHS: usize = 128;
 fn validate_loop_mode(mode: LoopScheduleMode, all_rows_logits: bool) -> Result<()> {
     if let LoopScheduleMode::Contrastive { alpha } = mode {
         if !alpha.is_finite() || !(0.0..=2.0).contains(&alpha) {
-            bail!(
-                "invalid LoopCD contrastive alpha {alpha}: must be finite and in 0.0..=2.0"
-            );
+            bail!("invalid LoopCD contrastive alpha {alpha}: must be finite and in 0.0..=2.0");
         }
         if all_rows_logits {
             bail!("LoopCD Contrastive mode is not supported when all_rows_logits is enabled");
@@ -58,7 +56,13 @@ pub struct SlotMicroGpu {
 }
 
 impl SlotMicroGpu {
-    pub fn alloc(n_swa_visits: usize, n_visits: usize, swa_window: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
+    pub fn alloc(
+        n_swa_visits: usize,
+        n_visits: usize,
+        swa_window: usize,
+        n_embd: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         // Power-of-2 SWA ring capacity so attention uses 1-cycle bitmask (pk & (cap-1)) instead of 30-cycle IDIV!
         let swa_cap = (swa_window + MAX_EXEC_ROWS).next_power_of_two();
         Self::alloc_with_window_cap(n_swa_visits, n_visits, swa_cap, swa_window, n_embd, stream)
@@ -67,7 +71,13 @@ impl SlotMicroGpu {
     /// Allocate micro-state with an explicit power-of-2 `swa_cap` (e.g. `2048` in Dual-Motor mode ->
     /// `179.5 MiB/slot`, reclaiming `9.37 GiB` VRAM vs `8192`!).
     /// Enforces `swa_cap > 1024` (at least `(1024 + 1).next_power_of_two() == 2048`).
-    pub fn alloc_with_cap(n_swa_visits: usize, n_visits: usize, swa_cap: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
+    pub fn alloc_with_cap(
+        n_swa_visits: usize,
+        n_visits: usize,
+        swa_cap: usize,
+        n_embd: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         Self::alloc_with_window_cap(n_swa_visits, n_visits, swa_cap, 1024, n_embd, stream)
     }
 
@@ -133,22 +143,46 @@ impl SlotMicroGpu {
     }
 
     pub fn zero_all(&mut self, stream: &CudaStream) -> Result<()> {
-        for b in &mut self.swa_k { b.zero_async(stream)?; }
-        for b in &mut self.swa_v { b.zero_async(stream)?; }
-        for b in &mut self.k_ring { b.zero_async(stream)?; }
-        for b in &mut self.v_ring { b.zero_async(stream)?; }
-        for b in &mut self.a_ring { b.zero_async(stream)?; }
-        for b in &mut self.m_ring { b.zero_async(stream)?; }
+        for b in &mut self.swa_k {
+            b.zero_async(stream)?;
+        }
+        for b in &mut self.swa_v {
+            b.zero_async(stream)?;
+        }
+        for b in &mut self.k_ring {
+            b.zero_async(stream)?;
+        }
+        for b in &mut self.v_ring {
+            b.zero_async(stream)?;
+        }
+        for b in &mut self.a_ring {
+            b.zero_async(stream)?;
+        }
+        for b in &mut self.m_ring {
+            b.zero_async(stream)?;
+        }
         Ok(())
     }
 
     pub fn copy_into(&self, dst: &mut SlotMicroGpu, stream: &CudaStream) -> Result<()> {
-        for (s, d) in self.swa_k.iter().zip(dst.swa_k.iter_mut()) { d.copy_from_device_async(s, stream)?; }
-        for (s, d) in self.swa_v.iter().zip(dst.swa_v.iter_mut()) { d.copy_from_device_async(s, stream)?; }
-        for (s, d) in self.k_ring.iter().zip(dst.k_ring.iter_mut()) { d.copy_from_device_async(s, stream)?; }
-        for (s, d) in self.v_ring.iter().zip(dst.v_ring.iter_mut()) { d.copy_from_device_async(s, stream)?; }
-        for (s, d) in self.a_ring.iter().zip(dst.a_ring.iter_mut()) { d.copy_from_device_async(s, stream)?; }
-        for (s, d) in self.m_ring.iter().zip(dst.m_ring.iter_mut()) { d.copy_from_device_async(s, stream)?; }
+        for (s, d) in self.swa_k.iter().zip(dst.swa_k.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
+        for (s, d) in self.swa_v.iter().zip(dst.swa_v.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
+        for (s, d) in self.k_ring.iter().zip(dst.k_ring.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
+        for (s, d) in self.v_ring.iter().zip(dst.v_ring.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
+        for (s, d) in self.a_ring.iter().zip(dst.a_ring.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
+        for (s, d) in self.m_ring.iter().zip(dst.m_ring.iter_mut()) {
+            d.copy_from_device_async(s, stream)?;
+        }
         Ok(())
     }
 }
@@ -178,7 +212,8 @@ impl MicroSlotTables {
 
         let upload_u64s = |addrs: &[u64]| -> Result<DeviceBuf> {
             let mut dev = DeviceBuf::alloc(addrs.len() * 8)?;
-            let raw = unsafe { std::slice::from_raw_parts(addrs.as_ptr() as *const u8, addrs.len() * 8) };
+            let raw =
+                unsafe { std::slice::from_raw_parts(addrs.as_ptr() as *const u8, addrs.len() * 8) };
             dev.copy_from_host_async(raw, stream)?;
             Ok(dev)
         };
@@ -220,7 +255,10 @@ impl MicroSlotTables {
     }
 
     pub fn identity_key(&self) -> u64 {
-        self.k_ring_tbl.first().map(|b| b.device_addr()).unwrap_or(0)
+        self.k_ring_tbl
+            .first()
+            .map(|b| b.device_addr())
+            .unwrap_or(0)
     }
 }
 
@@ -349,7 +387,14 @@ struct ExecScratch {
 const MAX_VERIFY_LOGIT_ROWS: usize = 16; // up to 16 batched decode / speculative verify rows
 
 impl ExecScratch {
-    fn alloc(max_rows: usize, n_embd: usize, n_ff: usize, gate_rank: usize, unpadded_vocab: usize, max_pages: usize) -> Result<Self> {
+    fn alloc(
+        max_rows: usize,
+        n_embd: usize,
+        n_ff: usize,
+        gate_rank: usize,
+        unpadded_vocab: usize,
+        max_pages: usize,
+    ) -> Result<Self> {
         let re = max_rows * n_embd * 4;
         let role = [
             DeviceBuf::alloc(re)?,
@@ -393,7 +438,9 @@ impl ExecScratch {
             early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
             argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
             sample_params_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * 32)?,
-            pinned_io: PinnedBuf::alloc((16 * max_rows * 8 + max_pages * 9 + 4096).max(512 * 1024))?,
+            pinned_io: PinnedBuf::alloc(
+                (16 * max_rows * 8 + max_pages * 9 + 4096).max(512 * 1024),
+            )?,
             pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
             pos_dev: DeviceBuf::alloc(max_rows * 4)?,
@@ -452,7 +499,11 @@ const BUF_H0: usize = 6;
 const BUF_H1: usize = 7;
 
 impl Inkling2Executor {
-    pub fn new(weights: Inkling2Weights, stream: CudaStream, max_context_tokens: usize) -> Result<Self> {
+    pub fn new(
+        weights: Inkling2Weights,
+        stream: CudaStream,
+        max_context_tokens: usize,
+    ) -> Result<Self> {
         let g = &weights.geo;
         let max_pages = max_context_tokens.div_ceil(BARBATOS_PAGE_TOKENS) + 8;
         let mut scratch = ExecScratch::alloc(
@@ -503,7 +554,12 @@ impl Inkling2Executor {
         &self.scratch.pos_dev
     }
 
-    pub fn set_sampling_filter(&mut self, top_k: Option<i32>, top_p: Option<f32>, min_p: Option<f32>) {
+    pub fn set_sampling_filter(
+        &mut self,
+        top_k: Option<i32>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+    ) {
         self.sample_top_k = top_k.unwrap_or(40).max(0);
         self.sample_top_p = top_p
             .filter(|v| v.is_finite())
@@ -516,7 +572,12 @@ impl Inkling2Executor {
     }
 
     fn upload_sample_params(&mut self, temperature: f32) -> Result<()> {
-        self.upload_sample_params_with_filter(temperature, self.sample_top_k, self.sample_top_p, self.sample_min_p)
+        self.upload_sample_params_with_filter(
+            temperature,
+            self.sample_top_k,
+            self.sample_top_p,
+            self.sample_min_p,
+        )
     }
 
     pub fn upload_sample_params_with_filter(
@@ -531,8 +592,16 @@ impl Inkling2Executor {
         } else {
             0.0f32
         };
-        let top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
-        let min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
+        let top_p = if top_p.is_finite() {
+            top_p.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let min_p = if min_p.is_finite() {
+            min_p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let inv_bits = inv_temp.to_bits();
         if inv_bits == 0 && self.last_inv_temp_bits == 0 {
             return Ok(());
@@ -558,9 +627,11 @@ impl Inkling2Executor {
             p[off + 24..off + 28].copy_from_slice(&0u32.to_le_bytes());
             p[off + 28..off + 32].copy_from_slice(&0u32.to_le_bytes());
         }
-        self.scratch
-            .sample_params_dev
-            .copy_range_h2d_async(0, &self.scratch.pinned_io.as_slice()[off..off + 32], &self.stream)?;
+        self.scratch.sample_params_dev.copy_range_h2d_async(
+            0,
+            &self.scratch.pinned_io.as_slice()[off..off + 32],
+            &self.stream,
+        )?;
         self.last_inv_temp_bits = inv_bits;
         Ok(())
     }
@@ -591,8 +662,16 @@ impl Inkling2Executor {
             for (r, &(temp, top_k, top_p, min_p)) in sampling.iter().enumerate().take(rows) {
                 let is_sampled = temp.is_finite() && temp > 0.0;
                 let inv_temp = if is_sampled { 1.0f32 / temp } else { 0.0f32 };
-                let eff_top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
-                let eff_min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
+                let eff_top_p = if top_p.is_finite() {
+                    top_p.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let eff_min_p = if min_p.is_finite() {
+                    min_p.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let eff_top_k = top_k.max(0);
                 let seed = if is_sampled {
                     self.sample_rng_step = self.sample_rng_step.wrapping_add(1);
@@ -610,9 +689,11 @@ impl Inkling2Executor {
                 p[dst + 28..dst + 32].copy_from_slice(&0u32.to_le_bytes());
             }
         }
-        self.scratch
-            .sample_params_dev
-            .copy_range_h2d_async(0, &self.scratch.pinned_io.as_slice()[off..off + byte_len], &self.stream)?;
+        self.scratch.sample_params_dev.copy_range_h2d_async(
+            0,
+            &self.scratch.pinned_io.as_slice()[off..off + byte_len],
+            &self.stream,
+        )?;
         // Force next single-row call to clear `per_row = 0` when per-row mode was used
         self.last_inv_temp_bits = if any_temp { u32::MAX } else { 0 };
         Ok(())
@@ -652,33 +733,52 @@ impl Inkling2Executor {
             }
         }
         let p = self.scratch.pinned_io.as_slice();
-        self.scratch.tok_dev.copy_from_host_async(&p[base..base + rows * 4], st)?;
-        self.scratch.pos_dev.copy_from_host_async(&p[base + rows * 4..base + rows * 8], st)?;
+        self.scratch
+            .tok_dev
+            .copy_from_host_async(&p[base..base + rows * 4], st)?;
+        self.scratch
+            .pos_dev
+            .copy_from_host_async(&p[base + rows * 4..base + rows * 8], st)?;
 
         // Dirty-checked pinned page-table DMA starting at offset 4096 (disjoint from the 16-slot tok/pos ring!)
         const PAGE_TBL_BASE: usize = 16 * MAX_EXEC_ROWS * 8;
         if !page_ids.is_empty() && self.last_page_ids.as_slice() != page_ids {
             let byte_len = page_ids.len() * 4;
-            let pid_bytes = unsafe { std::slice::from_raw_parts(page_ids.as_ptr() as *const u8, byte_len) };
+            let pid_bytes =
+                unsafe { std::slice::from_raw_parts(page_ids.as_ptr() as *const u8, byte_len) };
             let off = PAGE_TBL_BASE;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
-                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(pid_bytes);
-                self.scratch.page_ids_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
+                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len]
+                    .copy_from_slice(pid_bytes);
+                self.scratch.page_ids_dev.copy_from_host_async(
+                    &self.scratch.pinned_io.as_slice()[off..off + byte_len],
+                    st,
+                )?;
             } else {
-                self.scratch.page_ids_dev.copy_from_host_async(pid_bytes, st)?;
+                self.scratch
+                    .page_ids_dev
+                    .copy_from_host_async(pid_bytes, st)?;
             }
             self.last_page_ids.clear();
             self.last_page_ids.extend_from_slice(page_ids);
         }
         if !res2_page_ids.is_empty() && self.last_res2_ids.as_slice() != res2_page_ids {
             let byte_len = res2_page_ids.len() * 4;
-            let rid_bytes = unsafe { std::slice::from_raw_parts(res2_page_ids.as_ptr() as *const u8, byte_len) };
+            let rid_bytes = unsafe {
+                std::slice::from_raw_parts(res2_page_ids.as_ptr() as *const u8, byte_len)
+            };
             let off = PAGE_TBL_BASE + page_ids.len() * 4;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
-                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(rid_bytes);
-                self.scratch.res2_ids_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
+                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len]
+                    .copy_from_slice(rid_bytes);
+                self.scratch.res2_ids_dev.copy_from_host_async(
+                    &self.scratch.pinned_io.as_slice()[off..off + byte_len],
+                    st,
+                )?;
             } else {
-                self.scratch.res2_ids_dev.copy_from_host_async(rid_bytes, st)?;
+                self.scratch
+                    .res2_ids_dev
+                    .copy_from_host_async(rid_bytes, st)?;
             }
             self.last_res2_ids.clear();
             self.last_res2_ids.extend_from_slice(res2_page_ids);
@@ -687,10 +787,16 @@ impl Inkling2Executor {
             let byte_len = page_encodings.len();
             let off = PAGE_TBL_BASE + page_ids.len() * 4 + res2_page_ids.len() * 4;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
-                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(page_encodings);
-                self.scratch.page_enc_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
+                self.scratch.pinned_io.as_mut_slice()[off..off + byte_len]
+                    .copy_from_slice(page_encodings);
+                self.scratch.page_enc_dev.copy_from_host_async(
+                    &self.scratch.pinned_io.as_slice()[off..off + byte_len],
+                    st,
+                )?;
             } else {
-                self.scratch.page_enc_dev.copy_from_host_async(page_encodings, st)?;
+                self.scratch
+                    .page_enc_dev
+                    .copy_from_host_async(page_encodings, st)?;
             }
             self.last_page_enc.clear();
             self.last_page_enc.extend_from_slice(page_encodings);
@@ -714,8 +820,17 @@ impl Inkling2Executor {
         dflash2: Option<(&mut Dflash2Runtime, usize)>,
     ) -> Result<u32> {
         self.decode_step_sampled_graph(
-            token, pos, micro, arena, page_ids, res2_page_ids, page_encodings,
-            overlay_layer_ptrs, mode, 0.0, dflash2,
+            token,
+            pos,
+            micro,
+            arena,
+            page_ids,
+            res2_page_ids,
+            page_encodings,
+            overlay_layer_ptrs,
+            mode,
+            0.0,
+            dflash2,
         )
     }
 
@@ -741,7 +856,9 @@ impl Inkling2Executor {
         self.upload_sample_params(temperature)?;
 
         let effective_passes = match mode {
-            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => {
+                self.weights.geo.loop_passes
+            }
             LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
         };
         let alpha_bits = match mode {
@@ -753,12 +870,12 @@ impl Inkling2Executor {
             .unwrap_or(0);
         let tap_capture = dflash2.as_ref().map(|(df, _)| {
             let tl = df.target_layers();
-            (
-                df.tap_buf.as_ptr() as *mut f32,
-                [tl[0], tl[1], tl[2]],
-            )
+            (df.tap_buf.as_ptr() as *mut f32, [tl[0], tl[1], tl[2]])
         });
-        let tap_addr = dflash2.as_ref().map(|(df, _)| df.tap_buf.device_addr()).unwrap_or(0);
+        let tap_addr = dflash2
+            .as_ref()
+            .map(|(df, _)| df.tap_buf.device_addr())
+            .unwrap_or(0);
         let key = GraphKey {
             rows: 1,
             batch_page_stride: 0,
@@ -808,9 +925,11 @@ impl Inkling2Executor {
             df.commit_taps(df_slot, &self.scratch.pos_dev, 0, 1, pos, &self.stream)?;
         }
 
-        self.scratch
-            .argmax_dev
-            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..4], &self.stream)?;
+        self.scratch.argmax_dev.copy_range_d2h_async(
+            0,
+            &mut self.scratch.pinned_io.as_mut_slice()[..4],
+            &self.stream,
+        )?;
         self.stream.sync()?;
         let id = i32::from_le_bytes(self.scratch.pinned_io.as_slice()[..4].try_into().unwrap());
         if id < 0 || (id as usize) >= self.weights.geo.unpadded_vocab {
@@ -914,20 +1033,28 @@ impl Inkling2Executor {
             p[pid_off..enc_off + enc_bytes].fill(0);
             for (r, it) in items.iter().enumerate() {
                 p[r * 4..(r + 1) * 4].copy_from_slice(&(it.token as i32).to_le_bytes());
-                p[pos_off + r * 4..pos_off + (r + 1) * 4].copy_from_slice(&(it.pos as i32).to_le_bytes());
-                p[slot_off + r * 4..slot_off + (r + 1) * 4].copy_from_slice(&(it.micro_idx as i32).to_le_bytes());
+                p[pos_off + r * 4..pos_off + (r + 1) * 4]
+                    .copy_from_slice(&(it.pos as i32).to_le_bytes());
+                p[slot_off + r * 4..slot_off + (r + 1) * 4]
+                    .copy_from_slice(&(it.micro_idx as i32).to_le_bytes());
 
                 let p_dst = pid_off + r * batch_page_stride * 4;
                 if !it.page_ids.is_empty() {
                     let src = unsafe {
-                        std::slice::from_raw_parts(it.page_ids.as_ptr() as *const u8, it.page_ids.len() * 4)
+                        std::slice::from_raw_parts(
+                            it.page_ids.as_ptr() as *const u8,
+                            it.page_ids.len() * 4,
+                        )
                     };
                     p[p_dst..p_dst + src.len()].copy_from_slice(src);
                 }
                 let r_dst = rid_off + r * batch_page_stride * 4;
                 if !it.res2_page_ids.is_empty() {
                     let src = unsafe {
-                        std::slice::from_raw_parts(it.res2_page_ids.as_ptr() as *const u8, it.res2_page_ids.len() * 4)
+                        std::slice::from_raw_parts(
+                            it.res2_page_ids.as_ptr() as *const u8,
+                            it.res2_page_ids.len() * 4,
+                        )
                     };
                     p[r_dst..r_dst + src.len()].copy_from_slice(src);
                 }
@@ -942,25 +1069,35 @@ impl Inkling2Executor {
         {
             let p = self.scratch.batch_pinned_io.as_slice();
             let st = &self.stream;
-            self.scratch.tok_dev.copy_from_host_async(&p[..tok_bytes], st)?;
-            self.scratch.pos_dev.copy_from_host_async(&p[pos_off..pos_off + tok_bytes], st)?;
-            self.scratch.batch_slots_dev.copy_from_host_async(&p[slot_off..slot_off + tok_bytes], st)?;
-            self.scratch.batch_page_ids_dev.copy_from_host_async(&p[pid_off..pid_off + pid_bytes], st)?;
-            self.scratch.batch_res2_ids_dev.copy_from_host_async(&p[rid_off..rid_off + rid_bytes], st)?;
-            self.scratch.batch_page_enc_dev.copy_from_host_async(&p[enc_off..enc_off + enc_bytes], st)?;
+            self.scratch
+                .tok_dev
+                .copy_from_host_async(&p[..tok_bytes], st)?;
+            self.scratch
+                .pos_dev
+                .copy_from_host_async(&p[pos_off..pos_off + tok_bytes], st)?;
+            self.scratch
+                .batch_slots_dev
+                .copy_from_host_async(&p[slot_off..slot_off + tok_bytes], st)?;
+            self.scratch
+                .batch_page_ids_dev
+                .copy_from_host_async(&p[pid_off..pid_off + pid_bytes], st)?;
+            self.scratch
+                .batch_res2_ids_dev
+                .copy_from_host_async(&p[rid_off..rid_off + rid_bytes], st)?;
+            self.scratch
+                .batch_page_enc_dev
+                .copy_from_host_async(&p[enc_off..enc_off + enc_bytes], st)?;
         }
 
         let tap_capture = dflash2.map(|df| {
             let tl = df.target_layers();
-            (
-                df.tap_buf.as_ptr() as *mut f32,
-                [tl[0], tl[1], tl[2]],
-            )
+            (df.tap_buf.as_ptr() as *mut f32, [tl[0], tl[1], tl[2]])
         });
         let tap_addr = dflash2.map(|df| df.tap_buf.device_addr()).unwrap_or(0);
 
         static PROFILE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let profile_batch = *PROFILE_BATCH.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_BATCH").is_some());
+        let profile_batch =
+            *PROFILE_BATCH.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_BATCH").is_some());
 
         if profile_batch {
             self.launch_forward_kernels(
@@ -979,7 +1116,9 @@ impl Inkling2Executor {
             )?;
         } else {
             let effective_passes = match mode {
-                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => {
+                    self.weights.geo.loop_passes
+                }
                 LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
             };
             let overlay_key = overlay_layer_ptrs
@@ -1034,9 +1173,11 @@ impl Inkling2Executor {
 
         // Read back sampled/argmax IDs for ALL rows (only 4*B bytes D2H!)
         let byte_len = rows * 4;
-        self.scratch
-            .argmax_dev
-            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
+        self.scratch.argmax_dev.copy_range_d2h_async(
+            0,
+            &mut self.scratch.pinned_io.as_mut_slice()[..byte_len],
+            &self.stream,
+        )?;
         self.stream.sync()?;
 
         let vocab = self.weights.geo.unpadded_vocab;
@@ -1076,8 +1217,17 @@ impl Inkling2Executor {
         dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
         self.verify_window_sampled(
-            tokens, pos0, micro, arena, page_ids, res2_page_ids, page_encodings,
-            overlay_layer_ptrs, mode, 0.0, dflash2,
+            tokens,
+            pos0,
+            micro,
+            arena,
+            page_ids,
+            res2_page_ids,
+            page_encodings,
+            overlay_layer_ptrs,
+            mode,
+            0.0,
+            dflash2,
         )
     }
 
@@ -1109,15 +1259,13 @@ impl Inkling2Executor {
 
         let tap_capture = dflash2.map(|df| {
             let tl = df.target_layers();
-            (
-                df.tap_buf.as_ptr() as *mut f32,
-                [tl[0], tl[1], tl[2]],
-            )
+            (df.tap_buf.as_ptr() as *mut f32, [tl[0], tl[1], tl[2]])
         });
         let tap_addr = dflash2.map(|df| df.tap_buf.device_addr()).unwrap_or(0);
 
         static PROFILE_VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let profile_verify = *PROFILE_VERIFY.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_VERIFY").is_some());
+        let profile_verify =
+            *PROFILE_VERIFY.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_VERIFY").is_some());
 
         if profile_verify {
             self.launch_forward_kernels(
@@ -1133,7 +1281,9 @@ impl Inkling2Executor {
             )?;
         } else {
             let effective_passes = match mode {
-                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => {
+                    self.weights.geo.loop_passes
+                }
                 LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
             };
             let alpha_bits = match mode {
@@ -1188,9 +1338,11 @@ impl Inkling2Executor {
         }
 
         let byte_len = rows * 4;
-        self.scratch
-            .argmax_dev
-            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
+        self.scratch.argmax_dev.copy_range_d2h_async(
+            0,
+            &mut self.scratch.pinned_io.as_mut_slice()[..byte_len],
+            &self.stream,
+        )?;
         self.stream.sync()?;
 
         let vocab = self.weights.geo.unpadded_vocab;
@@ -1263,10 +1415,7 @@ impl Inkling2Executor {
             let tap_capture = if is_last_chunk {
                 dflash2.as_ref().map(|(df, _)| {
                     let tl = df.target_layers();
-                    (
-                        df.tap_buf.as_ptr() as *mut f32,
-                        [tl[0], tl[1], tl[2]],
-                    )
+                    (df.tap_buf.as_ptr() as *mut f32, [tl[0], tl[1], tl[2]])
                 })
             } else {
                 None
@@ -1290,18 +1439,30 @@ impl Inkling2Executor {
                     // Only commit up to the last 512 tokens of a large prefill chunk (DFlash2 only needs recent context!)
                     let df_rows = take.min(512);
                     let df_row0 = take - df_rows;
-                    df.commit_taps(df_slot, &self.scratch.pos_dev, df_row0, df_rows, pos0 + off + df_row0, &self.stream)?;
+                    df.commit_taps(
+                        df_slot,
+                        &self.scratch.pos_dev,
+                        df_row0,
+                        df_rows,
+                        pos0 + off + df_row0,
+                        &self.stream,
+                    )?;
                 }
             }
             if want_logits {
                 let vocab = self.weights.geo.unpadded_vocab;
                 let bytes = vocab * 4;
-                self.scratch
-                    .logits
-                    .copy_range_d2h_async(0, &mut self.scratch.pinned_logits.as_mut_slice()[..bytes], &self.stream)?;
+                self.scratch.logits.copy_range_d2h_async(
+                    0,
+                    &mut self.scratch.pinned_logits.as_mut_slice()[..bytes],
+                    &self.stream,
+                )?;
                 self.stream.sync()?;
                 let slice_f32: &[f32] = unsafe {
-                    std::slice::from_raw_parts(self.scratch.pinned_logits.as_slice().as_ptr() as *const f32, vocab)
+                    std::slice::from_raw_parts(
+                        self.scratch.pinned_logits.as_slice().as_ptr() as *const f32,
+                        vocab,
+                    )
                 };
                 last_logits = Some(slice_f32.to_vec());
                 synced_at_end = true;
@@ -1348,12 +1509,28 @@ impl Inkling2Executor {
         )
     }
 
-    pub fn compact_page_to_residual_async(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
-        barbatos_cuda_sys::residual_compact_page(&arena.fp8_pool, fp8_page_id, &mut arena.res2_pool, res2_page_id, &self.stream)?;
+    pub fn compact_page_to_residual_async(
+        &self,
+        arena: &mut PagedKvArenaGpu,
+        fp8_page_id: u32,
+        res2_page_id: u32,
+    ) -> Result<()> {
+        barbatos_cuda_sys::residual_compact_page(
+            &arena.fp8_pool,
+            fp8_page_id,
+            &mut arena.res2_pool,
+            res2_page_id,
+            &self.stream,
+        )?;
         Ok(())
     }
 
-    pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
+    pub fn compact_page_to_residual(
+        &self,
+        arena: &mut PagedKvArenaGpu,
+        fp8_page_id: u32,
+        res2_page_id: u32,
+    ) -> Result<()> {
         self.compact_page_to_residual_async(arena, fp8_page_id, res2_page_id)?;
         self.stream.sync()?;
         Ok(())
@@ -1398,13 +1575,16 @@ impl KernelCtx<'_> {
             || (!is_batch_target
                 && rows > 1
                 && compute_argmax
-                && *PROFILE_VERIFY.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_VERIFY").is_some()))
+                && *PROFILE_VERIFY
+                    .get_or_init(|| std::env::var_os("BARBATOS_PROFILE_VERIFY").is_some()))
             || (!is_batch_target
                 && rows > 1
                 && !compute_argmax
-                && *PROFILE_PREFILL.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_PREFILL").is_some()))
+                && *PROFILE_PREFILL
+                    .get_or_init(|| std::env::var_os("BARBATOS_PROFILE_PREFILL").is_some()))
             || (is_batch_target
-                && *PROFILE_BATCH.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_BATCH").is_some()));
+                && *PROFILE_BATCH
+                    .get_or_init(|| std::env::var_os("BARBATOS_PROFILE_BATCH").is_some()));
         let stream = self.stream;
         let mut prof_events: Vec<(usize, CudaEvent)> = Vec::new();
         let mut rec_ev = |bucket: usize| {
@@ -1449,7 +1629,9 @@ impl KernelCtx<'_> {
         let active_visits: Vec<usize> = g
             .visits
             .iter()
-            .filter(|v| v.layer < g.loop_start || v.layer >= g.loop_end || v.pass < effective_passes)
+            .filter(|v| {
+                v.layer < g.loop_start || v.layer >= g.loop_end || v.pass < effective_passes
+            })
             .map(|v| v.visit_idx)
             .collect();
 
@@ -1468,15 +1650,16 @@ impl KernelCtx<'_> {
                 let tap_bytes = tap_rows * e * 4;
                 for (slot_k, &tv) in tap_visits.iter().enumerate() {
                     if vi == tv {
-                        let dst = unsafe { tap_ptr.add((slot_k * MAX_EXEC_ROWS + tap_row0) * e) as *mut std::ffi::c_void };
-                        let src = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(tap_row0 * e) as *const std::ffi::c_void };
+                        let dst = unsafe {
+                            tap_ptr.add((slot_k * MAX_EXEC_ROWS + tap_row0) * e)
+                                as *mut std::ffi::c_void
+                        };
+                        let src = unsafe {
+                            (self.scratch.role[hid].as_ptr() as *const f32).add(tap_row0 * e)
+                                as *const std::ffi::c_void
+                        };
                         check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                dst,
-                                src,
-                                tap_bytes,
-                                st,
-                            )
+                            ffi::barbatos_cuda_memcpy_d2d_async(dst, src, tap_bytes, st)
                         })?;
                     }
                 }
@@ -1493,7 +1676,11 @@ impl KernelCtx<'_> {
             let nx_visit = active_visits.get(step_idx + 1).map(|&ni| g.visits[ni]);
             let out_buf = if let Some(nx) = nx_visit {
                 if nx.layer == g.loop_start {
-                    if nx.pass == 0 { BUF_PRE } else { BUF_BANKOUT }
+                    if nx.pass == 0 {
+                        BUF_PRE
+                    } else {
+                        BUF_BANKOUT
+                    }
                 } else if nx.layer == g.loop_start + g.attn_res_block_size {
                     mid_buf(nx.pass)
                 } else if nx.layer == g.loop_end {
@@ -1518,9 +1705,21 @@ impl KernelCtx<'_> {
             mix_ptrs[blocks.len()] = self.scratch.role[hid].as_ptr() as *const f32;
             let n_states = blocks.len() + 1;
 
-            let q_norm_w = if lw.is_full { lw.attn_q_norm.as_ref().unwrap() } else { lw.attn_norm.as_ref().unwrap() };
-            let k_norm_w = if lw.is_full { lw.attn_k_norm.as_ref().unwrap() } else { lw.attn_norm.as_ref().unwrap() };
-            let v_norm_w = if lw.is_full { lw.attn_v_norm.as_ref().unwrap() } else { lw.attn_norm.as_ref().unwrap() };
+            let q_norm_w = if lw.is_full {
+                lw.attn_q_norm.as_ref().unwrap()
+            } else {
+                lw.attn_norm.as_ref().unwrap()
+            };
+            let k_norm_w = if lw.is_full {
+                lw.attn_k_norm.as_ref().unwrap()
+            } else {
+                lw.attn_norm.as_ref().unwrap()
+            };
+            let v_norm_w = if lw.is_full {
+                lw.attn_v_norm.as_ref().unwrap()
+            } else {
+                lw.attn_norm.as_ref().unwrap()
+            };
 
             if !has_msgs && l > 0 {
                 // Multi-row super-kernel fusing attnres_mix + rmsnorm + Q8_1 quantization in ONE launch!
@@ -1635,19 +1834,33 @@ impl KernelCtx<'_> {
             let distinct_kv = lw.is_full || has_msgs;
             let q8_slot_bytes = rows * (e / 32) * 48;
             let xq_q8 = self.scratch.q8_act.as_ptr();
-            let xk_q8 = unsafe { (xq_q8 as *const u8).add(q8_slot_bytes) as *const std::ffi::c_void };
-            let xv_q8 = unsafe { (xq_q8 as *const u8).add(2 * q8_slot_bytes) as *const std::ffi::c_void };
+            let xk_q8 =
+                unsafe { (xq_q8 as *const u8).add(q8_slot_bytes) as *const std::ffi::c_void };
+            let xv_q8 =
+                unsafe { (xq_q8 as *const u8).add(2 * q8_slot_bytes) as *const std::ffi::c_void };
 
             // Q, K, V are ALREADY Q8_1-quantized in q8_act[0..3]! Zero quantize launches!
             if !distinct_kv {
                 check(unsafe {
                     ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                        lw.attn_q.as_ptr(), self.scratch.yq.as_mut_ptr() as *mut f32, 3072,
-                        lw.attn_rel.as_ptr(), self.scratch.yr.as_mut_ptr() as *mut f32, 384,
-                        lw.attn_gate.as_ptr(), self.scratch.ygate.as_mut_ptr() as *mut f32, 3072,
-                        lw.attn_sink.as_ptr(), self.scratch.ysink.as_mut_ptr() as *mut f32, 24,
-                        lw.attn_k.as_ptr(), self.scratch.yk.as_mut_ptr() as *mut f32, 1024,
-                        lw.attn_v.as_ptr(), self.scratch.yv.as_mut_ptr() as *mut f32, 1024,
+                        lw.attn_q.as_ptr(),
+                        self.scratch.yq.as_mut_ptr() as *mut f32,
+                        3072,
+                        lw.attn_rel.as_ptr(),
+                        self.scratch.yr.as_mut_ptr() as *mut f32,
+                        384,
+                        lw.attn_gate.as_ptr(),
+                        self.scratch.ygate.as_mut_ptr() as *mut f32,
+                        3072,
+                        lw.attn_sink.as_ptr(),
+                        self.scratch.ysink.as_mut_ptr() as *mut f32,
+                        24,
+                        lw.attn_k.as_ptr(),
+                        self.scratch.yk.as_mut_ptr() as *mut f32,
+                        1024,
+                        lw.attn_v.as_ptr(),
+                        self.scratch.yv.as_mut_ptr() as *mut f32,
+                        1024,
                         xq_q8,
                         rows as i32,
                         e as i32,
@@ -1657,12 +1870,24 @@ impl KernelCtx<'_> {
             } else {
                 check(unsafe {
                     ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                        lw.attn_q.as_ptr(), self.scratch.yq.as_mut_ptr() as *mut f32, 3072,
-                        lw.attn_rel.as_ptr(), self.scratch.yr.as_mut_ptr() as *mut f32, 384,
-                        lw.attn_gate.as_ptr(), self.scratch.ygate.as_mut_ptr() as *mut f32, 3072,
-                        lw.attn_sink.as_ptr(), self.scratch.ysink.as_mut_ptr() as *mut f32, 24,
-                        std::ptr::null(), std::ptr::null_mut(), 0,
-                        std::ptr::null(), std::ptr::null_mut(), 0,
+                        lw.attn_q.as_ptr(),
+                        self.scratch.yq.as_mut_ptr() as *mut f32,
+                        3072,
+                        lw.attn_rel.as_ptr(),
+                        self.scratch.yr.as_mut_ptr() as *mut f32,
+                        384,
+                        lw.attn_gate.as_ptr(),
+                        self.scratch.ygate.as_mut_ptr() as *mut f32,
+                        3072,
+                        lw.attn_sink.as_ptr(),
+                        self.scratch.ysink.as_mut_ptr() as *mut f32,
+                        24,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
                         xq_q8,
                         rows as i32,
                         e as i32,
@@ -1672,12 +1897,24 @@ impl KernelCtx<'_> {
                 if lw.is_full {
                     check(unsafe {
                         ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                            lw.attn_k.as_ptr(), self.scratch.yk.as_mut_ptr() as *mut f32, 1024,
-                            lw.attn_k_conv_proj.as_ref().unwrap().as_ptr(), self.scratch.yk_taps.as_mut_ptr() as *mut f32, 32,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
+                            lw.attn_k.as_ptr(),
+                            self.scratch.yk.as_mut_ptr() as *mut f32,
+                            1024,
+                            lw.attn_k_conv_proj.as_ref().unwrap().as_ptr(),
+                            self.scratch.yk_taps.as_mut_ptr() as *mut f32,
+                            32,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
                             xk_q8,
                             rows as i32,
                             e as i32,
@@ -1686,12 +1923,24 @@ impl KernelCtx<'_> {
                     })?;
                     check(unsafe {
                         ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                            lw.attn_v.as_ptr(), self.scratch.yv.as_mut_ptr() as *mut f32, 1024,
-                            lw.attn_v_conv_proj.as_ref().unwrap().as_ptr(), self.scratch.yv_taps.as_mut_ptr() as *mut f32, 32,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
-                            std::ptr::null(), std::ptr::null_mut(), 0,
+                            lw.attn_v.as_ptr(),
+                            self.scratch.yv.as_mut_ptr() as *mut f32,
+                            1024,
+                            lw.attn_v_conv_proj.as_ref().unwrap().as_ptr(),
+                            self.scratch.yv_taps.as_mut_ptr() as *mut f32,
+                            32,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            0,
                             xv_q8,
                             rows as i32,
                             e as i32,
@@ -1699,8 +1948,28 @@ impl KernelCtx<'_> {
                         )
                     })?;
                 } else {
-                    check(unsafe { ffi::barbatos_q8_0_soa_gemm_preq_f32(lw.attn_k.as_ptr(), xk_q8, self.scratch.yk.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
-                    check(unsafe { ffi::barbatos_q8_0_soa_gemm_preq_f32(lw.attn_v.as_ptr(), xv_q8, self.scratch.yv.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
+                    check(unsafe {
+                        ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                            lw.attn_k.as_ptr(),
+                            xk_q8,
+                            self.scratch.yk.as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            1024,
+                            e as i32,
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                            lw.attn_v.as_ptr(),
+                            xv_q8,
+                            self.scratch.yv.as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            1024,
+                            e as i32,
+                            st,
+                        )
+                    })?;
                 }
             }
             rec_ev(1); // attn_proj
@@ -1708,7 +1977,11 @@ impl KernelCtx<'_> {
             if lw.is_full {
                 let fv = v.full_visit_idx.unwrap();
                 let anc = v.anchor_full_visit_idx.map(|x| x as i32).unwrap_or(-1);
-                let res_slot = if (1..=4).contains(&fv) { (fv - 1) as i32 } else { -1 };
+                let res_slot = if (1..=4).contains(&fv) {
+                    (fv - 1) as i32
+                } else {
+                    -1
+                };
                 match &mut target {
                     ForwardTarget::Single(micro) => {
                         check(unsafe {
@@ -1769,7 +2042,10 @@ impl KernelCtx<'_> {
                             )
                         })?;
                     }
-                    ForwardTarget::Batch { tables, page_stride } => {
+                    ForwardTarget::Batch {
+                        tables,
+                        page_stride,
+                    } => {
                         check(unsafe {
                             ffi::barbatos_attn_prep_and_store_batch(
                                 self.scratch.yq.as_ptr() as *const f32,
@@ -1952,7 +2228,7 @@ impl KernelCtx<'_> {
             }
 
             rec_ev(2); // attn_core
-            // attn_out is ALREADY Q8_1-quantized directly in registers by attention kernel!
+                       // attn_out is ALREADY Q8_1-quantized directly in registers by attention kernel!
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
                     lw.attn_output.as_ptr(),
@@ -2035,7 +2311,8 @@ impl KernelCtx<'_> {
                 } else {
                     let ctrl = lw.loop_ctrl.as_ref().unwrap();
                     let dest_ptr = self.scratch.mix.as_ptr() as *const f32;
-                    let msg_ptr = unsafe { (self.scratch.msgs.as_ptr() as *const f32).add(3 * re_floats) };
+                    let msg_ptr =
+                        unsafe { (self.scratch.msgs.as_ptr() as *const f32).add(3 * re_floats) };
                     // Fuses post_conv_resid + ring_update + attnres_mix + ctrl_pair_norm(mix, msg3) into ONE launch!
                     match &mut target {
                         ForwardTarget::Single(micro) => {
@@ -2214,30 +2491,73 @@ impl KernelCtx<'_> {
             }
 
             // LoopCD: capture Pass-0 exit logits on last row when contrastive decoding is enabled!
-            if compute_logits && !all_rows_logits && contrastive_alpha.is_some() && v.pass == 0 && l == g.loop_end - 1 {
+            if compute_logits
+                && !all_rows_logits
+                && contrastive_alpha.is_some()
+                && v.pass == 0
+                && l == g.loop_end - 1
+            {
                 let last_off = (rows - 1) * e;
                 let mut eptrs = [std::ptr::null::<f32>(); 6];
                 for (bi, &b_idx) in blocks.iter().enumerate() {
-                    eptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(last_off) };
+                    eptrs[bi] =
+                        unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(last_off) };
                 }
-                eptrs[blocks.len()] = unsafe { (self.scratch.role[out_buf].as_ptr() as *const f32).add(last_off) };
+                eptrs[blocks.len()] =
+                    unsafe { (self.scratch.role[out_buf].as_ptr() as *const f32).add(last_off) };
                 check(unsafe {
-                    ffi::barbatos_attnres_mix(eptrs.as_ptr(), (blocks.len() + 1) as i32, self.weights.output_res_query.as_ptr() as *const f32, 1, 1, e as i32, g.rms_eps, self.scratch.mix.as_mut_ptr() as *mut f32, e as i64, st)
+                    ffi::barbatos_attnres_mix(
+                        eptrs.as_ptr(),
+                        (blocks.len() + 1) as i32,
+                        self.weights.output_res_query.as_ptr() as *const f32,
+                        1,
+                        1,
+                        e as i32,
+                        g.rms_eps,
+                        self.scratch.mix.as_mut_ptr() as *mut f32,
+                        e as i64,
+                        st,
+                    )
                 })?;
                 check(unsafe {
-                    ffi::barbatos_rmsnorm_f32(self.scratch.mix.as_ptr() as *const f32, self.weights.output_norm.as_ptr() as *const f32, self.scratch.nrm.as_mut_ptr() as *mut f32, 1, e as i32, g.rms_eps, st)
+                    ffi::barbatos_rmsnorm_f32(
+                        self.scratch.mix.as_ptr() as *const f32,
+                        self.weights.output_norm.as_ptr() as *const f32,
+                        self.scratch.nrm.as_mut_ptr() as *mut f32,
+                        1,
+                        e as i32,
+                        g.rms_eps,
+                        st,
+                    )
                 })?;
                 check(unsafe {
-                    ffi::barbatos_bf16_gemm_f32(self.weights.output_weight.as_ptr() as *const u16, self.scratch.nrm.as_ptr() as *const f32, self.scratch.early_logits.as_mut_ptr() as *mut f32, 1, g.unpadded_vocab as i32, e as i32, st)
+                    ffi::barbatos_bf16_gemm_f32(
+                        self.weights.output_weight.as_ptr() as *const u16,
+                        self.scratch.nrm.as_ptr() as *const f32,
+                        self.scratch.early_logits.as_mut_ptr() as *mut f32,
+                        1,
+                        g.unpadded_vocab as i32,
+                        e as i32,
+                        st,
+                    )
                 })?;
                 check(unsafe {
-                    ffi::barbatos_logit_softcap_f32(self.scratch.early_logits.as_mut_ptr() as *mut f32, g.unpadded_vocab as i32, g.logit_softcap, st)
+                    ffi::barbatos_logit_softcap_f32(
+                        self.scratch.early_logits.as_mut_ptr() as *mut f32,
+                        g.unpadded_vocab as i32,
+                        g.logit_softcap,
+                        st,
+                    )
                 })?;
                 captured_early_logits = true;
             }
 
             hid = if let Some(nx) = nx_visit {
-                if nx.layer == g.loop_start { BUF_PRE } else { out_buf }
+                if nx.layer == g.loop_start {
+                    BUF_PRE
+                } else {
+                    out_buf
+                }
             } else {
                 out_buf
             };
@@ -2251,14 +2571,20 @@ impl KernelCtx<'_> {
         let lm_in_ptr: *const f32;
         let logit_rows: usize;
         if let Some((tap_ptr, _)) = tap_capture {
-            let tap_row0 = if all_rows_logits { 0 } else { rows.saturating_sub(512) };
+            let tap_row0 = if all_rows_logits {
+                0
+            } else {
+                rows.saturating_sub(512)
+            };
             let tap_rows = rows - tap_row0;
             let row_off = tap_row0 * e;
             let mut all_ptrs = [std::ptr::null::<f32>(); 6];
             for (bi, &b_idx) in blocks.iter().enumerate() {
-                all_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
+                all_ptrs[bi] =
+                    unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
             }
-            all_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
+            all_ptrs[blocks.len()] =
+                unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
             check(unsafe {
                 ffi::barbatos_attnres_mix(
                     all_ptrs.as_ptr(),
@@ -2300,9 +2626,11 @@ impl KernelCtx<'_> {
             let row_off = if all_rows_logits { 0 } else { (rows - 1) * e };
             let mut head_ptrs = [std::ptr::null::<f32>(); 6];
             for (bi, &b_idx) in blocks.iter().enumerate() {
-                head_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
+                head_ptrs[bi] =
+                    unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
             }
-            head_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
+            head_ptrs[blocks.len()] =
+                unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
 
             check(unsafe {
                 ffi::barbatos_attnres_mix(
@@ -2439,8 +2767,16 @@ pub fn sample_token_filtered(
 
     let max_l = cands[0].1;
     let inv_t = 1.0f32 / temperature;
-    let eff_min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
-    let eff_top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
+    let eff_min_p = if min_p.is_finite() {
+        min_p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eff_top_p = if top_p.is_finite() {
+        top_p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let mut weighted: Vec<(usize, f32)> = Vec::with_capacity(cands.len());
     let mut sum_w = 0.0f32;

@@ -227,7 +227,10 @@ pub enum KvError {
     #[error("fork denied by reserve_slots guard (available={available}, reserve={reserve})")]
     ForkDeniedByReserve { available: usize, reserve: usize },
     #[error("invalid non-monotonic compaction transition from {from:?} to {to:?}")]
-    InvalidCompaction { from: PageEncoding, to: PageEncoding },
+    InvalidCompaction {
+        from: PageEncoding,
+        to: PageEncoding,
+    },
     #[error("page {0} is pinned hot on GPU and cannot be evicted")]
     PagePinned(PageId),
     #[error("page {page_id} is on tier {tier:?}, not resident on GpuVram")]

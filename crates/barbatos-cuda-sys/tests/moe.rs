@@ -335,7 +335,6 @@ fn cuda_moe_large_batch_mma_parity() {
     }
 }
 
-
 #[test]
 fn cuda_moe_nvfp4_bench_and_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -507,19 +506,13 @@ fn cuda_moe_nvfp4_bench_and_parity() {
             unsafe {
                 d_out
                     .copy_to_host_async(
-                        std::slice::from_raw_parts_mut(
-                            ho.as_mut_ptr() as *mut u8,
-                            ho.len() * 4,
-                        ),
+                        std::slice::from_raw_parts_mut(ho.as_mut_ptr() as *mut u8, ho.len() * 4),
                         &stream,
                     )
                     .unwrap();
                 d_ref
                     .copy_to_host_async(
-                        std::slice::from_raw_parts_mut(
-                            hr.as_mut_ptr() as *mut u8,
-                            hr.len() * 4,
-                        ),
+                        std::slice::from_raw_parts_mut(hr.as_mut_ptr() as *mut u8, hr.len() * 4),
                         &stream,
                     )
                     .unwrap();
@@ -539,7 +532,6 @@ fn cuda_moe_nvfp4_bench_and_parity() {
         }
     }
 }
-
 
 #[test]
 #[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
@@ -618,9 +610,8 @@ fn cuda_moe_nvfp4_microbench() {
             for r in 0..rows {
                 for s in 0..k {
                     // Zipf-like / realistic routing with locality across adjacent rows
-                    let e =
-                        ((r / 2) * 3 + s * 17 + (next_u32(&mut rng) as usize % (n_exp / 4)))
-                            % n_exp;
+                    let e = ((r / 2) * 3 + s * 17 + (next_u32(&mut rng) as usize % (n_exp / 4)))
+                        % n_exp;
                     ids_h.push(e as i32);
                     wts_h.push(0.125f32);
                 }
@@ -701,7 +692,6 @@ fn cuda_moe_nvfp4_microbench() {
         }
     }
 }
-
 
 #[test]
 #[ignore = "heavy GPU microbenchmark (cold C=12 NVFP4 MoE)"]
@@ -825,17 +815,13 @@ fn cuda_moe_nvfp4_cold_c12_bench() {
         d_out.zero_async(&stream).unwrap();
         d_ids
             .copy_from_host_async(
-                unsafe {
-                    std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4)
-                },
+                unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
                 &stream,
             )
             .unwrap();
         d_wts
             .copy_from_host_async(
-                unsafe {
-                    std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4)
-                },
+                unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) },
                 &stream,
             )
             .unwrap();
@@ -955,7 +941,8 @@ fn cuda_moe_cold_c18_bench() {
                         nv_blob_bytes,
                         stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             } else {
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_d2d_async(
@@ -964,14 +951,19 @@ fn cuda_moe_cold_c18_bench() {
                         nv_blob_bytes,
                         stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             }
         }
         let mut ptrs_d = DeviceBuf::alloc(n_exp * 8).unwrap();
-        ptrs_d.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8) },
-            &stream,
-        ).unwrap();
+        ptrs_d
+            .copy_from_host_async(
+                unsafe {
+                    std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8)
+                },
+                &stream,
+            )
+            .unwrap();
         nv_slabs.push(slab);
         nv_ptrs.push(ptrs_d);
     }
@@ -1008,7 +1000,8 @@ fn cuda_moe_cold_c18_bench() {
                         q8_blob_stride,
                         stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             } else {
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_d2d_async(
@@ -1017,14 +1010,19 @@ fn cuda_moe_cold_c18_bench() {
                         q8_blob_stride,
                         stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             }
         }
         let mut ptrs_d = DeviceBuf::alloc(n_exp * 8).unwrap();
-        ptrs_d.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8) },
-            &stream,
-        ).unwrap();
+        ptrs_d
+            .copy_from_host_async(
+                unsafe {
+                    std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8)
+                },
+                &stream,
+            )
+            .unwrap();
         q8_slabs.push(slab);
         q8_ptrs.push(ptrs_d);
     }
@@ -1063,27 +1061,42 @@ fn cuda_moe_cold_c18_bench() {
         let mut d_out = DeviceBuf::alloc(rows * n_embd * 4).unwrap();
         d_x.zero_async(&stream).unwrap();
         d_out.zero_async(&stream).unwrap();
-        d_ids.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
-            &stream,
-        ).unwrap();
-        d_wts.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) },
-            &stream,
-        ).unwrap();
+        d_ids
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
+                &stream,
+            )
+            .unwrap();
+        d_wts
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) },
+                &stream,
+            )
+            .unwrap();
         stream.sync().unwrap();
 
         // Bench NVFP4 (36 layers)
         for nv_ptr in nv_ptrs.iter().take(n_layers) {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
-                    d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                    d_wts.as_ptr() as *const f32, nv_ptr.as_ptr() as *const u64,
-                    scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
-                    scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
-                    k as i32, 40, 0.0, 0.0, stream.raw(),
+                    d_x.as_ptr() as *const f32,
+                    d_ids.as_ptr() as *const i32,
+                    d_wts.as_ptr() as *const f32,
+                    nv_ptr.as_ptr() as *const u64,
+                    scratch_gu.as_mut_ptr() as *mut f32,
+                    d_out.as_mut_ptr() as *mut f32,
+                    scratch_q8.as_mut_ptr(),
+                    rows as i32,
+                    n_embd as i32,
+                    n_ff as i32,
+                    k as i32,
+                    40,
+                    0.0,
+                    0.0,
+                    stream.raw(),
                 )
-            }).unwrap();
+            })
+            .unwrap();
         }
         stream.sync().unwrap();
         let rounds = 15usize;
@@ -1092,13 +1105,24 @@ fn cuda_moe_cold_c18_bench() {
             for nv_ptr in nv_ptrs.iter().take(n_layers) {
                 check(unsafe {
                     ffi::barbatos_moe_forward_overlay(
-                        d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                        d_wts.as_ptr() as *const f32, nv_ptr.as_ptr() as *const u64,
-                        scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
-                        scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
-                        k as i32, 40, 0.0, 0.0, stream.raw(),
+                        d_x.as_ptr() as *const f32,
+                        d_ids.as_ptr() as *const i32,
+                        d_wts.as_ptr() as *const f32,
+                        nv_ptr.as_ptr() as *const u64,
+                        scratch_gu.as_mut_ptr() as *mut f32,
+                        d_out.as_mut_ptr() as *mut f32,
+                        scratch_q8.as_mut_ptr(),
+                        rows as i32,
+                        n_embd as i32,
+                        n_ff as i32,
+                        k as i32,
+                        40,
+                        0.0,
+                        0.0,
+                        stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             }
         }
         stream.sync().unwrap();
@@ -1109,13 +1133,24 @@ fn cuda_moe_cold_c18_bench() {
         for q8_ptr in q8_ptrs.iter().take(2) {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
-                    d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                    d_wts.as_ptr() as *const f32, q8_ptr.as_ptr() as *const u64,
-                    scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
-                    scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
-                    k as i32, 8, 0.0, 0.0, stream.raw(),
+                    d_x.as_ptr() as *const f32,
+                    d_ids.as_ptr() as *const i32,
+                    d_wts.as_ptr() as *const f32,
+                    q8_ptr.as_ptr() as *const u64,
+                    scratch_gu.as_mut_ptr() as *mut f32,
+                    d_out.as_mut_ptr() as *mut f32,
+                    scratch_q8.as_mut_ptr(),
+                    rows as i32,
+                    n_embd as i32,
+                    n_ff as i32,
+                    k as i32,
+                    8,
+                    0.0,
+                    0.0,
+                    stream.raw(),
                 )
-            }).unwrap();
+            })
+            .unwrap();
         }
         stream.sync().unwrap();
         let t1 = std::time::Instant::now();
@@ -1123,13 +1158,24 @@ fn cuda_moe_cold_c18_bench() {
             for q8_ptr in q8_ptrs.iter().take(2) {
                 check(unsafe {
                     ffi::barbatos_moe_forward_overlay(
-                        d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                        d_wts.as_ptr() as *const f32, q8_ptr.as_ptr() as *const u64,
-                        scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
-                        scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
-                        k as i32, 8, 0.0, 0.0, stream.raw(),
+                        d_x.as_ptr() as *const f32,
+                        d_ids.as_ptr() as *const i32,
+                        d_wts.as_ptr() as *const f32,
+                        q8_ptr.as_ptr() as *const u64,
+                        scratch_gu.as_mut_ptr() as *mut f32,
+                        d_out.as_mut_ptr() as *mut f32,
+                        scratch_q8.as_mut_ptr(),
+                        rows as i32,
+                        n_embd as i32,
+                        n_ff as i32,
+                        k as i32,
+                        8,
+                        0.0,
+                        0.0,
+                        stream.raw(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
             }
         }
         stream.sync().unwrap();
@@ -1241,17 +1287,39 @@ fn cuda_moe_c18_nvfp4_and_q8_parity() {
     let mut d_nv_ptrs = DeviceBuf::alloc(N_EXP * 8).unwrap();
     let mut d_q8_ptrs = DeviceBuf::alloc(N_EXP * 8).unwrap();
 
-    d_x.copy_from_host_async(f32_as_bytes(&x_host), &stream).unwrap();
+    d_x.copy_from_host_async(f32_as_bytes(&x_host), &stream)
+        .unwrap();
     let ids_b: Vec<u8> = ids_host.iter().flat_map(|x| x.to_le_bytes()).collect();
     d_ids.copy_from_host_async(&ids_b, &stream).unwrap();
-    d_ws.copy_from_host_async(f32_as_bytes(&ws_host), &stream).unwrap();
+    d_ws.copy_from_host_async(f32_as_bytes(&ws_host), &stream)
+        .unwrap();
     d_nv_slab.copy_from_host_async(&nv_slab, &stream).unwrap();
     d_q8_slab.copy_from_host_async(&q8_slab, &stream).unwrap();
 
-    let nv_ptrs: Vec<u64> = (0..N_EXP).map(|i| d_nv_slab.device_addr() + ((i & 3) * nv_blob) as u64).collect();
-    let q8_ptrs: Vec<u64> = (0..N_EXP).map(|i| d_q8_slab.device_addr() + ((i & 3) * q8_blob) as u64).collect();
-    d_nv_ptrs.copy_from_host_async(&nv_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), &stream).unwrap();
-    d_q8_ptrs.copy_from_host_async(&q8_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), &stream).unwrap();
+    let nv_ptrs: Vec<u64> = (0..N_EXP)
+        .map(|i| d_nv_slab.device_addr() + ((i & 3) * nv_blob) as u64)
+        .collect();
+    let q8_ptrs: Vec<u64> = (0..N_EXP)
+        .map(|i| d_q8_slab.device_addr() + ((i & 3) * q8_blob) as u64)
+        .collect();
+    d_nv_ptrs
+        .copy_from_host_async(
+            &nv_ptrs
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+            &stream,
+        )
+        .unwrap();
+    d_q8_ptrs
+        .copy_from_host_async(
+            &q8_ptrs
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+            &stream,
+        )
+        .unwrap();
 
     for &(name, qtype, ptrs_dev, rel_tol) in &[
         ("NVFP4", 40i32, &d_nv_ptrs, 0.015f32),
@@ -1259,42 +1327,71 @@ fn cuda_moe_c18_nvfp4_and_q8_parity() {
     ] {
         check(unsafe {
             ffi::barbatos_moe_forward_overlay(
-                d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                d_ws.as_ptr() as *const f32, ptrs_dev.as_ptr() as *const u64,
-                d_gu.as_mut_ptr() as *mut f32, d_out_ref.as_mut_ptr() as *mut f32,
-                std::ptr::null_mut(), ROWS as i32, N_EMBD as i32, N_FF as i32,
-                K as i32, qtype, 0.0, 0.0, stream.raw(),
+                d_x.as_ptr() as *const f32,
+                d_ids.as_ptr() as *const i32,
+                d_ws.as_ptr() as *const f32,
+                ptrs_dev.as_ptr() as *const u64,
+                d_gu.as_mut_ptr() as *mut f32,
+                d_out_ref.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                qtype,
+                0.0,
+                0.0,
+                stream.raw(),
             )
-        }).unwrap();
+        })
+        .unwrap();
         check(unsafe {
             ffi::barbatos_moe_forward_overlay(
-                d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                d_ws.as_ptr() as *const f32, ptrs_dev.as_ptr() as *const u64,
-                d_gu.as_mut_ptr() as *mut f32, d_out_fast.as_mut_ptr() as *mut f32,
-                d_aux.as_mut_ptr(), ROWS as i32, N_EMBD as i32, N_FF as i32,
-                K as i32, qtype, 0.0, 0.0, stream.raw(),
+                d_x.as_ptr() as *const f32,
+                d_ids.as_ptr() as *const i32,
+                d_ws.as_ptr() as *const f32,
+                ptrs_dev.as_ptr() as *const u64,
+                d_gu.as_mut_ptr() as *mut f32,
+                d_out_fast.as_mut_ptr() as *mut f32,
+                d_aux.as_mut_ptr(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                qtype,
+                0.0,
+                0.0,
+                stream.raw(),
             )
-        }).unwrap();
+        })
+        .unwrap();
         stream.sync().unwrap();
 
         let mut h_ref_b = vec![0u8; ROWS * N_EMBD * 4];
         let mut h_fast_b = vec![0u8; ROWS * N_EMBD * 4];
         d_out_ref.copy_to_host_async(&mut h_ref_b, &stream).unwrap();
-        d_out_fast.copy_to_host_async(&mut h_fast_b, &stream).unwrap();
+        d_out_fast
+            .copy_to_host_async(&mut h_fast_b, &stream)
+            .unwrap();
         stream.sync().unwrap();
         let h_ref = bytes_as_f32(&h_ref_b);
         let h_fast = bytes_as_f32(&h_fast_b);
         let mut max_err = 0.0f32;
         let mut max_abs = 0.0f32;
         for (&a, &b) in h_ref.iter().zip(h_fast.iter()) {
-            assert!(a.is_finite() && b.is_finite(), "{name} non-finite output: ref={a} fast={b}");
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "{name} non-finite output: ref={a} fast={b}"
+            );
             max_err = max_err.max((a - b).abs());
             max_abs = max_abs.max(a.abs());
         }
         let rel = max_err / max_abs.max(1e-6);
         eprintln!("PARITY C18 {name:5} (2048x512 r=18): max_err={max_err:.5} / max_abs={max_abs:.4} (rel={rel:.5})");
         assert!(max_abs > 1.0, "{name} output unexpectedly near-zero");
-        assert!(rel < rel_tol, "{name} C18 parity failed: rel={rel:.5} >= {rel_tol}");
+        assert!(
+            rel < rel_tol,
+            "{name} C18 parity failed: rel={rel:.5} >= {rel_tol}"
+        );
     }
 }
-
