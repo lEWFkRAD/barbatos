@@ -7,6 +7,7 @@ use barbatos_loader::ModelPack;
 
 use crate::qwen4_dflash2::Qwen4TapMode;
 
+use super::forward::ForwardChunkOpts;
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
@@ -570,14 +571,13 @@ impl Qwen4Executor {
                     let cap_res = self.forward_chunk_inner(
                         Qwen4SlotTarget::Single(slot),
                         &[token_id],
-                        true,
-                        true,
-                        true,
-                        Some(k),
-                        false,
-                        false,
-                        None,
-                        None,
+                        ForwardChunkOpts {
+                            compute_last_logits: true,
+                            use_dpos: true,
+                            ple_preloaded: true,
+                            topk_in_stream: Some(k),
+                            ..Default::default()
+                        },
                     );
                     measurement.recorded();
                     let graph = CudaGraphExec::end_capture(&self.stream);
@@ -618,14 +618,13 @@ impl Qwen4Executor {
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
                 &[token_id],
-                true,
-                true,
-                true,
-                Some(k),
-                false,
-                false,
-                None,
-                None,
+                ForwardChunkOpts {
+                    compute_last_logits: true,
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    topk_in_stream: Some(k),
+                    ..Default::default()
+                },
             )?;
         }
         slot.pos += 1;
@@ -814,14 +813,14 @@ impl Qwen4Executor {
                         .forward_chunk_inner(
                             Qwen4SlotTarget::Single(slot),
                             &[token_id],
-                            true,
-                            true,
-                            true,
-                            None,
-                            false,
-                            do_df2,
-                            overlay,
-                            None,
+                            ForwardChunkOpts {
+                                compute_last_logits: true,
+                                use_dpos: true,
+                                ple_preloaded: true,
+                                capture_dflash_taps: do_df2,
+                                overlay,
+                                ..Default::default()
+                            },
                         )
                         .and_then(|()| {
                             self.apply_penalties_and_sample_single_logits(n_vocab, st)
@@ -866,14 +865,14 @@ impl Qwen4Executor {
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
                 &[token_id],
-                true,
-                true,
-                true,
-                None,
-                false,
-                do_df2,
-                overlay,
-                None,
+                ForwardChunkOpts {
+                    compute_last_logits: true,
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    capture_dflash_taps: do_df2,
+                    overlay,
+                    ..Default::default()
+                },
             )?;
             self.apply_penalties_and_sample_single_logits(n_vocab, st)?;
         }
@@ -1275,14 +1274,14 @@ impl Qwen4Executor {
                         .forward_chunk_inner(
                             Qwen4SlotTarget::Batch(slots),
                             tokens,
-                            true,
-                            true,
-                            true,
-                            None,
-                            false,
-                            do_df2,
-                            overlay,
-                            None,
+                            ForwardChunkOpts {
+                                compute_last_logits: true,
+                                use_dpos: true,
+                                ple_preloaded: true,
+                                capture_dflash_taps: do_df2,
+                                overlay,
+                                ..Default::default()
+                            },
                         )
                         .and_then(|()| {
                             self.apply_penalties_and_sample_batch_logits(b_len as i32, n_vocab, st)
@@ -1321,14 +1320,14 @@ impl Qwen4Executor {
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Batch(slots),
                 tokens,
-                true,
-                true,
-                true,
-                None,
-                false,
-                do_df2,
-                overlay,
-                None,
+                ForwardChunkOpts {
+                    compute_last_logits: true,
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    capture_dflash_taps: do_df2,
+                    overlay,
+                    ..Default::default()
+                },
             )?;
             let t_samp0 = std::time::Instant::now();
             self.apply_penalties_and_sample_batch_logits(
