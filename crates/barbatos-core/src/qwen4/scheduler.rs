@@ -16,15 +16,7 @@ use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 /// caller-elected leader-follower scheduling and synchronous delta delivery).
 #[inline]
 pub(super) fn qwen4_async_overlap_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_ASYNC_OVERLAP")
-            .map(|v| {
-                let t = v.trim();
-                t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
-            })
-            .unwrap_or(true)
-    })
+    super::runtime_config::global().async_overlap
 }
 
 /// Optional microsecond cap for the batch driver's brief lock-free adaptive coalescing spin
@@ -32,14 +24,7 @@ pub(super) fn qwen4_async_overlap_enabled() -> bool {
 /// `0` disables spinning).
 #[inline]
 fn qwen4_coalesce_spin_us() -> u64 {
-    static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SPIN_US.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_COALESCE_SPIN_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(80)
-            .min(500)
-    })
+    super::runtime_config::global().coalesce_spin_us
 }
 
 /// Per-request dedicated completion primitive using `std::thread::park` / `unpark`.
@@ -718,10 +703,7 @@ impl Qwen4PeerRuntime {
     /// and return the number of decode lanes executed in this step (used by the dedicated driver
     /// as the adaptive `expected_returning` hint for step `N+1`).
     fn execute_one_batch_step_inner(&self, is_driver: bool, expected_returning: usize) -> usize {
-        static DISABLE_BATCH_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_batch_spec = !*DISABLE_BATCH_SPEC.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DISABLE_BATCH_SPEC").is_ok()
-        });
+        let allow_batch_spec = !super::runtime_config::global().disable_batch_spec;
         let max_b = self
             .num_chat_lanes()
             .clamp(1, crate::qwen4::qwen4_max_batch_decode());
@@ -811,18 +793,10 @@ impl Qwen4PeerRuntime {
             }
             // Optional fairness at selection only. Never detach a waiting caller.
             // Note: read once on first batch step via OnceLock.
-            static BYPASS_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-            let limit = *BYPASS_LIMIT.get_or_init(|| {
-                parse_bg_bypass_limit(std::env::var("BARBATOS_QWEN4_BG_BYPASS_LIMIT").ok().as_deref())
-            });
-            static ISOLATE_ZERO_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let isolate_zero_draft = *ISOLATE_ZERO_DRAFT.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT").as_deref() == Ok("1")
-            });
-            static BG_DEFER_MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let bg_defer_max_b = *BG_DEFER_MAX_B.get_or_init(|| {
-                parse_bg_defer_max_b(std::env::var("BARBATOS_QWEN4_BG_DEFER_MAX_B").ok().as_deref())
-            });
+            let rt_cfg = super::runtime_config::global();
+            let limit = rt_cfg.bg_bypass_limit;
+            let isolate_zero_draft = rt_cfg.isolate_zero_draft;
+            let bg_defer_max_b = rt_cfg.bg_defer_max_b;
             let picked = if !st.queue.is_empty() {
                 let st_ref = &mut *st;
                 let prefill_queue = &st_ref.prefill_queue;
@@ -847,22 +821,8 @@ impl Qwen4PeerRuntime {
                 );
                 let key_passes = b[0].passes;
                 let has_interactive_decode = b.iter().any(|r| !r.is_background);
-                static BG_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-                let bg_stride = *BG_PIGGY_STRIDE.get_or_init(|| {
-                    std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_STRIDE")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .unwrap_or(3)
-                        .min(32)
-                });
-                static INT_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-                let int_stride = *INT_PIGGY_STRIDE.get_or_init(|| {
-                    std::env::var("BARBATOS_QWEN4_INT_PIGGYBACK_STRIDE")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .unwrap_or(1)
-                        .min(16)
-                });
+                let bg_stride = rt_cfg.bg_piggyback_stride;
+                let int_stride = rt_cfg.int_piggyback_stride;
                 // Pace eager mixed piggyback passes so interactive decode stays in CUDA-Graphed
                 // DFlash2 for `bg_stride` (default 3) consecutive steps between background prefill
                 // chunks instead of dropping every single token into eager non-speculative passes!
@@ -952,14 +912,7 @@ impl Qwen4PeerRuntime {
                 min_req_drafts = 0;
             }
             let p_len = pr.tokens_len;
-            static MIXED_BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
-                std::sync::OnceLock::new();
-            let env_d_override = *MIXED_BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
-            });
+            let env_d_override = super::runtime_config::global().batch_drafts_override;
             enum MixedOut {
                 SingleToks(Vec<u32>),
                 Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
@@ -1113,18 +1066,9 @@ impl Qwen4PeerRuntime {
             if b_len == 0 {
                 min_req_drafts = 0;
             }
-            static BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
-                std::sync::OnceLock::new();
-            let env_d_override = *BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
-            });
-            static LEARNED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let use_learned_draft = *LEARNED_DRAFT.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_LEARNED_DRAFT").as_deref() == Ok("1")
-            });
+            let rt_cfg = super::runtime_config::global();
+            let env_d_override = rt_cfg.batch_drafts_override;
+            let use_learned_draft = rt_cfg.learned_draft;
             let policy_cap =
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
             let min_drafts = min_req_drafts.min(policy_cap);
@@ -1841,19 +1785,11 @@ impl Qwen4PeerRuntime {
     ///    so background slots go first, stateless slots second, and named interactive sessions
     ///    are protected last, until free VRAM rises above `target + 1,024 MiB`.
     pub(super) fn maybe_reclaim_idle_vmm_slots(&self, pool: usize) {
-        static VMM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*VMM_ENABLED
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1"))
-        {
+        let rt_cfg = super::runtime_config::global();
+        if !rt_cfg.paged_kv {
             return;
         }
-        static STATELESS_IDLE_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let stateless_ttl = *STATELESS_IDLE_SECS.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_STATELESS_IDLE_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(300)
-        });
+        let stateless_ttl = rt_cfg.stateless_idle_secs;
         if stateless_ttl > 0 {
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1924,14 +1860,7 @@ impl Qwen4PeerRuntime {
                 }
             }
         }
-        static EXPLICIT_MIN_FREE_BYTES: std::sync::OnceLock<Option<u64>> =
-            std::sync::OnceLock::new();
-        let explicit_min_free = *EXPLICIT_MIN_FREE_BYTES.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_VMM_MIN_FREE_MIB")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(|mib| mib.saturating_mul(1024 * 1024))
-        });
+        let explicit_min_free = rt_cfg.vmm_min_free_bytes;
         let min_free = match explicit_min_free {
             Some(0) => return,
             Some(bytes) => bytes,
@@ -3111,21 +3040,8 @@ mod tests {
 
 }
 
-fn parse_bg_bypass_limit(raw: Option<&str>) -> u32 {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return 0;
-    };
-    match s.parse::<u32>() {
-        Ok(v) => v,
-        Err(_) => {
-            tracing::warn!(
-                raw = %s,
-                "invalid BARBATOS_QWEN4_BG_BYPASS_LIMIT; keeping disabled (0)"
-            );
-            0
-        }
-    }
-}
+#[cfg(test)]
+use super::runtime_config::{parse_bg_bypass_limit, DEFAULT_BG_DEFER_MAX_B};
 
 fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32) -> Option<usize> {
     if limit == 0 {
@@ -3152,16 +3068,7 @@ fn select_decode_batch(
     )
 }
 
-/// Default max interactive batch width at which background lanes are deferred (`K=3..4` low-B
-/// regime). Above 8 interactive lanes (`K=2` or non-spec), deferring background lanes wastes extra
-/// forward passes without improving per-user interactive throughput.
-const DEFAULT_BG_DEFER_MAX_B: usize = 8;
 
-fn parse_bg_defer_max_b(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE_64))
-        .unwrap_or(DEFAULT_BG_DEFER_MAX_B)
-}
 
 /// Select the next decode batch from `queue` under the queue lock.
 ///

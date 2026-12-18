@@ -295,9 +295,7 @@ impl Qwen4PeerRuntime {
         } else {
             caps.default_qwen4_slots
         };
-        let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let n_slots = super::runtime_config::slots_override_from_env()
             .unwrap_or(default_slots)
             .clamp(1, super::qwen4_max_slots());
         if n_slots > super::QWEN4_MAX_SLOTS && !super::qwen4_gdn_state_fp16() {
@@ -495,7 +493,7 @@ impl Qwen4PeerRuntime {
             exec.spec_method.to_u8(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        if std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS").as_deref() == Ok("1") {
+        if super::runtime_config::prewarm_graphs_from_env() {
             let prewarm_b = self
                 .df2_max_batch
                 .min(self.slots.len())

@@ -11,12 +11,7 @@ use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 /// Whether `fork_think` is enabled for Qwen4 turns (`BARBATOS_QWEN4_FORK_THINK=1|true|on`).
 /// Defaults to `false` to prevent ungrounded child-branch hallucinations.
 pub fn qwen4_fork_think_enabled() -> bool {
-    std::env::var("BARBATOS_QWEN4_FORK_THINK")
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
-        })
-        .unwrap_or(false)
+    super::runtime_config::fork_think_from_env()
 }
 
 /// Per-request TIR configuration for Qwen4 (Tier-0 + Tier-1 kernel syscalls + read-only outer tool interception).
@@ -49,9 +44,7 @@ pub struct Qwen4TirOptions {
 
 impl Default for Qwen4TirOptions {
     fn default() -> Self {
-        let env_enabled = std::env::var("BARBATOS_QWEN4_TIR")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
-            .unwrap_or(true);
+        let env_enabled = super::runtime_config::tir_enabled_from_env();
         Self {
             mode: barbatos_tir::TirMode::Off,
             tier1_authorized: false,

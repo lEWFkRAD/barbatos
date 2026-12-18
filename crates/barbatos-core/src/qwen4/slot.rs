@@ -461,9 +461,7 @@ pub struct Qwen4LoopConfig {
 
 impl Qwen4LoopConfig {
     pub fn from_weights(w: &Qwen4Weights) -> Self {
-        let adaptive_blend = std::env::var("BARBATOS_QWEN4_LOOP_BLEND")
-            .map(|v| !v.eq_ignore_ascii_case("static"))
-            .unwrap_or(true);
+        let adaptive_blend = super::runtime_config::loop_adaptive_blend_from_env();
         Self {
             loop_start: w.geometry.loop_start,
             loop_end: w.geometry.loop_end,
@@ -804,7 +802,7 @@ impl Qwen4SlotStateGpu {
         let kv_scl_bytes = max_ctx_aligned * scl_row_bytes;
         let idx_raw_bytes = 32 * g.indexer_head_dim * 4; // F32 32-token ring (16 KiB/visit vs >128 MiB!)
         let idx_blk_bytes = (max_ctx_aligned / 4) * idx_blk_row_bytes; // FP8
-        let want_vmm = std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1");
+        let want_vmm = super::runtime_config::paged_kv_from_env();
         let vmm_ok = want_vmm && VmmBuf::granularity(barbatos_cuda_sys::active_device_id()).is_ok();
         if want_vmm && !vmm_ok {
             tracing::warn!("BARBATOS_QWEN4_PAGED_KV=1 requested, but CUDA VMM is unavailable; falling back to contiguous cudaMalloc");

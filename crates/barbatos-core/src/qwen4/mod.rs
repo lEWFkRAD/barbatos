@@ -18,6 +18,7 @@ pub(crate) mod packed_verify;
 pub mod prefix_pool;
 pub mod rejection;
 pub mod runtime;
+pub mod runtime_config;
 pub mod sampling;
 pub mod scheduler;
 pub mod scratch;
@@ -47,6 +48,7 @@ pub use graphs::Qwen4GraphConfigKey;
 pub use lookup_index::PromptLookupIndex;
 pub use prefix_pool::{PrefixCheckpoint, PrefixCheckpointPool};
 pub use rejection::DraftTokenDist;
+pub use runtime_config::Qwen4RuntimeConfig;
 pub use sampling::Qwen4SamplingParams;
 pub use verify_fast::SpecFlagsSnapshot;
 pub use scratch::compute_ple_row_ids;
@@ -109,7 +111,7 @@ pub fn qwen4_batch_spec_max_b_for(wide: bool) -> usize {
     if wide { QWEN4_BATCH_SPEC_MAX_B_WIDE } else { QWEN4_BATCH_SPEC_MAX_B }
 }
 
-fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
+pub(crate) fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
     if wide && extended && spec24 {
         QWEN4_BATCH_SPEC_MAX_B_SPEC24
     } else if wide && extended {
@@ -122,49 +124,27 @@ fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
 /// Latch flags together before allocating scratch. A numeric cap alone must never open
 /// an unallocated shape, nor can SPEC16/SPEC24 enable lower opt-in tiers.
 pub fn qwen4_batch_spec_max_b() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| spec_lane_cap(
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1"),
-        std::env::var("BARBATOS_QWEN4_SPEC16").as_deref() == Ok("1"),
-        std::env::var("BARBATOS_QWEN4_SPEC24").as_deref() == Ok("1"),
-    ))
+    runtime_config::global().batch_spec_max_b
 }
 
 /// Opt-in fused piggyback prefill + DFlash2 speculative verify (`BARBATOS_QWEN4_MIXED_SPEC=1`,
 /// Linux only). Default `false` keeps Case A piggyback on the existing `K=1` mixed path.
 pub fn qwen4_mixed_spec_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_MIXED_SPEC").as_deref() == Ok("1")
-    })
+    runtime_config::global().mixed_spec
 }
 
 /// Runtime toggle for CUDA-Graphed Bucketed Piggyback (`M = P + B ∈ {128, 256}`, Linux CUDA only).
 /// Default `true` on Linux CUDA (`BARBATOS_QWEN4_GRAPH_PIGGYBACK=0` or `false` to disable).
 #[inline]
 pub fn qwen4_graph_piggyback_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_GRAPH_PIGGYBACK")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true)
-    })
+    runtime_config::global().graph_piggyback
 }
 
 /// Opt-out flag lifting `B=2..=6` batched speculation from `K=4` up to `K=5..=8`
 /// (`BARBATOS_QWEN4_BATCH_SPEC_K8=0` to disable). Default ON on Linux CUDA.
 #[inline]
 pub fn qwen4_batch_spec_k8_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_BATCH_SPEC_K8")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true)
-    })
+    runtime_config::global().batch_spec_k8
 }
 
 /// Whether 32-row verify kernels (`SinglePass32`) are available on Linux CUDA
@@ -239,14 +219,7 @@ pub(crate) fn qwen4_max_batch_decode_for(on_linux: bool, batch64: bool, batch128
 /// Default `24` preserves the exact allocated scratch sizes and kernel dispatch.
 /// Latched once so scratch sizing, slot clamping, graph caches and kernel routing agree.
 pub fn qwen4_max_batch_decode() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        qwen4_max_batch_decode_for(
-            cfg!(target_os = "linux"),
-            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
-            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
-        )
-    })
+    runtime_config::global().max_batch_decode
 }
 
 #[inline]
@@ -269,47 +242,27 @@ pub(crate) fn qwen4_max_slots_for(
 /// `BARBATOS_QWEN4_SLOTS128=1` -> 128; `BARBATOS_QWEN4_BATCH64=1` or
 /// `BARBATOS_QWEN4_SLOTS64=1` -> 64; else 32). Latched once before slot allocation.
 pub fn qwen4_max_slots() -> usize {
-    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        qwen4_max_slots_for(
-            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
-            std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1"),
-            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
-            std::env::var("BARBATOS_QWEN4_SLOTS128").as_deref() == Ok("1"),
-        )
-    })
+    runtime_config::global().max_slots
 }
 
 /// Opt-in FP16 GDN recurrent-state storage (`BARBATOS_QWEN4_GDN_STATE_FP16=1`, Linux only).
 /// Default `false` preserves the exact FP32 state layout and kernel path (zero VRAM/behavior change).
 /// Latched once so slot allocation, snapshot sizing and kernel dispatch always agree.
 pub fn qwen4_gdn_state_fp16() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref() == Ok("1")
-    })
+    runtime_config::global().gdn_state_fp16
 }
 
 /// Opt-in Blackwell NVFP4 dense weights (`BARBATOS_QWEN4_NVFP4_DENSE=1`, Linux only).
 /// Default `false` keeps the exact Q8_0 SoA load path and VRAM footprint.
 /// Latched once so weight loading and forward dispatch always agree.
 pub fn qwen4_nvfp4_dense() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_NVFP4_DENSE").as_deref() == Ok("1")
-    })
+    runtime_config::global().nvfp4_dense
 }
 
 /// Opt-in NVFP4 LM head (`BARBATOS_QWEN4_NVFP4_LM_HEAD=1`, Linux only), independent
 /// of `qwen4_nvfp4_dense()` so the LM head can be A/B tested on its own.
 pub fn qwen4_nvfp4_dense_lm_head() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref() == Ok("1")
-    })
+    runtime_config::global().nvfp4_lm_head
 }
 
 /// DDTree + Twig hybrid tree speculative decoding bounds (B=1, T <= 24, branches <= 4, depth <= 8).
@@ -362,11 +315,7 @@ pub(crate) fn parse_tree_spec_nodes(raw: Option<&str>) -> usize {
 /// Opt-in DDTree + Twig hybrid tree speculative decoding policy for B=1
 /// (`BARBATOS_QWEN4_TREE_SPEC=0|sampled|1`, Linux CUDA only).
 pub fn qwen4_tree_spec_mode() -> TreeSpecMode {
-    static MODE: std::sync::OnceLock<TreeSpecMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let raw = std::env::var("BARBATOS_QWEN4_TREE_SPEC").ok();
-        parse_tree_spec_mode(cfg!(target_os = "linux"), raw.as_deref())
-    })
+    runtime_config::global().tree_spec_mode
 }
 
 /// Returns true iff DDTree + Twig hybrid tree speculation is enabled in any mode (`sampled` or `1`).
@@ -387,11 +336,7 @@ pub fn qwen4_tree_spec_active_for_sampling(temperature: f32) -> bool {
 /// Tree node budget for DDTree + Twig hybrid tree speculation (`BARBATOS_QWEN4_TREE_NODES`,
 /// default `16`, clamped to `8..=24`, max `4` branches).
 pub fn qwen4_tree_spec_nodes() -> usize {
-    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *NODES.get_or_init(|| {
-        let raw = std::env::var("BARBATOS_QWEN4_TREE_NODES").ok();
-        parse_tree_spec_nodes(raw.as_deref())
-    })
+    runtime_config::global().tree_spec_nodes
 }
 
 /// Pure batched draft limit for `(b, max_b, k8, verify32)`:
@@ -631,14 +576,10 @@ impl Qwen4Executor {
         let default_rows = caps.default_max_exec_rows.min(QWEN4_MAX_EXEC_ROWS);
         let spec_cap = qwen4_batch_spec_max_b();
         let min_rows = verify_row_capacity(spec_cap).max(qwen4_max_batch_decode());
-        let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
+        let max_exec_rows = runtime_config::prefill_chunk_from_env()
             .unwrap_or(default_rows)
             .clamp(min_rows, QWEN4_MAX_EXEC_ROWS);
-        let init_batch_lanes = std::env::var("BARBATOS_QWEN4_SLOTS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
+        let init_batch_lanes = runtime_config::slots_override_from_env()
             .unwrap_or(caps.default_qwen4_slots)
             .clamp(1, qwen4_max_batch_decode());
         let scratch = Qwen4Scratch::alloc(
@@ -648,10 +589,7 @@ impl Qwen4Executor {
             init_batch_lanes,
         )?;
         let mut loop_cfg = Qwen4LoopConfig::from_weights(&weights);
-        if let Some(env_p) = std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-        {
+        if let Some(env_p) = runtime_config::default_passes_from_env() {
             loop_cfg.passes = env_p.clamp(1, max_passes);
         } else {
             loop_cfg.passes = loop_cfg.passes.clamp(1, max_passes);
@@ -770,6 +708,7 @@ impl Qwen4Executor {
             spec_flags = ?verify_fast::SpecFlagsSnapshot::current(),
             "Qwen4Executor runtime knobs initialized"
         );
+        runtime_config::global().log_summary();
         let mut exec = Self {
             executor_uid: NEXT_QWEN4_EXEC_UID.fetch_add(1, Ordering::Relaxed),
             graph_probe: graph_probe::Probe::from_env(),
@@ -819,11 +758,8 @@ impl Qwen4Executor {
                     .set_l2_persist(exec.scratch.q8_act.as_mut_ptr(), q8_bytes, 0.75)
             };
         }
-        if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
-            let trimmed = df_path.trim();
-            if !trimmed.is_empty() {
-                let _ = exec.attach_dflash2(std::path::Path::new(trimmed))?;
-            }
+        if let Some(df_path) = runtime_config::dflash2_dir_from_env() {
+            let _ = exec.attach_dflash2(std::path::Path::new(&df_path))?;
         }
         Ok(exec)
     }

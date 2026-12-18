@@ -46,21 +46,13 @@ pub fn parse_prefix_pool_max(raw: Option<&str>) -> usize {
 
 /// Configured `PrefixCheckpointPool` capacity from `BARBATOS_QWEN4_PREFIX_POOL_MAX`.
 pub fn prefix_pool_max_from_env() -> usize {
-    let raw = std::env::var("BARBATOS_QWEN4_PREFIX_POOL_MAX").ok();
-    parse_prefix_pool_max(raw.as_deref())
+    super::runtime_config::prefix_pool_max_env()
 }
 
 /// Minimum free GPU VRAM (in bytes) required before allocating a new pooled checkpoint.
 #[inline]
 pub(crate) fn prefix_pool_min_free_bytes() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_PREFIX_POOL_MIN_FREE_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(QWEN4_PREFIX_POOL_MIN_FREE_MIB_DEFAULT)
-            .saturating_mul(1024 * 1024)
-    })
+    super::runtime_config::global().prefix_pool_min_free_bytes
 }
 
 /// Fast deterministic 64-bit hash over `(tokens, loop_fp, kv_quant)` used for duplicate screening.
