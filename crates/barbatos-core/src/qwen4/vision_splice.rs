@@ -184,16 +184,43 @@ pub fn splice_vision_rows_host(
     }
     let vision = vision.expect("validated: vision present when n > 0");
     let id = image_token_id.expect("validated: image_token_id present when n > 0");
-    for (k, pos) in image_pad_positions(tokens, id).into_iter().enumerate() {
-        x_emb[pos * hidden..(pos + 1) * hidden].copy_from_slice(vision.row(k));
+    for (pos_start, k_start, run_len) in image_pad_spans(tokens, id) {
+        let src_start = k_start * hidden;
+        let dst_start = pos_start * hidden;
+        let elems = run_len * hidden;
+        x_emb[dst_start..dst_start + elems]
+            .copy_from_slice(&vision.as_slice()[src_start..src_start + elems]);
     }
     Ok(n)
 }
 
+/// Group contiguous `<|image_pad|>` runs into `(token_pos_start, vision_row_start, run_len)`.
+/// Each image in a Qwen4 prompt forms a single contiguous pad span, so splicing per-span
+/// turns up to 4,096 per-row H2D driver calls into 1 contiguous copy per image.
+pub fn image_pad_spans(tokens: &[u32], image_token_id: u32) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == image_token_id {
+            let start = i;
+            let k_start = k;
+            while i < tokens.len() && tokens[i] == image_token_id {
+                i += 1;
+                k += 1;
+            }
+            spans.push((start, k_start, i - start));
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
 /// Device-buffer splice: same contract as [`splice_vision_rows_host`],
 /// for an `x_emb` that already lives on the GPU (the device
-/// token-embedding path). Each vision row is copied into its row
-/// offset in the device buffer on `stream`, in order, so the copies
+/// token-embedding path). Each contiguous image span is copied in one
+/// `barbatos_cuda_memcpy_h2d_async` call on `stream`, in order, so the copies
 /// are ordered before any later kernel on the same stream.
 pub fn splice_vision_rows_device(
     tokens: &[u32],
@@ -218,12 +245,12 @@ pub fn splice_vision_rows_device(
     let id = image_token_id.expect("validated: image_token_id present when n > 0");
     let base = x_emb.as_mut_ptr() as *mut f32;
     let row_bytes = hidden * 4;
-    for (k, pos) in image_pad_positions(tokens, id).into_iter().enumerate() {
+    for (pos_start, k_start, run_len) in image_pad_spans(tokens, id) {
         check(unsafe {
             ffi::barbatos_cuda_memcpy_h2d_async(
-                base.add(pos * hidden) as *mut std::ffi::c_void,
-                vision.row(k).as_ptr() as *const std::ffi::c_void,
-                row_bytes,
+                base.add(pos_start * hidden) as *mut std::ffi::c_void,
+                vision.row(k_start).as_ptr() as *const std::ffi::c_void,
+                run_len * row_bytes,
                 stream.raw(),
             )
         })?;

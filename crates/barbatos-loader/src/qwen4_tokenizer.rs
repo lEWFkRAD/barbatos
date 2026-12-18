@@ -1018,6 +1018,8 @@ mod tests {
                 data: vec![0x89, b'P', b'N', b'G'],
                 placeholder: "[image: image/png]".to_string(),
                 token_count,
+                detail: None,
+                decoded_rgb: None,
             }],
         }
     }

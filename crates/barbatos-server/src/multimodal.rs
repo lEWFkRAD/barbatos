@@ -543,6 +543,8 @@ fn image_segment(url: Option<&str>, detail: Option<&str>, images: &mut Vec<ChatI
                 data,
                 placeholder,
                 token_count: 0,
+                detail: sanitize_detail(detail).map(str::to_string),
+                decoded_rgb: None,
             });
             return vision_image_sentinel(idx);
         }

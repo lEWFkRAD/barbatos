@@ -49,6 +49,13 @@ pub struct ChatImage {
     /// that carries images.
     #[serde(default)]
     pub token_count: usize,
+    /// Optional OpenAI `image_url.detail` hint (`"low"`, `"high"`, `"auto"`).
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Pre-decoded interleaved RGB8 `(width, height, rgb_bytes)` carried from HTTP
+    /// validation so the generation layer never decodes the same image bytes twice.
+    #[serde(skip)]
+    pub decoded_rgb: Option<std::sync::Arc<(usize, usize, Vec<u8>)>>,
 }
 
 /// Private-use sentinel delimiters marking an image's position inside a
