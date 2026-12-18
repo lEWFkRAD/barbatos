@@ -88,7 +88,7 @@ impl Sample {
 
 impl Probe {
     pub(crate) fn from_env() -> Self {
-        Self::new(std::env::var("BARBATOS_QWEN4_GRAPH_PROBE").as_deref() == Ok("1"))
+        Self::new(super::runtime_config::graph_probe_from_env())
     }
     fn new(enabled: bool) -> Self {
         Self(enabled.then(BTreeMap::new))

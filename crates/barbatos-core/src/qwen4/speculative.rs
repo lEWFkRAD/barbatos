@@ -94,24 +94,14 @@ pub(super) fn should_skip_verify_sample_topkp(use_rejection: bool) -> bool {
 /// (`BARBATOS_QWEN4_ON_DEVICE_ACCEPT=0` to disable). Default ON.
 #[inline]
 pub(crate) fn on_device_accept_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true)
-    })
+    super::runtime_config::global().on_device_accept
 }
 
 /// Runtime toggle overlapping DFlash2 `commit_taps_batch` on `df2.side_stream` during target
 /// layers 36..39 + LM head (`BARBATOS_QWEN4_OVERLAP_TAP_COMMIT=0` to disable). Default ON on CUDA.
 #[inline]
 pub(crate) fn overlap_tap_commit_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_OVERLAP_TAP_COMMIT")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true)
-    })
+    super::runtime_config::global().overlap_tap_commit
 }
 
 /// Pad a partial prompt-lookup hit on `B >= 2` up to `n_drafts` using `pad_tok` (with one-hot
@@ -138,12 +128,7 @@ pub(super) fn pad_batch_lookup_drafts(
 /// Default ON on CUDA when `ON_DEVICE_ACCEPT=1`, GPU-resident PLE & token_embd, and hot verify graph!
 #[inline]
 pub(crate) fn zero_sync_spec_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_ZERO_SYNC_SPEC")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true)
-    })
+    super::runtime_config::global().zero_sync_spec
 }
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -1280,9 +1265,7 @@ impl Qwen4Executor {
 
         // 1. Full-262K O(1) Prompt-Lookup fast path (+ fast L1-resident 3-gram tail fallback for B=1),
         //    else active `Qwen4Drafter` (zero-sync GPU Draft->Verify bridge when hot, or synced fallback).
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let allow_lookup = !super::runtime_config::global().disable_lookup;
         let conf_thresh = self.df2_draft_conf;
         let use_rejection =
             cfg!(not(target_os = "macos")) && sampling.temperature > 0.0 && spec_rejection_enabled();
@@ -2332,16 +2315,11 @@ impl Qwen4Executor {
 
         // 1. Draft exactly `n_drafts` tokens per lane (Prompt-Lookup fast path -> CUDA-Graphed DFlash2!)
         let t_s0 = std::time::Instant::now();
-        static BATCH_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let prof_b = *BATCH_PROF
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_BATCH_PROF").as_deref() == Ok("1"));
-        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let conf_trim = *CONF_TRIM
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
+        let rt_cfg = super::runtime_config::global();
+        let prof_b = rt_cfg.batch_prof;
+        let conf_trim = rt_cfg.conf_trim;
         let need_shadow = prof_b || conf_trim;
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let allow_lookup = !rt_cfg.disable_lookup;
         // 1. Check full-262K O(1) prompt-lookup first; batch ALL remaining lanes into ONE
         //    penalty-aware & optionally sampled DFlash2 `draft_block_many_with_opts` launch + 1 sync!
         let use_rejection = cfg!(not(target_os = "macos"))
@@ -3687,13 +3665,9 @@ impl Qwen4Executor {
         }
 
         // 1. Draft `n_drafts` tokens per decode lane (Prompt-Lookup -> DFlash2 single/batch graph).
-        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let conf_trim = *CONF_TRIM
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
-
+        let rt_cfg = super::runtime_config::global();
+        let conf_trim = rt_cfg.conf_trim;
+        let allow_lookup = !rt_cfg.disable_lookup;
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);

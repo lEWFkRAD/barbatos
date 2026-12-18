@@ -502,9 +502,7 @@ impl Qwen4SpecSnapBuf {
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
         let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
-        let lazy_ssm_base = std::env::var("BARBATOS_QWEN4_LAZY_SSM_BASE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(cfg!(target_os = "macos"));
+        let lazy_ssm_base = super::runtime_config::lazy_ssm_base_from_env();
         let gdn_ssm_base = if lazy_ssm_base {
             None
         } else {

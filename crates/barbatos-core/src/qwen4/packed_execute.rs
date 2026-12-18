@@ -58,9 +58,7 @@ impl Qwen4Executor {
         }
 
         // Prompt-lookup check (request one draft) on eligible lanes only.
-        static PACKED_DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup = !*PACKED_DISABLE_LOOKUP
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let allow_lookup = !super::runtime_config::global().disable_lookup;
         let mut lookup_hit = vec![false; b_len];
         let mut lookup_token: Vec<Option<u32>> = vec![None; b_len];
         if allow_lookup {
@@ -121,9 +119,7 @@ impl Qwen4Executor {
 
         // 1. Draft exactly ONE token for GPU lanes only (lookup lanes already have theirs).
         let t_s0 = std::time::Instant::now();
-        static PACKED_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let prof_b = *PACKED_PROF
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_BATCH_PROF").as_deref() == Ok("1"));
+        let prof_b = super::runtime_config::global().batch_prof;
         if !gpu_indices.is_empty() {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
             let df2 = self

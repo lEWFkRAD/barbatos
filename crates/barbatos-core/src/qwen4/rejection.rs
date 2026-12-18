@@ -25,15 +25,7 @@ pub const DRAFT_DIST_TOPK: usize = 16;
 /// Runtime toggle for exact speculative rejection sampling (`BARBATOS_QWEN4_SPEC_REJECTION`, default `1`).
 /// Set to `0` (or `false`/`off`) to restore the legacy exact-match fallback for `temp > 0`.
 pub(crate) fn spec_rejection_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_SPEC_REJECTION")
-            .map(|v| {
-                let s = v.trim();
-                s != "0" && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("off")
-            })
-            .unwrap_or(true)
-    })
+    super::runtime_config::global().spec_rejection
 }
 
 /// Compact 16-entry discrete draft distribution `q_i` (128 bytes) summing to 1.0.

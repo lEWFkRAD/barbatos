@@ -42,13 +42,7 @@ pub(super) fn max_batch_graph_cache_for(decode_cap: usize, env_override: Option<
 /// overrideable via `BARBATOS_QWEN4_MAX_BATCH_GRAPHS`.
 #[inline]
 pub(super) fn max_batch_graph_cache() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        max_batch_graph_cache_for(
-            super::qwen4_max_batch_decode(),
-            parse_max_batch_graphs_env(std::env::var("BARBATOS_QWEN4_MAX_BATCH_GRAPHS").ok().as_deref()),
-        )
-    })
+    super::runtime_config::global().max_batch_graph_cache
 }
 
 /// Bounded LRU cache for slot-agnostic continuous-batching CUDA Graphs (`B = 2..=128`).
@@ -192,38 +186,14 @@ pub(crate) const QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT: u64 = 384;
 /// Override via `BARBATOS_QWEN4_SNAP_MIN_FREE_MIB`.
 pub(crate) const QWEN4_SNAP_ALLOC_MIN_FREE_MIB_DEFAULT: u64 = 1024;
 
-fn parse_mib_env(var: &str, default_mib: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default_mib)
-        .saturating_mul(1024 * 1024)
-}
-
 #[inline]
 pub(crate) fn graph_capture_min_free_bytes() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        // Metal graph replay lists live in host RAM (0 B GPU VRAM), whereas
-        // CUDA `cudaGraphInstantiate` reserves GPU memory on tight VRAM budgets.
-        let default_mib = if cfg!(target_os = "macos") {
-            0
-        } else {
-            QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT
-        };
-        parse_mib_env("BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB", default_mib)
-    })
+    super::runtime_config::global().graph_capture_min_free_bytes
 }
 
 #[inline]
 pub(crate) fn snap_alloc_min_free_bytes() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| {
-        parse_mib_env(
-            "BARBATOS_QWEN4_SNAP_MIN_FREE_MIB",
-            QWEN4_SNAP_ALLOC_MIN_FREE_MIB_DEFAULT,
-        )
-    })
+    super::runtime_config::global().snap_alloc_min_free_bytes
 }
 
 #[inline]
@@ -298,14 +268,7 @@ where
 /// (treats `"0"` and `"false"` as graphs ENABLED across every Qwen4 graph cache).
 #[inline]
 pub(super) fn qwen4_graphs_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let disabled = std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH")
-            .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
-        let profiling = std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1");
-        !disabled && !profiling
-    })
+    super::runtime_config::global().graphs_enabled
 }
 
 /// Zero-allocation 1-token Qwen4 PLE 16-head n-gram row index computation matching
@@ -1373,10 +1336,7 @@ impl Qwen4Executor {
                 self.weights.geometry.n_vocab as i32,
                 self.stream.raw(),
             )?;
-            static BATCH_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *BATCH_PROF_ON
-                .get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1"))
-            {
+            if super::runtime_config::global().profile {
                 self.stream.sync()?;
                 let t_samp_ms = t_samp0.elapsed().as_secs_f64() * 1000.0;
                 let t_all_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0;

@@ -73,11 +73,7 @@ pub fn prepare(
 /// Opt-in switch for packed nonuniform speculative verification on CUDA Linux builds.
 /// Lazily latched once per process so hot-path gating is a single atomic load.
 pub fn packed_verify_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_PACKED_VERIFY").as_deref() == Ok("1")
-    })
+    super::runtime_config::global().packed_verify
 }
 
 /// Pure lane-depth selector for one packed verification step (each selected lane

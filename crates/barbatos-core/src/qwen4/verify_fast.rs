@@ -1,6 +1,5 @@
 //! Scope wide kernels to actual, already-validated BatchSpec targets. All switches
 //! are immutable for the lifetime of CUDA graphs. No effect on prefill or decode.
-use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Paths {
@@ -18,17 +17,14 @@ impl Paths {
     }
 
     pub(super) fn configured() -> Self {
-        static CONFIG: OnceLock<Paths> = OnceLock::new();
-        *CONFIG.get_or_init(|| {
-            let enabled = |name| std::env::var(name).as_deref() == Ok("1");
-            Self {
-                hc: enabled("BARBATOS_QWEN4_VERIFY_HC32"),
-                shared: enabled("BARBATOS_QWEN4_VERIFY_SHEXP32"),
-                head: enabled("BARBATOS_QWEN4_VERIFY_HEAD32"),
-                gemm: enabled("BARBATOS_QWEN4_VERIFY_GEMM32"),
-                decode64: false,
-            }
-        })
+        let cfg = super::runtime_config::global();
+        Self {
+            hc: cfg.verify_hc32,
+            shared: cfg.verify_shexp32,
+            head: cfg.verify_head32,
+            gemm: cfg.verify_gemm32,
+            decode64: false,
+        }
     }
 
     /// Geometry is (hidden width, HC count, low rank, shared FF width).
@@ -107,8 +103,7 @@ impl Paths {
 /// Latched opt-in for the rows 25..=32 dense BF16 router and Q8 attn_out GEMM routes
 /// (`BARBATOS_QWEN4_VERIFY_BF16_32=1`). Default OFF leaves all legacy paths untouched.
 pub(super) fn bf16_gemm32_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref() == Ok("1"))
+    super::runtime_config::global().verify_bf16_32
 }
 
 /// Latched snapshot of the process-wide Qwen4 speculative / wide-kernel flags.
@@ -129,27 +124,20 @@ pub struct SpecFlagsSnapshot {
 
 impl SpecFlagsSnapshot {
     pub fn current() -> Self {
-        static SNAP: OnceLock<SpecFlagsSnapshot> = OnceLock::new();
-        *SNAP.get_or_init(|| {
-            let enabled = |name| std::env::var(name).as_deref() == Ok("1");
-            let paths = Paths::configured();
-            let wide_spec = cfg!(target_os = "linux")
-                && enabled("BARBATOS_QWEN4_WIDE_SPEC_BATCH");
-            let spec16 = enabled("BARBATOS_QWEN4_SPEC16");
-            Self {
-                wide_spec,
-                spec16,
-                spec24: wide_spec && spec16 && enabled("BARBATOS_QWEN4_SPEC24"),
-                mixed_spec: super::qwen4_mixed_spec_enabled(),
-                draft_lru: enabled("BARBATOS_QWEN4_DRAFT_LRU"),
-                hc32: paths.hc,
-                shexp32: paths.shared,
-                head32: paths.head,
-                gemm32: paths.gemm,
-                max_batch_decode: super::qwen4_max_batch_decode(),
-                max_slots: super::qwen4_max_slots(),
-            }
-        })
+        let cfg = super::runtime_config::global();
+        Self {
+            wide_spec: cfg.wide_spec_batch,
+            spec16: cfg.spec16,
+            spec24: cfg.wide_spec_batch && cfg.spec16 && cfg.spec24,
+            mixed_spec: cfg.mixed_spec,
+            draft_lru: cfg.draft_lru,
+            hc32: cfg.verify_hc32,
+            shexp32: cfg.verify_shexp32,
+            head32: cfg.verify_head32,
+            gemm32: cfg.verify_gemm32,
+            max_batch_decode: cfg.max_batch_decode,
+            max_slots: cfg.max_slots,
+        }
     }
 }
 

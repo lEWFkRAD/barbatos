@@ -30,8 +30,7 @@ use super::slot::{
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
     qwen4_batch_spec_max_b, qwen4_batch_spec_max_k, qwen4_max_batch_decode, Qwen4Executor,
-    QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
-    QWEN4_QSA_MAX_IDX_BLOCKS,
+    QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -225,49 +224,21 @@ struct ForwardProf {
 /// `BARBATOS_QWEN4_GDN_FUSE_CONV=0` to disable.
 #[inline]
 fn qwen4_gdn_fuse_conv_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("BARBATOS_QWEN4_GDN_FUSE_CONV")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "FALSE" | "False")
-        )
-    })
+    super::runtime_config::global().gdn_fuse_conv
 }
 
 /// Opt-out env gate for Wave 3 fused 1-launch MoE `router + top8_softmax + grouped_prep`
 /// (`BARBATOS_QWEN4_FUSED_MOE_ROUTER=1`, default ON).
 #[inline]
 fn fused_moe_router_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let router_on = match std::env::var("BARBATOS_QWEN4_FUSED_MOE_ROUTER") {
-            Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-            Err(_) => true,
-        };
-        let mma_on = match std::env::var("BARBATOS_DISABLE_MOE_MMA") {
-            Ok(v) => v.is_empty() || v == "0",
-            Err(_) => true,
-        };
-        let mma_enabled = match std::env::var("BARBATOS_MOE_MMA") {
-            Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-            Err(_) => true,
-        };
-        router_on && mma_on && mma_enabled
-    })
+    super::runtime_config::global().fused_moe_router
 }
 
 /// Opt-out env gate for Wave 3 fused `apply_penalties + argmax_part`
 /// (`BARBATOS_QWEN4_FUSED_PEN_ARGMAX=1`, default ON).
 #[inline]
 pub(super) fn fused_pen_argmax_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("BARBATOS_QWEN4_FUSED_PEN_ARGMAX") {
-        Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-        Err(_) => true,
-    })
+    super::runtime_config::global().fused_pen_argmax
 }
 
 /// Decides whether the final layer's HC residual inject should fuse `output_hc.norm` +
@@ -302,9 +273,7 @@ impl ForwardProf {
         ple_preloaded: bool,
         stream: &CudaStream,
     ) -> Result<Self> {
-        static PROFILE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let mut enabled = *PROFILE_ON
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1"))
+        let mut enabled = super::runtime_config::global().profile
             && (!ple_preloaded
                 || matches!(
                     target,
@@ -1037,12 +1006,7 @@ impl Qwen4Executor {
         all_tokens.extend_from_slice(prefill_tokens);
         all_tokens.extend_from_slice(decode_tokens);
 
-        static PIGGYBACK_DF2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_piggyback_df2 = *PIGGYBACK_DF2.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_PIGGYBACK_DF2")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true)
-        });
+        let allow_piggyback_df2 = super::runtime_config::global().piggyback_df2;
         let capture_decode_df2 = allow_piggyback_df2
             && b_len <= self.df2_max_batch
             && self.spec_method == SpecMethod::Dflash2
@@ -7933,14 +7897,8 @@ impl Qwen4Executor {
     ) -> Result<TopKLogitSummary> {
         self.validate_tokens(tokens, false)?;
         let k = k.clamp(1, 64);
-        static DISABLE_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static PREFILL_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let disable_graph = *DISABLE_GRAPH.get_or_init(|| {
-            match std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH") {
-                Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-                Err(_) => !barbatos_cuda_sys::backend_caps().supports_graphs,
-            }
-        });
+        let rt_cfg = super::runtime_config::global();
+        let disable_graph = rt_cfg.forward_graph_disabled;
         if tokens.len() == 1
             && !capture_hidden
             && self.spec_method != SpecMethod::Dflash2
@@ -7948,14 +7906,7 @@ impl Qwen4Executor {
         {
             return self.forward_one_token_topk_graph(slot, tokens[0], k);
         }
-        let chunk_cap = (*PREFILL_CHUNK.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&v| (1..=QWEN4_MAX_EXEC_ROWS).contains(&v))
-                .unwrap_or(QWEN4_MAX_EXEC_ROWS)
-        }))
-        .min(self.max_exec_rows);
+        let chunk_cap = rt_cfg.forward_prefill_chunk_cap().min(self.max_exec_rows);
         let mut off = 0usize;
         let mut last_rows = 1usize;
         while off < tokens.len() {
