@@ -5555,8 +5555,9 @@ int32_t barbatos_moe_router_top8_forward_overlay_f32(
             act_f16, out_ids, out_weights, expert_ptrs, out_f32, 1, zero);
     }
 
-    if (barbatos_moe_prefill_fp4_decode_enabled()) {
-        // Opt-in MXF4 decode path: 1-launch fused router+top8+mxf4_prep + 2-launch fused-epilogue OMMA!
+    if (rows >= 4 && barbatos_moe_prefill_fp4_decode_enabled()) {
+        // Opt-in MXF4 decode path (rows 4..=64; rows 2..3 stay on lean_small vec which is 1.3x faster):
+        // 1-launch fused router+top8+mxf4_prep + 2-launch fused-epilogue OMMA!
         const int32_t rc = barbatos_moe_router_top8_prep_nvfp4_f32(
             w_router_bf16, x_f32, router_logits_scratch, out_ids, out_weights,
             out_f32, scratch_aux, rows, n_embd, n_expert, k, 2, stream);
