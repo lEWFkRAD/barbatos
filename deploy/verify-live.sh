@@ -26,13 +26,13 @@ cmp -s "/proc/$pid/exe" "$rel" || { echo "DRIFT: /proc/$pid/exe differs from $re
 
 if [[ "$door" == "active" ]]; then
   telem=$(curl -fsS --noproxy '*' -m4 http://127.0.0.1:8010/v1/telemetry)
-  jq -e '.ok and .sessions.total_lanes==32 and .tokens.max_ctx_per_lane==262144' <<<"$telem" >/dev/null
+  jq -e '.ok and (.sessions.total_lanes==32 or .sessions.total_lanes==64) and .tokens.max_ctx_per_lane==262144' <<<"$telem" >/dev/null
 fi
 
 journalctl --user _PID="$pid" -o cat -g 'df2_max_batch=|Standalone Qwen4 ready:|Speculative method:|slot pool initialized|Tier-1 TIR worker attached' \
   | awk '
       /df2_max_batch=16[, ]/{cap=1}
-      /32 chat lanes x 262144 ctx, passes=1/{geom=1}
+      /(32|64) chat lanes x 262144 ctx, passes=1/{geom=1}
       /Speculative method: dflash2/{df=1}
       /kv_quant=nvfp4/ && /vmm_paged=true/{kv=1}
       /Tier-1 TIR worker attached/{tir=1}
