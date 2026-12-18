@@ -297,6 +297,16 @@ fn alloc_f32(n: usize) -> Result<DeviceBuf> {
     Ok(DeviceBuf::alloc(n * 4)?)
 }
 
+/// Maximum patch count retained in persistent `VisionScratch` between calls (`4096` patches =
+/// `1024` merged tokens, ~260 MiB VRAM). Oversized max-budget images (up to `16,384` patches,
+/// ~1.06 GiB scratch) release their scratch right after `stream.sync()` so VRAM isn't pinned.
+const VISION_SCRATCH_RETAIN_MAX_PATCHES: usize = 4096;
+
+#[inline]
+pub(crate) fn should_release_vision_scratch(cap_n: usize) -> bool {
+    cap_n > VISION_SCRATCH_RETAIN_MAX_PATCHES
+}
+
 struct VisionScratch {
     cap_n: usize,
     x: DeviceBuf,
@@ -757,6 +767,12 @@ impl Qwen4VisionTower {
         };
         out.copy_to_host_async(bytes, stream)?;
         stream.sync()?;
+        if guard
+            .as_ref()
+            .is_some_and(|s| should_release_vision_scratch(s.cap_n))
+        {
+            *guard = None;
+        }
         Ok(host)
     }
 }

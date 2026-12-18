@@ -645,20 +645,52 @@ pub(super) async fn chat_completions(
                 .qwen4_peer()
                 .map(|peer| peer.has_vision_tower())
                 .unwrap_or(false);
-    let mut budget = barbatos_core::qwen4::vision_preprocess::ImageDecodeBudget::default();
-    for image in messages.iter().flat_map(|m| &m.images) {
-        if let Err(e) = budget.decode(&image.data) {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_image",
-                e.to_string(),
-            )
-            .into_response();
-        }
-    }
     if !vision_capable {
         downgrade_vision_messages(&mut messages);
+    } else if messages.iter().any(|m| !m.images.is_empty()) {
+        // Offload CPU image decompression onto a bounded blocking pool so Tokio async
+        // worker threads never stall health checks / SSE flushes, and attach the decoded
+        // RGB8 buffer to each `ChatImage` so `prepare.rs` never decodes the bytes twice.
+        static IMAGE_DECODE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        let permit = IMAGE_DECODE_SEM
+            .get_or_init(|| tokio::sync::Semaphore::new(4))
+            .acquire()
+            .await
+            .expect("image decode semaphore closed");
+        let decode_res = tokio::task::spawn_blocking(move || {
+            let mut budget = barbatos_core::qwen4::vision_preprocess::ImageDecodeBudget::default();
+            for image in messages.iter_mut().flat_map(|m| &mut m.images) {
+                let rgb = budget.decode(&image.data)?;
+                let w = rgb.width() as usize;
+                let h = rgb.height() as usize;
+                image.decoded_rgb = Some(Arc::new((w, h, rgb.into_raw())));
+            }
+            Ok::<_, anyhow::Error>(messages)
+        })
+        .await;
+        drop(permit);
+        match decode_res {
+            Ok(Ok(decoded_messages)) => messages = decoded_messages,
+            Ok(Err(e)) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_image",
+                    e.to_string(),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "image_decode_task_failed",
+                    format!("image decode task failed: {e}"),
+                )
+                .into_response();
+            }
+        }
     }
 
     let turn_req = ChatTurnRequest {
