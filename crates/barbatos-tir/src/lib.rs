@@ -2050,4 +2050,65 @@ safe_text=hello_world
         });
         assert!(matches!(refused, TirDispatchDecision::RefusedTier1 { .. }));
     }
+
+    #[test]
+    fn wave2_security_regressions_triple_quote_proc_symlink_and_redaction() {
+        // 1. Triple-quoted string inside open() cannot hide a write mode argument.
+        let bypass_attempt = r#"open("""foo")""", "w")"#;
+        assert!(
+            !is_readonly_execute_code(bypass_attempt),
+            "triple-quoted open() write bypass must be rejected"
+        );
+        let bypass_squote = r#"open('''bar')''', 'a')"#;
+        assert!(
+            !is_readonly_execute_code(bypass_squote),
+            "single-triple-quoted open() write bypass must be rejected"
+        );
+        // Meanwhile, literal "open(" inside a docstring/string is NOT a real open() call.
+        let harmless_doc = r#"msg = "do not call open('x', 'w') here"; print(len(msg))"#;
+        assert!(
+            is_readonly_execute_code(harmless_doc),
+            "string literal mentioning open() must not false-positive"
+        );
+
+        // 2. /proc sensitive entries beyond environ are blocked.
+        for p in [
+            "/proc/self/cmdline",
+            "/proc/self/maps",
+            "/proc/self/mem",
+            "/proc/self/fd/3",
+            "/proc/self/root/etc/passwd",
+        ] {
+            assert!(
+                is_denied_sensitive_path(p),
+                "sensitive /proc path {p} must be denied"
+            );
+        }
+
+        // 3. Multi-level non-existent path beneath a symlink pointing to .ssh is caught.
+        let tmp = std::env::temp_dir().join(format!("barbatos_sym_test_{}", std::process::id()));
+        let ssh_dir = tmp.join(".ssh");
+        let link = tmp.join("innocent_link");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ssh_dir, &link).unwrap();
+            let nested = link.join("sub").join("deep").join("nonexistent_key");
+            assert!(
+                is_denied_sensitive_path(&nested.to_string_lossy()),
+                "nested non-existent path under symlink to .ssh must be denied"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. Redaction covers non-HTTP DSNs, Basic/Token auth, and truncated PEM blocks.
+        let sample = "db=postgres://admin:supersecret99@db.internal:5432/prod \
+                      auth=Basic dXNlcjpwYXNzMTIzNDU2 \
+                      -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenBodyTruncated";
+        let scrubbed = redact_secrets(sample);
+        assert!(!scrubbed.contains("supersecret99"), "DSN password leaked: {scrubbed}");
+        assert!(!scrubbed.contains("dXNlcjpwYXNzMTIzNDU2"), "Basic auth leaked: {scrubbed}");
+        assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"), "truncated PEM leaked: {scrubbed}");
+    }
 }

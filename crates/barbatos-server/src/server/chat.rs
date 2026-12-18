@@ -499,12 +499,26 @@ pub(super) async fn chat_completions(
     // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
     // shadow  = score the prompt and log the predicted action, behavior unchanged
     // enforce = when the probe says "answer directly", drop tools and thinking for this turn
+    // Gated behind control auth when a security gate is configured (unless explicitly allowed
+    // via BARBATOS_ALLOW_PUBLIC_DECISION_GATE=1) to prevent unauthenticated GPU probe DoS.
     if let Some(mode) = headers
         .get("x-barbatos-decision-gate")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|m| m == "shadow" || m == "enforce")
     {
+        let allow_public_gate =
+            std::env::var("BARBATOS_ALLOW_PUBLIC_DECISION_GATE").as_deref() == Ok("1");
+        if st.backend.security_gate().is_configured() && !tier1_authorized && !allow_public_gate {
+            tracing::warn!(peer = %peer, mode = %mode, "denying unauthenticated x-barbatos-decision-gate");
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "authentication_error",
+                "decision_gate_auth_required",
+                "x-barbatos-decision-gate requires kernel control authentication",
+            )
+            .into_response();
+        }
         match (st.backend.qwen4_peer(), load_probe_weights()) {
             (Some(qp), Some(pw)) => {
                 if let Some((p_direct, enforced)) =
@@ -557,6 +571,20 @@ pub(super) async fn chat_completions(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if overlay_tag.is_some()
+        && st.backend.security_gate().is_configured()
+        && !tier1_authorized
+        && std::env::var("BARBATOS_ALLOW_PUBLIC_OVERLAY").as_deref() != Ok("1")
+    {
+        tracing::warn!(peer = %peer, "denying unauthenticated x-barbatos-overlay");
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "overlay_auth_required",
+            "x-barbatos-overlay requires kernel control authentication",
+        )
+        .into_response();
+    }
 
     let loop_mode = match headers
         .get("x-barbatos-loop-mode")
@@ -1010,43 +1038,66 @@ pub(super) async fn chat_completions(
         let mut token_logprobs: Vec<Value> = Vec::new();
         let mut finish_reason = "error".to_string();
         let mut usage = json!({});
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
-                EngineEvent::ContentDelta(s) => content.push_str(&s),
-                EngineEvent::ToolCall(tc) => tool_calls.push(tc),
-                EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
-                EngineEvent::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_prompt_tokens,
-                    decode_tps,
-                    tir_hops,
-                    kv_rollbacks,
-                    kv_folds,
-                    loop_passes,
-                    overlay_id,
-                    loop_mode,
-                } => {
-                    usage = json!({
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                        "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
-                        "barbatos_decode_tps": decode_tps,
-                        "barbatos_tir_hops": tir_hops,
-                        "barbatos_kv_rollbacks": kv_rollbacks,
-                        "barbatos_kv_folds": kv_folds,
-                        "barbatos_loop_passes": loop_passes,
-                        "barbatos_overlay_id": overlay_id,
-                        "barbatos_loop_mode": loop_mode,
-                    });
-                }
-                EngineEvent::Done { finish_reason: fr } => {
-                    finish_reason = fr;
-                    break;
+        let req_timeout_secs = std::env::var("BARBATOS_REQUEST_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(600);
+        let collect_fut = async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                    EngineEvent::ContentDelta(s) => content.push_str(&s),
+                    EngineEvent::ToolCall(tc) => tool_calls.push(tc),
+                    EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
+                    EngineEvent::Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_prompt_tokens,
+                        decode_tps,
+                        tir_hops,
+                        kv_rollbacks,
+                        kv_folds,
+                        loop_passes,
+                        overlay_id,
+                        loop_mode,
+                    } => {
+                        usage = json!({
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
+                            "barbatos_decode_tps": decode_tps,
+                            "barbatos_tir_hops": tir_hops,
+                            "barbatos_kv_rollbacks": kv_rollbacks,
+                            "barbatos_kv_folds": kv_folds,
+                            "barbatos_loop_passes": loop_passes,
+                            "barbatos_overlay_id": overlay_id,
+                            "barbatos_loop_mode": loop_mode,
+                        });
+                    }
+                    EngineEvent::Done { finish_reason: fr } => {
+                        finish_reason = fr;
+                        break;
+                    }
                 }
             }
+        };
+        if req_timeout_secs > 0 {
+            if tokio::time::timeout(std::time::Duration::from_secs(req_timeout_secs), collect_fut)
+                .await
+                .is_err()
+            {
+                drop(rx);
+                return openai_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "request_timeout",
+                    format!("chat completion timed out after {req_timeout_secs}s"),
+                )
+                .into_response();
+            }
+        } else {
+            collect_fut.await;
         }
         if let Some(err) = failure_response(&finish_reason) {
             return err.into_response();

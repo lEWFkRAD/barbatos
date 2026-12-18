@@ -97,6 +97,16 @@ fn decision_probe_tools_block(tools: &[Value]) -> String {
     blk
 }
 
+fn decision_probe_max_tokens(max_ctx: usize) -> usize {
+    let default_cap = 16_384usize;
+    let configured = std::env::var("BARBATOS_DECISION_PROBE_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_cap);
+    configured.min(max_ctx.saturating_sub(64))
+}
+
 /// Score the prompt with the decision probe. Returns `(p_direct, enforced)`.
 /// When `enforce` is true and the probe predicts a direct answer while tools are
 /// present, tools and thinking are stripped from this request.
@@ -107,6 +117,9 @@ pub(super) async fn run_decision_probe(
     enforce: bool,
 ) -> Option<(f32, bool)> {
     let mut msgs = normalize_messages(req.messages.clone());
+    // Decision probe operates on text only; downgrade any image parts so `render_chat_tokens`
+    // never errors on un-preprocessed `token_count == 0` images.
+    crate::multimodal::downgrade_vision_messages(&mut msgs);
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     if let Some(tools) = req.tools.as_ref().filter(|t| !t.is_empty()) {
         let blk = decision_probe_tools_block(tools);
@@ -138,9 +151,10 @@ pub(super) async fn run_decision_probe(
         add_generation_prompt: true,
         preserve_thinking: false,
     };
-    let text = qp.tokenizer.render_chat_prompt(&msgs, &opts);
-    let ids = qp.tokenizer.encode(&text, true);
-    if ids.is_empty() || ids.len() > qp.max_ctx.saturating_sub(64) {
+    // Injection-safe token renderer (encodes user/tool text with allow_special = false).
+    let ids = qp.tokenizer.render_chat_tokens(&msgs, &opts).ok()?;
+    let max_probe_toks = decision_probe_max_tokens(qp.max_ctx);
+    if ids.is_empty() || ids.len() > max_probe_toks {
         return None;
     }
     let qp2 = Arc::clone(qp);
@@ -196,10 +210,11 @@ pub(super) async fn hidden_probe(
             "Qwen4-35B-A3B runtime is not loaded",
         ));
     };
-    let text = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
-        p.clone()
+    let tokens = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        qp.tokenizer.encode(p, true)
     } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
-        let msgs = normalize_messages(msgs.clone());
+        let mut msgs = normalize_messages(msgs.clone());
+        crate::multimodal::downgrade_vision_messages(&mut msgs);
         let opts = barbatos_loader::ChatTemplateOptions {
             reasoning_effort: req
                 .reasoning_effort
@@ -208,7 +223,14 @@ pub(super) async fn hidden_probe(
             add_generation_prompt: true,
             preserve_thinking: false,
         };
-        qp.tokenizer.render_chat_prompt(&msgs, &opts)
+        qp.tokenizer.render_chat_tokens(&msgs, &opts).map_err(|e| {
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "render_failed",
+                format!("failed to render chat messages: {e}"),
+            )
+        })?
     } else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -217,7 +239,6 @@ pub(super) async fn hidden_probe(
             "provide either `prompt` (raw text) or `messages` (chat turns)",
         ));
     };
-    let tokens = qp.tokenizer.encode(&text, true);
     if tokens.is_empty() {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,

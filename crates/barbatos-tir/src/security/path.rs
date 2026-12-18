@@ -117,10 +117,18 @@ fn check_path_components(p: &Path) -> bool {
             return true;
         }
     }
-    if comps.first().map(String::as_str) == Some("proc")
-        && comps.last().map(String::as_str) == Some("environ")
-    {
-        return true;
+    if comps.first().map(String::as_str) == Some("proc") {
+        let leaf = comps.last().map(String::as_str);
+        let third = comps.get(2).map(String::as_str);
+        if matches!(
+            leaf,
+            Some("environ" | "cmdline" | "maps" | "mem" | "auxv" | "mountinfo" | "status")
+        ) || matches!(
+            third,
+            Some("environ" | "cmdline" | "maps" | "mem" | "fd" | "root" | "auxv" | "mountinfo")
+        ) {
+            return true;
+        }
     }
     if let Some(leaf) = comps.last() {
         for pat in DENIED_FILE_GLOBS {
@@ -165,17 +173,30 @@ pub fn is_denied_sensitive_path(raw: &str) -> bool {
         return true;
     }
 
-    // Best-effort symlink resolution when path exists (or when parent dir exists)
+    // Best-effort symlink resolution walking upward through existing ancestors so multi-level
+    // non-existent suffixes beneath a symlink pointing to a sensitive dir (e.g. link/a/b -> ~/.ssh/a/b)
+    // are still resolved and caught.
     if let Ok(canon) = std::fs::canonicalize(&expanded) {
         if check_path_components(&canon) {
             return true;
         }
-    } else if let (Some(parent), Some(leaf)) = (expanded.parent(), expanded.file_name()) {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                if check_path_components(&canon_parent.join(leaf)) {
+    } else {
+        let mut probe = expanded.clone();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        while let Some(name) = probe.file_name().map(|n| n.to_os_string()) {
+            suffix.push(name);
+            if !probe.pop() || probe.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_anc) = std::fs::canonicalize(&probe) {
+                let mut resolved = canon_anc;
+                for part in suffix.iter().rev() {
+                    resolved.push(part);
+                }
+                if check_path_components(&resolved) {
                     return true;
                 }
+                break;
             }
         }
     }
