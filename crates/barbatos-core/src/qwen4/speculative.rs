@@ -11,7 +11,7 @@ use crate::qwen4_dflash2::{
 
 #[cfg(target_os = "linux")]
 use crate::qwen4_weights::Qwen4MixerWeights;
-use super::forward::ForwardSpecOpts;
+use super::forward::{ForwardChunkOpts, ForwardSpecOpts};
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
     max_batch_spec_graph_cache, qwen4_graphs_enabled, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
@@ -766,18 +766,18 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            exec.forward_chunk_inner_with_spec_opts(
+            exec.forward_chunk_inner(
                 Qwen4SlotTarget::SingleTree { slot, tree_nodes },
                 &dummy_tokens[..tree_nodes],
-                false,
-                true,
-                true,
-                None,
-                true,
-                true,
-                overlay,
-                None,
-                spec_opts,
+                ForwardChunkOpts {
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    capture_spec_snaps: true,
+                    capture_dflash_taps: true,
+                    overlay,
+                    spec: spec_opts,
+                    ..Default::default()
+                },
             )?;
             {
                 let ts = exec.tree_spec.as_mut().unwrap();
@@ -1847,18 +1847,18 @@ impl Qwen4Executor {
                     measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
                     let cap_res = self
-                        .forward_chunk_inner_with_spec_opts(
+                        .forward_chunk_inner(
                             Qwen4SlotTarget::Single(slot),
                             &block,
-                            false,
-                            true,
-                            true,
-                            None,
-                            true,
-                            capture_df2_taps,
-                            overlay,
-                            None,
-                            spec_opts,
+                            ForwardChunkOpts {
+                                use_dpos: true,
+                                ple_preloaded: true,
+                                capture_spec_snaps: true,
+                                capture_dflash_taps: capture_df2_taps,
+                                overlay,
+                                spec: spec_opts,
+                                ..Default::default()
+                            },
                         )
                         .and_then(|()| {
                             #[cfg(target_os = "linux")]
@@ -1909,18 +1909,18 @@ impl Qwen4Executor {
                 }
             }
             if !ran_via_graph {
-                self.forward_chunk_inner_with_spec_opts(
+                self.forward_chunk_inner(
                     Qwen4SlotTarget::Single(slot),
                     &block,
-                    false,
-                    true,
-                    true,
-                    None,
-                    true,
-                    capture_df2_taps,
-                    overlay,
-                    None,
-                    spec_opts,
+                    ForwardChunkOpts {
+                        use_dpos: true,
+                        ple_preloaded: true,
+                        capture_spec_snaps: true,
+                        capture_dflash_taps: capture_df2_taps,
+                        overlay,
+                        spec: spec_opts,
+                        ..Default::default()
+                    },
                 )?;
                 #[cfg(target_os = "linux")]
                 if single_on_device_accept {
@@ -1934,18 +1934,16 @@ impl Qwen4Executor {
             }
             slot.pos += rows;
         } else {
-            self.forward_chunk_inner_with_spec_opts(
+            self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
                 &block,
-                false,
-                false,
-                false,
-                None,
-                true,
-                capture_df2_taps,
-                overlay,
-                None,
-                spec_opts,
+                ForwardChunkOpts {
+                    capture_spec_snaps: true,
+                    capture_dflash_taps: capture_df2_taps,
+                    overlay,
+                    spec: spec_opts,
+                    ..Default::default()
+                },
             )?;
             #[cfg(target_os = "linux")]
             if single_on_device_accept {
@@ -3073,18 +3071,18 @@ impl Qwen4Executor {
                     measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
                     let cap_res = self
-                        .forward_chunk_inner_with_spec_opts(
+                        .forward_chunk_inner(
                             Qwen4SlotTarget::BatchSpec { slots, k_steps },
                             &flat_tokens,
-                            false,
-                            true,
-                            true,
-                            None,
-                            true,
-                            true,
-                            overlay,
-                            None,
-                            spec_opts,
+                            ForwardChunkOpts {
+                                use_dpos: true,
+                                ple_preloaded: true,
+                                capture_spec_snaps: true,
+                                capture_dflash_taps: true,
+                                overlay,
+                                spec: spec_opts,
+                                ..Default::default()
+                            },
                         )
                         .and_then(|()| {
                             if on_device_accept {
@@ -3134,18 +3132,18 @@ impl Qwen4Executor {
             }
         }
         if !ran_via_graph {
-            self.forward_chunk_inner_with_spec_opts(
+            self.forward_chunk_inner(
                 Qwen4SlotTarget::BatchSpec { slots, k_steps },
                 &flat_tokens,
-                false,
-                true,
-                true,
-                None,
-                true,
-                true,
-                overlay,
-                None,
-                spec_opts,
+                ForwardChunkOpts {
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    capture_spec_snaps: true,
+                    capture_dflash_taps: true,
+                    overlay,
+                    spec: spec_opts,
+                    ..Default::default()
+                },
             )?;
             if on_device_accept {
                 self.launch_batch_spec_on_device_accept_and_commit(
@@ -3801,14 +3799,12 @@ impl Qwen4Executor {
                 k_steps,
             },
             &all_tokens,
-            false,
-            false,
-            false,
-            None,
-            true,
-            true,
-            overlay,
-            None,
+            ForwardChunkOpts {
+                capture_spec_snaps: true,
+                capture_dflash_taps: true,
+                overlay,
+                ..Default::default()
+            },
         )?;
 
         // 4. Speculative acceptance + GDN/PLE commit/rollback (reusing the BatchSpec kernels!).

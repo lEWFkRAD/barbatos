@@ -8,6 +8,7 @@ use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
 use barbatos_loader::ModelPack;
 
 use super::graph_probe::{Bank as GraphBank, Shape as GraphShape};
+use super::forward::ForwardChunkOpts;
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
     qwen4_graphs_enabled, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
@@ -507,14 +508,14 @@ impl Qwen4Executor {
                             total_snaps,
                         },
                         &flat_tokens,
-                        false,
-                        true,
-                        true,
-                        None,
-                        true,
-                        true,
-                        overlay,
-                        None,
+                        ForwardChunkOpts {
+                            use_dpos: true,
+                            ple_preloaded: true,
+                            capture_spec_snaps: true,
+                            capture_dflash_taps: true,
+                            overlay,
+                            ..Default::default()
+                        },
                     );
                     measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
@@ -561,14 +562,14 @@ impl Qwen4Executor {
                     total_snaps,
                 },
                 &flat_tokens,
-                false,
-                true,
-                true,
-                None,
-                true,
-                true,
-                overlay,
-                None,
+                ForwardChunkOpts {
+                    use_dpos: true,
+                    ple_preloaded: true,
+                    capture_spec_snaps: true,
+                    capture_dflash_taps: true,
+                    overlay,
+                    ..Default::default()
+                },
             )?;
         }
 
