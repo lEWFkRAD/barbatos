@@ -1,4 +1,5 @@
 #include "barbatos_cuda.h"
+#include "barbatos_dsv41_dense_cta.h"
 #include "barbatos_pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -3599,7 +3600,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
-    const bool cta_fix = qwen4_dense_cta_fix_enabled();
+    const bool cta_fix = qwen4_dense_cta_fix_enabled() || barbatos_dsv41_dense_cta_fix_enabled();
     const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 127) / 128);
     if (rows >= 64 && tile64_ctas >= 188 && (in_dim & 127) == 0) {
         dim3 grid((out_dim + 63) / 64, (rows + 127) / 128);
@@ -3765,7 +3766,7 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
 ) {
     if (rows <= 0 || n_ff <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
-    const bool cta_fix = qwen4_dense_cta_fix_enabled();
+    const bool cta_fix = qwen4_dense_cta_fix_enabled() || barbatos_dsv41_dense_cta_fix_enabled();
     const int32_t swiglu_tile32_ctas = ((n_ff + 31) / 32) * ((rows + 31) / 32);
     if ((!cta_fix || swiglu_tile32_ctas >= 188) && rows >= 64 && (in_dim & 127) == 0) {
         dim3 grid((n_ff + 31) / 32, (rows + 31) / 32);

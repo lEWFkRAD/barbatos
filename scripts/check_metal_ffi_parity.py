@@ -13,38 +13,46 @@ def parse_header_symbols(header_text: str) -> set[str]:
     in_block = False
     for raw_line in header_text.splitlines():
         line = raw_line
-        if in_block:
-            if "*/" in line:
-                line = line.split("*/", 1)[1]
-                in_block = False
+        out_chars: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if in_block:
+                end = line.find("*/", i)
+                if end == -1:
+                    i = n
+                else:
+                    in_block = False
+                    i = end + 2
             else:
-                continue
-        if "/*" in line:
-            if "*/" in line:
-                line = re.sub(r"/\*.*?\*/", "", line)
-            else:
-                line = line.split("/*", 1)[0]
-                in_block = True
-        code = line.split("//", 1)[0].strip()
-        if (
-            not code
-            or code.startswith("#")
-            or code in ('extern "C" {', "}")
-            or code.startswith(("typedef ", "struct "))
-        ):
-            if code.endswith(";"):
-                stmt = ""
+                if i + 1 < n and line[i : i + 2] == "//":
+                    break
+                if i + 1 < n and line[i : i + 2] == "/*":
+                    in_block = True
+                    i += 2
+                else:
+                    out_chars.append(line[i])
+                    i += 1
+        code = "".join(out_chars).strip()
+        if not code or code.startswith("#"):
+            continue
+        if "{" in code or "}" in code or code.startswith(("typedef ", "struct ", "enum ")):
+            stmt = ""
             continue
         stmt = (stmt + " " + code).strip() if stmt else code
         if not code.endswith(";"):
             continue
         decl = stmt[:-1].strip()
         stmt = ""
-        if "(" not in decl:
+        if "(" not in decl or not decl.endswith(")"):
             continue
         prefix = decl.split("(", 1)[0].strip()
         fn = prefix.split()[-1].lstrip("*")
-        if fn.startswith("barbatos_") and "static " not in decl and "inline " not in decl:
+        if (
+            fn.startswith(("barbatos_", "dsv41_", "dspark_"))
+            and "static " not in decl
+            and "inline " not in decl
+        ):
             symbols.add(fn)
     return symbols
 
@@ -60,7 +68,7 @@ def main() -> int:
         pathlib.Path(p).read_text()
         for p in sorted(glob.glob(str(root / "metal/src/*.mm")))
     )
-    defined = set(re.findall(r"\b(barbatos_[a-zA-Z0-9_]+)\s*\(", metal_text))
+    defined = set(re.findall(r"\b((?:barbatos_|dsv41_|dspark_)[a-zA-Z0-9_]+)\s*\(", metal_text))
     missing = sorted(expected - defined)
     if missing:
         print(

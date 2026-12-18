@@ -3,6 +3,9 @@
 pub mod dense;
 pub mod device;
 pub mod dflash2;
+pub mod dsv41;
+pub mod dsv41_dspark;
+pub mod dsv41_nvfp4;
 #[cfg(feature = "inkling2")]
 pub mod inkling;
 pub mod moe;
@@ -12,6 +15,9 @@ pub mod vision;
 pub use dense::*;
 pub use device::*;
 pub use dflash2::*;
+pub use dsv41::*;
+pub use dsv41_dspark::*;
+pub use dsv41_nvfp4::*;
 #[cfg(feature = "inkling2")]
 pub use inkling::*;
 pub use moe::*;
