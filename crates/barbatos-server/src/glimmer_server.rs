@@ -776,6 +776,10 @@ pub struct GlimmerEngineRequest {
     pub reasoning_effort: String,
     /// True when the chat template rendered the thinking/recipient scaffolding.
     pub thinking: bool,
+    /// Optional recipient pre-opened by the chat template (e.g. `"user"` for tool-free
+    /// no-thinking mode or `<tool_name>` for forced `tool_choice`). `None` means the model
+    /// chooses its own recipient starting after `<|start|>assistant`.
+    pub pre_opened_recipient: Option<String>,
     /// Vision-tower embeddings for this prompt's `<|patch|>` positions, if any.
     pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
 }
@@ -786,6 +790,7 @@ pub enum GlimmerEngineEvent {
     Done {
         finish_reason: String,
         prompt_tokens: usize,
+        cached_tokens: usize,
         completion_tokens: usize,
         decode_tps: f64,
         session_id: usize,
@@ -807,6 +812,8 @@ pub struct GlimmerSessionsTelemetry {
 pub struct GlimmerTokensTelemetry {
     pub prompt_total: u64,
     pub prefill_eval_total: u64,
+    pub prefix_reused_total: u64,
+    pub prefix_hit_rate: f64,
     pub generated_total: u64,
     pub max_ctx_per_lane: usize,
     pub last_decode_tps: f64,
@@ -1810,24 +1817,48 @@ pub fn translate_chat_request_with_image_counts(
     } else {
         Some(render_tools)
     };
-    if let GlimmerToolChoice::Named(ref n) = tool_choice {
-        let declared = req
-            .tools
-            .as_ref()
-            .map(|ts| {
-                ts.iter().any(|t| {
-                    t.get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        .or_else(|| t.get("name").and_then(Value::as_str))
-                        .map(|name| name == n)
-                        .unwrap_or(false)
+    match &tool_choice {
+        GlimmerToolChoice::Named(n) => {
+            let declared = req
+                .tools
+                .as_ref()
+                .map(|ts| {
+                    ts.iter().any(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .or_else(|| t.get("name").and_then(Value::as_str))
+                            .map(|name| name == n)
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if !declared {
-            anyhow::bail!("tool_choice names {n:?} but no matching tool is declared in `tools`");
+                .unwrap_or(false);
+            if !declared {
+                anyhow::bail!("tool_choice names {n:?} but no matching tool is declared in `tools`");
+            }
+            opts.forced_recipient = Some(n.clone());
+            opts.tool_choice_required = true;
         }
+        GlimmerToolChoice::Required => {
+            opts.tool_choice_required = true;
+            // If exactly one tool is declared, pre-open its recipient channel directly when
+            // thinking is off so the turn deterministically starts inside that tool call.
+            if opts.no_thinking {
+                if let Some(ts) = opts.tools.as_ref() {
+                    if ts.len() == 1 {
+                        if let Some(only_name) = ts[0]
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .or_else(|| ts[0].get("name").and_then(Value::as_str))
+                        {
+                            opts.forced_recipient = Some(only_name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        GlimmerToolChoice::Auto | GlimmerToolChoice::None => {}
     }
 
     let mut glimmer_messages: Vec<GlimmerChatMessage> = Vec::with_capacity(req.messages.len());
@@ -1982,6 +2013,7 @@ pub fn translate_chat_request_with_image_counts(
             stop,
             reasoning_effort: effort.clone(),
             thinking,
+            pre_opened_recipient: opts.pre_opened_recipient(),
             vision_embeddings: None,
         },
         effort,
@@ -2059,7 +2091,7 @@ fn emit_glimmer_parse_event(
                 "tool_calls".to_string(),
                 json!([{
                     "index": idx,
-                    "id": format!("call_{}", idx + 1),
+                    "id": glimmer_tool_call_id(req_id, idx),
                     "type": "function",
                     "function": { "name": name, "arguments": arguments_json }
                 }]),
@@ -2086,20 +2118,40 @@ struct GlimmerParsedSegment {
     tool_calls: Vec<ToolCall>,
 }
 
-/// Parse a complete non-streaming segment, using `new_in_final()` when the prompt
-/// pre-opened `to=final<|message|>` (no-thinking direct mode).
-fn parse_glimmer_complete(raw: &str, in_final: bool) -> GlimmerParsedSegment {
-    let mut parser = if in_final {
-        GlimmerStreamParser::new_in_final()
+/// Format a globally unique OpenAI tool-call ID derived from the request ID and index
+/// so multi-turn agent harnesses never see duplicate `call_1` IDs across turns.
+fn glimmer_tool_call_id(req_id: &str, idx: usize) -> String {
+    let suffix: String = req_id
+        .chars()
+        .rev()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if suffix.is_empty() {
+        format!("call_{}", idx + 1)
     } else {
-        GlimmerStreamParser::new()
-    };
-    let mut events = parser.feed(raw);
-    events.extend(parser.finish());
-    parse_glimmer_segment(events)
+        format!("call_{}_{}", suffix, idx + 1)
+    }
 }
 
-fn parse_glimmer_segment(events: Vec<GlimmerParseEvent>) -> GlimmerParsedSegment {
+/// Parse a complete non-streaming segment using the exact pre-opened recipient
+/// (if any) from the rendered prompt.
+fn parse_glimmer_complete(
+    raw: &str,
+    initial_recipient: Option<&str>,
+    req_id: &str,
+) -> GlimmerParsedSegment {
+    let mut parser =
+        GlimmerStreamParser::new_with_recipient(initial_recipient.map(ToString::to_string));
+    let mut events = parser.feed(raw);
+    events.extend(parser.finish());
+    parse_glimmer_segment(events, req_id)
+}
+
+fn parse_glimmer_segment(events: Vec<GlimmerParseEvent>, req_id: &str) -> GlimmerParsedSegment {
     let mut seg = GlimmerParsedSegment {
         reasoning: String::new(),
         content: String::new(),
@@ -2119,7 +2171,7 @@ fn parse_glimmer_segment(events: Vec<GlimmerParseEvent>) -> GlimmerParsedSegment
             } => {
                 let idx = seg.tool_calls.len();
                 seg.tool_calls_openai.push(json!({
-                    "id": format!("call_{}", idx + 1),
+                    "id": glimmer_tool_call_id(req_id, idx),
                     "type": "function",
                     "function": { "name": name, "arguments": arguments_json }
                 }));
@@ -2893,7 +2945,7 @@ async fn handle_chat_completions(
         vision_embeddings = Some(emb);
     }
 
-    let (mut engine_req, effort, thinking) = match translate_chat_request_with_image_counts(
+    let (mut engine_req, effort, _thinking) = match translate_chat_request_with_image_counts(
         &req,
         state.engine.tokenizer(),
         state.engine.max_ctx(),
@@ -2952,12 +3004,14 @@ async fn handle_chat_completions(
         let mut hops = 0usize;
         let mut intercepted_calls = 0u64;
         let mut prompt_tokens_max = 0usize;
+        let mut cached_tokens_max = 0usize;
         let mut completion_tokens_max = 0usize;
 
         let (
             final_tool_calls,
             raw_finish_reason,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             decode_tps,
             session_id,
@@ -2980,11 +3034,12 @@ async fn handle_chat_completions(
                     GlimmerEngineEvent::Done {
                         finish_reason: fr,
                         prompt_tokens: pt,
+                        cached_tokens: cached,
                         completion_tokens: ct,
                         decode_tps: tps,
                         session_id: sid,
                     } => {
-                        done = Some((fr, pt, ct, tps, sid));
+                        done = Some((fr, pt, cached, ct, tps, sid));
                         break;
                     }
                     GlimmerEngineEvent::Error(err) => {
@@ -2998,10 +3053,10 @@ async fn handle_chat_completions(
                     }
                 }
             }
-            let (fr, pt, ct, tps, sid) = match done {
+            let (fr, pt, cached_toks, ct, tps, sid) = match done {
                 Some(v) => v,
                 None if stopped_on_sequence => {
-                    ("stop".to_string(), 0usize, raw.chars().count(), 0.0, 0usize)
+                    ("stop".to_string(), 0usize, 0usize, raw.chars().count(), 0.0, 0usize)
                 }
                 None => {
                     return openai_error(
@@ -3014,9 +3069,15 @@ async fn handle_chat_completions(
                 }
             };
             prompt_tokens_max = pt.max(prompt_tokens_max);
+            cached_tokens_max = cached_toks.max(cached_tokens_max);
             completion_tokens_max = completion_tokens_max.max(ct);
 
-            let segment = parse_glimmer_complete(&raw, !thinking);
+            let init_rcpt = if hops == 0 {
+                engine_req.pre_opened_recipient.as_deref()
+            } else {
+                None
+            };
+            let segment = parse_glimmer_complete(&raw, init_rcpt, &req_id);
 
             // ---- Optional native TIR interception loop --------------------------------
             if let Some(f) = fsm.as_mut() {
@@ -3060,6 +3121,7 @@ async fn handle_chat_completions(
                 segment.tool_calls_openai,
                 fr,
                 pt.max(prompt_tokens_max),
+                cached_toks.max(cached_tokens_max),
                 ct.max(completion_tokens_max),
                 tps,
                 sid,
@@ -3103,6 +3165,7 @@ async fn handle_chat_completions(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens },
                 "glimmer_decode_tps": decode_tps,
                 "glimmer_session_id": session_id,
                 "reasoning_effort": effort,
@@ -3122,11 +3185,8 @@ async fn handle_chat_completions(
     let tir_cfg = request_tir.clone();
     let req_for_tir = req;
     tokio::spawn(async move {
-        let mut parser = if thinking {
-            GlimmerStreamParser::new()
-        } else {
-            GlimmerStreamParser::new_in_final()
-        };
+        let mut parser =
+            GlimmerStreamParser::new_with_recipient(engine_req.pre_opened_recipient.clone());
         let mut emitted_role = false;
         let mut saw_tool_call = false;
         let mut next_tool_index = 0usize;
@@ -3179,6 +3239,7 @@ async fn handle_chat_completions(
                     GlimmerEngineEvent::Done {
                         mut finish_reason,
                         prompt_tokens,
+                        cached_tokens,
                         completion_tokens,
                         decode_tps,
                         session_id,
@@ -3240,11 +3301,9 @@ async fn handle_chat_completions(
                                             tir_hold.clear();
                                             saw_tool_call = false;
                                             tir = GlimmerTirDetector::new();
-                                            parser = if thinking {
-                                                GlimmerStreamParser::new()
-                                            } else {
-                                                GlimmerStreamParser::new_in_final()
-                                            };
+                                            // TIR continuation always ends with `<|start|>assistant`
+                                            // (no pre-opened recipient), regardless of `thinking`.
+                                            parser = GlimmerStreamParser::new();
                                             next_tool_index = 0;
                                             rx = next_rx;
                                             continue 'turns;
@@ -3288,6 +3347,7 @@ async fn handle_chat_completions(
                                     "prompt_tokens": prompt_tokens,
                                     "completion_tokens": completion_tokens,
                                     "total_tokens": prompt_tokens + completion_tokens,
+                                    "prompt_tokens_details": { "cached_tokens": cached_tokens },
                                     "glimmer_decode_tps": decode_tps,
                                     "glimmer_session_id": session_id,
                                     "reasoning_effort": effort,
@@ -3354,6 +3414,7 @@ struct GlimmerLiveCounters {
     completed_turns: AtomicU64,
     prompt_tokens: AtomicU64,
     prefill_eval_tokens: AtomicU64,
+    prefix_reused_tokens: AtomicU64,
     generated_tokens: AtomicU64,
     last_decode_tps_bits: AtomicU64,
     graph_captures: AtomicU64,
@@ -3447,6 +3508,7 @@ impl Utf8StreamDecoder {
 struct ActiveLiveTurn {
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
     prompt_tokens: usize,
+    cached_tokens: usize,
     generated: Vec<i32>,
     decoder: Utf8StreamDecoder,
     first_token_at: Option<Instant>,
@@ -3518,6 +3580,7 @@ impl LiveGlimmerEngine {
             completed_turns: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             prefill_eval_tokens: AtomicU64::new(0),
+            prefix_reused_tokens: AtomicU64::new(0),
             generated_tokens: AtomicU64::new(0),
             last_decode_tps_bits: AtomicU64::new(0f64.to_bits()),
             graph_captures: AtomicU64::new(0),
@@ -3698,14 +3761,28 @@ fn admit_live_job(
     );
     match exec.admit_with_vision(&prompt, sampling, job.req.max_tokens.max(1), vision) {
         Ok(slot) => {
+            let reused = exec
+                .pool
+                .slots
+                .get(slot)
+                .map(|s| s.prompt_cursor.min(prompt_len))
+                .unwrap_or(0);
+            let eval_toks = prompt_len.saturating_sub(reused);
             counters
                 .prompt_tokens
-                .fetch_add(job.req.prompt_tokens.len() as u64, Ordering::Relaxed);
+                .fetch_add(prompt_len as u64, Ordering::Relaxed);
+            counters
+                .prefill_eval_tokens
+                .fetch_add(eval_toks as u64, Ordering::Relaxed);
+            counters
+                .prefix_reused_tokens
+                .fetch_add(reused as u64, Ordering::Relaxed);
             active.insert(
                 slot,
                 ActiveLiveTurn {
                     tx: job.tx,
                     prompt_tokens: prompt_len,
+                    cached_tokens: reused,
                     generated: Vec::new(),
                     decoder: Utf8StreamDecoder::default(),
                     first_token_at: None,
@@ -3813,6 +3890,7 @@ fn run_live_glimmer_worker(
                 let _ = turn.tx.send(GlimmerEngineEvent::Done {
                     finish_reason: glimmer_finish_reason(o.stop_reason),
                     prompt_tokens: turn.prompt_tokens,
+                    cached_tokens: turn.cached_tokens,
                     completion_tokens: turn.generated.len(),
                     decode_tps,
                     session_id: o.slot,
@@ -3896,13 +3974,24 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
                 max_slots: self.max_slots,
                 max_ctx: self.max_ctx,
             },
-            tokens: GlimmerTokensTelemetry {
-                prompt_total,
-                prefill_eval_total: self.counters.prefill_eval_tokens.load(Ordering::Relaxed),
-                generated_total,
-                max_ctx_per_lane: self.max_ctx,
-                last_decode_tps: last_tps,
-                agg_decode_tps: generated_total as f64 / elapsed,
+            tokens: {
+                let prefill_eval_total = self.counters.prefill_eval_tokens.load(Ordering::Relaxed);
+                let prefix_reused_total = self.counters.prefix_reused_tokens.load(Ordering::Relaxed);
+                let prefix_hit_rate = if prompt_total > 0 {
+                    round4(prefix_reused_total as f64 / prompt_total as f64)
+                } else {
+                    0.0
+                };
+                GlimmerTokensTelemetry {
+                    prompt_total,
+                    prefill_eval_total,
+                    prefix_reused_total,
+                    prefix_hit_rate,
+                    generated_total,
+                    max_ctx_per_lane: self.max_ctx,
+                    last_decode_tps: last_tps,
+                    agg_decode_tps: generated_total as f64 / elapsed,
+                }
             },
             busy_lanes: active.min(self.max_slots),
             total_lanes: self.max_slots,
@@ -4000,6 +4089,7 @@ pub async fn serve_glimmer_standalone(
         tir.max_hops,
         tir.worker_client.is_some()
     );
+    let shutdown_counters = Arc::clone(&engine.counters);
     let app = build_glimmer_router_with_gate(engine, security_gate, tir);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -4008,7 +4098,10 @@ pub async fn serve_glimmer_standalone(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_counters.shutdown.store(true, Ordering::Relaxed);
+    })
     .await?;
     Ok(())
 }
@@ -4161,6 +4254,8 @@ mod tests {
                 tokens: GlimmerTokensTelemetry {
                     prompt_total: 100,
                     prefill_eval_total: 100,
+                    prefix_reused_total: 0,
+                    prefix_hit_rate: 0.0,
                     generated_total: 256,
                     max_ctx_per_lane: self.max_ctx,
                     last_decode_tps: 120.5,
@@ -4258,6 +4353,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let _ = tx.send(GlimmerEngineEvent::Done {
+                    cached_tokens: 0,
                     finish_reason: "stop".to_string(),
                     prompt_tokens: prompt_len,
                     completion_tokens: chars.len(),
@@ -4849,14 +4945,21 @@ mod tests {
         let tc0: Value = serde_json::from_str(&tool_out[0]).unwrap();
         let call0 = &tc0["choices"][0]["delta"]["tool_calls"][0];
         assert_eq!(call0["index"], 0);
-        assert_eq!(call0["id"], "call_1");
+        assert!(
+            call0["id"]
+                .as_str()
+                .map(|s| s.starts_with("call_") && s.ends_with("_1"))
+                .unwrap_or(false),
+            "unexpected tool call id: {:?}",
+            call0["id"]
+        );
         assert_eq!(call0["type"], "function");
         assert_eq!(call0["function"]["name"], "read_file");
         assert_eq!(call0["function"]["arguments"], "{\"path\":\"/tmp/x\"}");
         let tc1: Value = serde_json::from_str(&tool_out[1]).unwrap();
         let call1 = &tc1["choices"][0]["delta"]["tool_calls"][0];
         assert_eq!(call1["index"], 1);
-        assert_eq!(call1["id"], "call_2");
+        assert!(call1["id"].as_str().map(|id| id.starts_with("call_") && id.ends_with("_2")).unwrap_or(false));
         assert_eq!(call1["function"]["name"], "calc");
 
         // Usage chunk: `choices` MUST be an empty array.

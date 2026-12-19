@@ -70,7 +70,7 @@ extern "C" {
 
 // Maximum rows/cols for a single GEMM bucket (sanity bounds).
 #define BARBATOS_GLIMMER_LT_MAX_DIM 262144
-#define BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES (64ull << 20)
+#define BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES (128ull << 20)
 
 typedef struct BarbatosGlimmerLtCtx BarbatosGlimmerLtCtx;
 

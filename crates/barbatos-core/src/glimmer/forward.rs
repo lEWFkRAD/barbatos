@@ -110,6 +110,25 @@ pub struct GlimmerHiddenProbeSummary {
 pub struct GlimmerVisionEmbeddings {
     pub data: Vec<f32>,
     pub hidden: usize,
+    /// Per-row 64-bit FNV-1a content hash so KV prefix reuse can verify
+    /// bit-identical vision rows under identical `<|patch|>` token IDs.
+    pub row_hashes: Vec<u64>,
+}
+
+fn hash_f32_row(row: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0usize;
+    while i + 1 < row.len() {
+        let word = (row[i].to_bits() as u64) | ((row[i + 1].to_bits() as u64) << 32);
+        h ^= word;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 2;
+    }
+    if i < row.len() {
+        h ^= row[i].to_bits() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 impl GlimmerVisionEmbeddings {
@@ -125,7 +144,17 @@ impl GlimmerVisionEmbeddings {
                 data.len()
             );
         }
-        Ok(Self { data, hidden })
+        let n_rows = data.len() / hidden;
+        let mut row_hashes = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            row_hashes.push(hash_f32_row(&data[r * hidden..(r + 1) * hidden]));
+        }
+        Ok(Self { data, hidden, row_hashes })
+    }
+
+    #[inline]
+    pub fn row_hash(&self, row_idx: usize) -> Option<u64> {
+        self.row_hashes.get(row_idx).copied()
     }
 
     #[inline]
@@ -828,7 +857,7 @@ enum AttnBatchRun {
 /// is present (even alongside active decode rows!), every `>= 64` run runs on
 /// Blackwell Tensor Core FA2 while short decode runs use Split-K GQA.
 fn plan_fa2_runs(slot_ids: &[i32], positions: &[i32]) -> Option<Vec<AttnBatchRun>> {
-    const FA2_MIN_Q_LEN: usize = 64;
+    const FA2_MIN_Q_LEN: usize = 16;
     let n = slot_ids.len();
     if n < FA2_MIN_Q_LEN || n != positions.len() || !fa2_prefill_enabled_by_env() {
         return None;
@@ -1004,30 +1033,68 @@ fn gqa_attention(
                                 unsafe { f32p(&scratch.attn_gate).add(row_offset * q_stride) };
                             let out_ptr =
                                 unsafe { f32m(&mut scratch.attn_out).add(row_offset * q_stride) };
-                            check_rc(
-                                "barbatos_glimmer_fa2_prefill_slot_gate_f32",
-                                unsafe {
-                                    ffi::barbatos_glimmer_fa2_prefill_slot_gate_f32(
-                                        q_ptr,
-                                        gate_ptr,
-                                        slot_id as i32,
-                                        pos_start,
-                                        k_slot,
-                                        v_slot,
-                                        out_ptr,
-                                        len as i32,
-                                        geom.n_head as i32,
-                                        geom.n_head_kv as i32,
-                                        geom.head_dim as i32,
-                                        geom.attn_scale(),
-                                        is_swa,
-                                        geom.sliding_window as i32,
-                                        kv_cap,
-                                        kv_nvfp4,
-                                        stream.raw(),
-                                    )
-                                },
-                            )?;
+                            // Reuse preallocated gqa_splitk_scratch for parallel 3D split-K FA2
+                            // on short/medium prefill tails (len <= 512) to saturate all 188 SMs.
+                            const FA2_PARTIAL_FLOATS: usize = 136;
+                            let bytes_per_split = len * geom.n_head * FA2_PARTIAL_FLOATS * 4;
+                            let max_splits = if len <= 512 && bytes_per_split > 0 {
+                                (scratch.gqa_splitk_scratch.bytes() / bytes_per_split).min(32)
+                            } else {
+                                1
+                            };
+                            if max_splits >= 2 {
+                                check_rc(
+                                    "barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32",
+                                    unsafe {
+                                        ffi::barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32(
+                                            q_ptr,
+                                            gate_ptr,
+                                            slot_id as i32,
+                                            pos_start,
+                                            k_slot,
+                                            v_slot,
+                                            out_ptr,
+                                            len as i32,
+                                            geom.n_head as i32,
+                                            geom.n_head_kv as i32,
+                                            geom.head_dim as i32,
+                                            geom.attn_scale(),
+                                            is_swa,
+                                            geom.sliding_window as i32,
+                                            kv_cap,
+                                            kv_nvfp4,
+                                            scratch.gqa_splitk_scratch.as_mut_ptr(),
+                                            max_splits as i32,
+                                            stream.raw(),
+                                        )
+                                    },
+                                )?;
+                            } else {
+                                check_rc(
+                                    "barbatos_glimmer_fa2_prefill_slot_gate_f32",
+                                    unsafe {
+                                        ffi::barbatos_glimmer_fa2_prefill_slot_gate_f32(
+                                            q_ptr,
+                                            gate_ptr,
+                                            slot_id as i32,
+                                            pos_start,
+                                            k_slot,
+                                            v_slot,
+                                            out_ptr,
+                                            len as i32,
+                                            geom.n_head as i32,
+                                            geom.n_head_kv as i32,
+                                            geom.head_dim as i32,
+                                            geom.attn_scale(),
+                                            is_swa,
+                                            geom.sliding_window as i32,
+                                            kv_cap,
+                                            kv_nvfp4,
+                                            stream.raw(),
+                                        )
+                                    },
+                                )?;
+                            }
                         } else {
                             gqa_attention_scalar_slice(
                                 weights, kv_pool, lw, scratch, row_offset, len, stream,
@@ -2038,6 +2105,7 @@ fn forward_inner(
     batch: &ForwardBatch<'_>,
     vision_rows: &[VisionSpliceRow<'_>],
     sample_mode: GlimmerSampleMode,
+    allow_fa2: bool,
     stream: &CudaStream,
 ) -> Result<()> {
     let rows = batch.tokens.len();
@@ -2046,7 +2114,11 @@ fn forward_inner(
 
     embed_and_norm(weights, scratch, rows, stream)?;
     splice_vision_rows(scratch, rows, vision_rows, stream)?;
-    let fa2_runs_vec = plan_fa2_runs(batch.slot_ids, batch.positions);
+    let fa2_runs_vec = if allow_fa2 {
+        plan_fa2_runs(batch.slot_ids, batch.positions)
+    } else {
+        None
+    };
     let fa2_runs = fa2_runs_vec.as_deref();
     let mut prequantized = false;
     for layer in 0..weights.geometry.n_layers {
@@ -2159,8 +2231,23 @@ pub fn probe_last_token_hidden_and_logits(
     tokens: &[i32],
     stream: &CudaStream,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    probe_last_token_hidden_and_logits_from_pos(weights, kv_pool, scratch, slot_id, tokens, 0, stream)
+}
+
+pub fn probe_last_token_hidden_and_logits_from_pos(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    slot_id: usize,
+    tokens: &[i32],
+    start_pos: usize,
+    stream: &CudaStream,
+) -> Result<(Vec<f32>, Vec<f32>)> {
     if tokens.is_empty() {
         bail!("glimmer probe: empty token list");
+    }
+    if start_pos >= tokens.len() {
+        bail!("glimmer probe: start_pos {start_pos} >= tokens.len() {}", tokens.len());
     }
     if slot_id >= kv_pool.max_slots {
         bail!(
@@ -2172,7 +2259,7 @@ pub fn probe_last_token_hidden_and_logits(
     let n_embd = geom.n_embd;
     let n_vocab = geom.n_vocab;
     let chunk = scratch.max_rows.max(1);
-    let mut pos = 0usize;
+    let mut pos = start_pos;
     let mut last_rows = 0usize;
     while pos < tokens.len() {
         let end = (pos + chunk).min(tokens.len());
@@ -2335,7 +2422,7 @@ pub fn forward_batch(
     stream: &CudaStream,
 ) -> Result<()> {
     batch.validate()?;
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, stream)
 }
 
 /// Eager forward with optional prefill vision rows spliced into `scratch.x`
@@ -2360,6 +2447,7 @@ pub fn forward_batch_with_vision(
         batch,
         vision_rows,
         sample_mode,
+        true,
         stream,
     )
 }
@@ -2429,7 +2517,7 @@ pub fn forward_batch_with_graph_cache(
             // The capture stream must be idle before capture begins.
             stream.sync()?;
             match capture_graph_once(stream, || {
-                forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
+                forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, false, stream)
             }) {
                 Ok(exec) => {
                     cache.insert(key, exec);
@@ -2452,7 +2540,7 @@ pub fn forward_batch_with_graph_cache(
             return Ok(());
         }
     }
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, stream)
 }
 
 /// Forward with CUDA Graph replay/capture PLUS optional prefill vision rows.
@@ -2480,6 +2568,7 @@ pub fn forward_batch_with_graph_cache_vision(
             batch,
             vision_rows,
             sample_mode,
+        false,
             stream,
         );
     }

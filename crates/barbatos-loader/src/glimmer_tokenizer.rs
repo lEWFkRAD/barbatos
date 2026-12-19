@@ -130,6 +130,11 @@ pub struct GlimmerTemplateOptions {
     pub deferred_render_mode: String,
     /// Optional structured-output schema object (`response_format`).
     pub response_format: Option<Value>,
+    /// Optional forced channel recipient (e.g., named `tool_choice` tool name).
+    /// When set with `add_generation_prompt`, pre-opens `<|start|>assistant to=<name><|message|>`.
+    pub forced_recipient: Option<String>,
+    /// When true and `tools` are non-empty, appends an explicit tool-required directive.
+    pub tool_choice_required: bool,
 }
 
 impl Default for GlimmerTemplateOptions {
@@ -143,6 +148,8 @@ impl Default for GlimmerTemplateOptions {
             no_thinking: false,
             deferred_render_mode: "tool_name_and_description".to_string(),
             response_format: None,
+            forced_recipient: None,
+            tool_choice_required: false,
         }
     }
 }
@@ -154,6 +161,25 @@ impl GlimmerTemplateOptions {
             add_generation_prompt: true,
             ..Self::default()
         }
+    }
+
+    /// Returns the recipient pre-opened by `render_chat_prompt_ext` when
+    /// `add_generation_prompt` is true, or `None` when generation begins at
+    /// `<|start|>assistant` (model chooses its own recipient).
+    pub fn pre_opened_recipient(&self) -> Option<String> {
+        if !self.add_generation_prompt {
+            return None;
+        }
+        if let Some(forced) = self.forced_recipient.as_deref().filter(|s| !s.is_empty()) {
+            return Some(forced.to_string());
+        }
+        if self.no_thinking {
+            let has_tools = self.tools.as_ref().is_some_and(|t| !t.is_empty());
+            if !has_tools {
+                return Some("user".to_string());
+            }
+        }
+        None
     }
 
     pub fn from_chat_template_options(o: &ChatTemplateOptions) -> Self {
@@ -1040,6 +1066,12 @@ impl GlimmerTokenizer {
                 .trim()
                 .to_string(),
         );
+        if opts.tool_choice_required && tools_slice.is_some_and(|t| !t.is_empty()) {
+            sys_parts.push(
+                "Tool use is REQUIRED for this turn: you MUST invoke at least one provided tool via its tool recipient; do not end the turn with \"user\" without calling a tool."
+                    .to_string(),
+            );
+        }
 
         s.push_str("<|start|>system<|message|>");
         s.push_str(&sys_parts.join("\n\n"));
@@ -1158,12 +1190,29 @@ impl GlimmerTokenizer {
         }
 
         if opts.add_generation_prompt {
-            if opts.no_thinking {
-                // Direct no-thinking prefix using Glimmer's exact recipients (`self` = private
-                // thought, `user` = final response) so token 0 generates directly in `user`.
-                s.push_str(
-                    "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>",
-                );
+            let has_tools = opts.tools.as_ref().is_some_and(|t| !t.is_empty());
+            if let Some(forced) = opts.forced_recipient.as_deref().filter(|s| !s.is_empty()) {
+                if opts.no_thinking {
+                    s.push_str("<|start|>assistant to=self<|message|><|eom|>");
+                }
+                s.push_str("<|start|>assistant to=");
+                s.push_str(&glimmer_esc_header(forced));
+                s.push_str("<|message|>");
+            } else if opts.no_thinking {
+                if has_tools {
+                    // Close `to=self` empty so zero thinking tokens are generated, while leaving
+                    // the next recipient open so the model can still pick `to=<tool>`,
+                    // `to=commentary`, or `to=user` instead of being trapped in `to=user`.
+                    s.push_str(
+                        "<|start|>assistant to=self<|message|><|eom|><|start|>assistant",
+                    );
+                } else {
+                    // Direct no-thinking prefix using Glimmer's exact recipients (`self` = private
+                    // thought, `user` = final response) so token 0 generates directly in `user`.
+                    s.push_str(
+                        "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>",
+                    );
+                }
             } else {
                 s.push_str("<|start|>assistant");
             }
@@ -1298,9 +1347,10 @@ pub struct GlimmerStreamParser {
     emitted_content: String,
     emitted_commentary: String,
     emitted_tool_calls: usize,
-    /// When true, the prompt already pre-opened `to=final<|message|>`, so raw
-    /// tokens at the head of the stream belong to the `final` (content) channel.
-    in_final: bool,
+    /// When `Some(rcpt)`, the prompt already pre-opened `to=<rcpt><|message|>`,
+    /// so raw tokens at the head of the stream belong to `<rcpt>` (`final`/`user`
+    /// or a forced tool name).
+    initial_recipient: Option<String>,
     header_re: Regex,
     end_re: Regex,
     tail_header_re: Regex,
@@ -1317,23 +1367,24 @@ impl Default for GlimmerStreamParser {
 
 impl GlimmerStreamParser {
     pub fn new() -> Self {
-        Self::new_with_mode(false)
+        Self::new_with_recipient(None)
     }
 
     /// Parser for prompts that already pre-opened `to=final<|message|>` (direct
     /// no-thinking generation): plain text streams straight to `content`.
     pub fn new_in_final() -> Self {
-        Self::new_with_mode(true)
+        Self::new_with_recipient(Some("final".to_string()))
     }
 
-    fn new_with_mode(in_final: bool) -> Self {
+    /// Parser for prompts that optionally pre-opened `to=<recipient><|message|>`.
+    pub fn new_with_recipient(initial_recipient: Option<String>) -> Self {
         Self {
             text: String::new(),
             emitted_reasoning: String::new(),
             emitted_content: String::new(),
             emitted_commentary: String::new(),
             emitted_tool_calls: 0,
-            in_final,
+            initial_recipient,
             header_re: Regex::new(
                 r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>",
             )
@@ -1463,11 +1514,11 @@ impl GlimmerStreamParser {
         let mut content = String::new();
         let mut commentary = String::new();
         let mut calls = Vec::new();
-        // In `new_in_final`, synthesize the already-emitted channel header so
-        // leading plain text is parsed as the `final` content body.
+        // When a channel header was pre-opened in the prompt, synthesize it so
+        // leading tokens are parsed under that exact recipient.
         let prefixed;
-        let text = if self.in_final {
-            prefixed = format!("<|start|>assistant to=final<|message|>{text}");
+        let text = if let Some(ref rcpt) = self.initial_recipient {
+            prefixed = format!("<|start|>assistant to={rcpt}<|message|>{text}");
             prefixed.as_str()
         } else {
             text
@@ -1897,6 +1948,69 @@ mod tests {
             s,
             "<|start|>tool read_file<|message|><tool_output name=\"read_file\">\nhello\nworld\n</tool_output><|eot|><|start|>assistant"
         );
+    }
+
+    #[test]
+    fn no_thinking_with_tools_keeps_recipient_open() {
+        let Some(tok) = real_tok() else { return };
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: Some("Check disk usage".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            name: None,
+            images: Vec::new(),
+        }];
+        let mut opts = GlimmerTemplateOptions::for_serving();
+        opts.no_thinking = true;
+        opts.tools = Some(vec![json!({
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "description": "Run shell command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }
+        })]);
+        let prompt = tok.render_chat_prompt(&msgs, &opts).unwrap();
+        assert!(
+            prompt.ends_with("<|start|>assistant to=self<|message|><|eom|><|start|>assistant"),
+            "no_thinking with tools must NOT force to=user; got tail: {:?}",
+            &prompt[prompt.len().saturating_sub(120)..]
+        );
+        assert_eq!(opts.pre_opened_recipient(), None);
+    }
+
+    #[test]
+    fn forced_recipient_preopens_tool_channel_and_parses() {
+        let Some(tok) = real_tok() else { return };
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: Some("Run uptime".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            name: None,
+            images: Vec::new(),
+        }];
+        let mut opts = GlimmerTemplateOptions::for_serving();
+        opts.no_thinking = true;
+        opts.forced_recipient = Some("terminal".to_string());
+        opts.tools = Some(vec![json!({
+            "type": "function",
+            "function": {"name": "terminal", "parameters": {"type": "object"}}
+        })]);
+        let prompt = tok.render_chat_prompt(&msgs, &opts).unwrap();
+        assert!(
+            prompt.ends_with("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=terminal<|message|>"),
+            "unexpected tail: {:?}",
+            &prompt[prompt.len().saturating_sub(120)..]
+        );
+        assert_eq!(opts.pre_opened_recipient().as_deref(), Some("terminal"));
+        let mut p = GlimmerStreamParser::new_with_recipient(opts.pre_opened_recipient());
+        let mut evs = p.feed("<atem:function_calls>\n<atem:invoke name=\"terminal\">\n<atem:parameter name=\"command\">uptime</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>");
+        evs.extend(p.finish());
+        assert!(evs.iter().any(|e| matches!(e, GlimmerParseEvent::ToolCall { name, .. } if name == "terminal")));
     }
 
     #[test]
