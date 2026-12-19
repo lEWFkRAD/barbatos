@@ -1,0 +1,1036 @@
+// glimmer_cublaslt.cu - Native Blackwell SM 12.0 cublasLt NVFP4 W4A4 engine.
+// See barbatos_glimmer_cublaslt.h for the full contract, scale layout and graph-safety notes.
+
+#include "barbatos_glimmer_cublaslt.h"
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+
+// ================================================================================================
+// Small host/device helpers
+// ================================================================================================
+
+static __host__ __device__ __forceinline__ int32_t lt_round_up_i32(int32_t x, int32_t a) {
+    return ((x + a - 1) / a) * a;
+}
+
+static __host__ __device__ __forceinline__ size_t lt_align256(size_t x) {
+    return (x + 255u) & ~(size_t)255u;
+}
+
+// 128x4 swizzled block-scale offset (NVIDIA SfAtom layout shared by CUTLASS SM100 and cuBLASLt).
+// Logical scale matrix is [MN, SFK] with SFK = K/16 (padded to a multiple of 4).
+static __host__ __device__ __forceinline__ size_t lt_scale_offset(int32_t mn, int32_t kb, int32_t sfk_pad) {
+    const int32_t num_k_tiles = sfk_pad >> 2;
+    const int32_t tile_r = mn >> 7;
+    const int32_t tile_k = kb >> 2;
+    const int32_t r_in = mn & 127;
+    const int32_t r_32 = r_in & 31;
+    const int32_t r_4 = r_in >> 5;
+    const int32_t k_4 = kb & 3;
+    return ((size_t)(tile_r * num_k_tiles + tile_k) * 512u) +
+           (size_t)(r_32 * 16 + r_4 * 4 + k_4);
+}
+
+// ================================================================================================
+// Device code
+// ================================================================================================
+
+__device__ __forceinline__ uint8_t lt_cvt_ue4m3(float v) {
+    __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return (uint8_t)s;
+}
+
+__device__ __forceinline__ float lt_ue4m3_to_f32(uint8_t b) {
+    const uint32_t e = (uint32_t)(b >> 3) & 0xFu;
+    const uint32_t m = (uint32_t)(b & 7u);
+    if (e == 0u) return (float)m * (1.0f / 512.0f);
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ void lt_atomic_max_f32(float* addr, float v) {
+    if (v > 0.0f) {
+        atomicMax(reinterpret_cast<unsigned int*>(addr), __float_as_uint(v));
+    }
+}
+
+__device__ __forceinline__ float lt_silu(float g) {
+    return g / (1.0f + expf(-g));
+}
+
+__device__ __forceinline__ void lt_unpack_bf16x2(uint32_t p, float& lo, float& hi) {
+    lo = __uint_as_float(p << 16);
+    hi = __uint_as_float(p & 0xFFFF0000u);
+}
+
+// Block-wide (256-thread) max reduction + single atomicMax into *slot.
+__device__ __forceinline__ void lt_block_reduce_amax(float m, float* slot) {
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+    }
+    __shared__ float sh[32];
+    const int lane = (int)(threadIdx.x & 31u);
+    const int wid = (int)(threadIdx.x >> 5);
+    if (lane == 0) sh[wid] = m;
+    __syncthreads();
+    const int nwarps = (int)(blockDim.x >> 5);
+    if (wid == 0) {
+        m = (lane < nwarps) ? sh[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        }
+        if (lane == 0) lt_atomic_max_f32(slot, m);
+    }
+}
+
+// Quantizes 16 values in registers to linear E2M1 codes (8 bytes) + 128x4 swizzled UE4M3 scale.
+// `amax` is the global tensor amax, `gpair` is the 2-float pair ([0] = a_gscale, [1] = amax temp).
+__device__ __forceinline__ void lt_quant_store16(
+    const float v[16],
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    int32_t row,
+    int32_t kb,
+    int32_t k,
+    float amax,
+    float* __restrict__ gpair,
+    bool write_gscale) {
+    float bmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) bmax = fmaxf(bmax, fabsf(v[i]));
+    const float gscale = amax * (1.0f / 2688.0f);
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    if (amax > 0.0f && bmax > 0.0f) {
+        float sb_f = bmax * (448.0f / amax);
+        if (sb_f > 448.0f) sb_f = 448.0f;
+        sb = lt_cvt_ue4m3(sb_f);
+        const float sb_dec = lt_ue4m3_to_f32(sb);
+        if (sb_dec > 0.0f) inv = 2688.0f / (sb_dec * amax);
+    }
+    uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float2 p = make_float2(v[2 * t] * inv, v[2 * t + 1] * inv);
+        const uint32_t byte = (uint32_t)__nv_cvt_float2_to_fp4x2(p, __NV_E2M1, cudaRoundNearest);
+        if (t < 4) w0 |= (byte & 0xFFu) << (8 * t);
+        else w1 |= (byte & 0xFFu) << (8 * (t - 4));
+    }
+    uint8_t* dst = codes + (int64_t)row * (int64_t)(k >> 1) + ((int64_t)kb << 3);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
+    const int32_t sfk_pad = k >> 4;  // k % 64 == 0 -> already a multiple of 4
+    scales[lt_scale_offset(row, kb, sfk_pad)] = sb;
+    if (write_gscale && gpair) gpair[0] = gscale;
+}
+
+// ---- scalar resets -----------------------------------------------------------------------------
+
+__global__ void k_lt_reset_pair(float* g) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        g[0] = 0.0f;
+        g[1] = 0.0f;
+    }
+}
+
+__global__ void k_lt_alpha(float* d_alpha, const float* x_gscale_dev, float w_gscale) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        d_alpha[0] = x_gscale_dev[0] * w_gscale;
+    }
+}
+
+// ---- activation amax (F32) ---------------------------------------------------------------------
+
+__global__ void k_lt_amax_f32(const float* __restrict__ x, int64_t n4, float* __restrict__ slot) {
+    float m = 0.0f;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+    for (; i < n4; i += stride) {
+        const float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    lt_block_reduce_amax(m, slot);
+}
+
+// ---- activation quantize (F32 -> NVFP4) --------------------------------------------------------
+
+__global__ void k_lt_quant_f32(
+    const float* __restrict__ x,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    int32_t rows,
+    int32_t k) {
+    const int32_t nkb = k >> 4;
+    const int64_t total = (int64_t)rows * nkb;
+    const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= total) return;
+    const int32_t row = (int32_t)(bi / nkb);
+    const int32_t kb = (int32_t)(bi % nkb);
+    const float* src = x + (int64_t)row * (int64_t)k + ((int64_t)kb << 4);
+    const float4 a = reinterpret_cast<const float4*>(src)[0];
+    const float4 b = reinterpret_cast<const float4*>(src)[1];
+    const float4 c = reinterpret_cast<const float4*>(src)[2];
+    const float4 d = reinterpret_cast<const float4*>(src)[3];
+    const float v[16] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,
+                         c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w};
+    const float amax = gpair[1];
+    lt_quant_store16(v, codes, scales, row, kb, k, amax, gpair, bi == 0);
+}
+
+// ---- fused SwiGLU amax / quantize --------------------------------------------------------------
+
+__global__ void k_lt_swiglu_amax_f32(
+    const float* __restrict__ gate_up, int64_t rows, int32_t n_ff, float* __restrict__ slot) {
+    const int32_t cols4 = n_ff >> 2;
+    const int64_t total4 = rows * (int64_t)cols4;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    float m = 0.0f;
+    for (; i < total4; i += stride) {
+        const int64_t row = i / cols4;
+        const int64_t col4 = i % cols4;
+        const float* g = gate_up + row * (int64_t)(2 * n_ff) + (col4 << 2);
+        const float* u = g + n_ff;
+        const float4 gv = *reinterpret_cast<const float4*>(g);
+        const float4 uv = *reinterpret_cast<const float4*>(u);
+        m = fmaxf(m, fabsf(lt_silu(gv.x) * uv.x));
+        m = fmaxf(m, fabsf(lt_silu(gv.y) * uv.y));
+        m = fmaxf(m, fabsf(lt_silu(gv.z) * uv.z));
+        m = fmaxf(m, fabsf(lt_silu(gv.w) * uv.w));
+    }
+    lt_block_reduce_amax(m, slot);
+}
+
+__global__ void k_lt_swiglu_amax_bf16(
+    const uint16_t* __restrict__ gate_up, int64_t rows, int32_t n_ff, float* __restrict__ slot) {
+    const int32_t cols4 = n_ff >> 2;
+    const int64_t total4 = rows * (int64_t)cols4;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    float m = 0.0f;
+    for (; i < total4; i += stride) {
+        const int64_t row = i / cols4;
+        const int64_t col4 = i % cols4;
+        const uint16_t* gp = gate_up + row * (int64_t)(2 * n_ff) + (col4 << 2);
+        const uint2 gv = *reinterpret_cast<const uint2*>(gp);
+        const uint2 uv = *reinterpret_cast<const uint2*>(gp + n_ff);
+        float g0, g1, g2, g3, u0, u1, u2, u3;
+        lt_unpack_bf16x2(gv.x, g0, g1);
+        lt_unpack_bf16x2(gv.y, g2, g3);
+        lt_unpack_bf16x2(uv.x, u0, u1);
+        lt_unpack_bf16x2(uv.y, u2, u3);
+        m = fmaxf(m, fabsf(lt_silu(g0) * u0));
+        m = fmaxf(m, fabsf(lt_silu(g1) * u1));
+        m = fmaxf(m, fabsf(lt_silu(g2) * u2));
+        m = fmaxf(m, fabsf(lt_silu(g3) * u3));
+    }
+    lt_block_reduce_amax(m, slot);
+}
+
+__global__ void k_lt_swiglu_quant_f32(
+    const float* __restrict__ gate_up,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    int32_t rows,
+    int32_t n_ff) {
+    const int32_t nkb = n_ff >> 4;
+    const int64_t total = (int64_t)rows * nkb;
+    const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= total) return;
+    const int32_t row = (int32_t)(bi / nkb);
+    const int32_t kb = (int32_t)(bi % nkb);
+    const float* g = gate_up + (int64_t)row * (int64_t)(2 * n_ff) + ((int64_t)kb << 4);
+    const float* u = g + n_ff;
+    const float4 ga = reinterpret_cast<const float4*>(g)[0];
+    const float4 gb = reinterpret_cast<const float4*>(g)[1];
+    const float4 gc = reinterpret_cast<const float4*>(g)[2];
+    const float4 gd = reinterpret_cast<const float4*>(g)[3];
+    const float4 ua = reinterpret_cast<const float4*>(u)[0];
+    const float4 ub = reinterpret_cast<const float4*>(u)[1];
+    const float4 uc = reinterpret_cast<const float4*>(u)[2];
+    const float4 ud = reinterpret_cast<const float4*>(u)[3];
+    const float v[16] = {
+        lt_silu(ga.x) * ua.x, lt_silu(ga.y) * ua.y, lt_silu(ga.z) * ua.z, lt_silu(ga.w) * ua.w,
+        lt_silu(gb.x) * ub.x, lt_silu(gb.y) * ub.y, lt_silu(gb.z) * ub.z, lt_silu(gb.w) * ub.w,
+        lt_silu(gc.x) * uc.x, lt_silu(gc.y) * uc.y, lt_silu(gc.z) * uc.z, lt_silu(gc.w) * uc.w,
+        lt_silu(gd.x) * ud.x, lt_silu(gd.y) * ud.y, lt_silu(gd.z) * ud.z, lt_silu(gd.w) * ud.w};
+    const float amax = gpair[1];
+    lt_quant_store16(v, codes, scales, row, kb, n_ff, amax, gpair, bi == 0);
+}
+
+__global__ void k_lt_swiglu_quant_bf16(
+    const uint16_t* __restrict__ gate_up,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    int32_t rows,
+    int32_t n_ff) {
+    const int32_t nkb = n_ff >> 4;
+    const int64_t total = (int64_t)rows * nkb;
+    const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= total) return;
+    const int32_t row = (int32_t)(bi / nkb);
+    const int32_t kb = (int32_t)(bi % nkb);
+    const uint16_t* g = gate_up + (int64_t)row * (int64_t)(2 * n_ff) + ((int64_t)kb << 4);
+    const uint16_t* u = g + n_ff;
+    const uint4 ga = reinterpret_cast<const uint4*>(g)[0];
+    const uint4 gb = reinterpret_cast<const uint4*>(g)[1];
+    const uint4 ua = reinterpret_cast<const uint4*>(u)[0];
+    const uint4 ub = reinterpret_cast<const uint4*>(u)[1];
+    float v[16];
+    const uint32_t gwords[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+    const uint32_t uwords[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float g0, g1, u0, u1;
+        lt_unpack_bf16x2(gwords[i], g0, g1);
+        lt_unpack_bf16x2(uwords[i], u0, u1);
+        v[2 * i] = lt_silu(g0) * u0;
+        v[2 * i + 1] = lt_silu(g1) * u1;
+    }
+    const float amax = gpair[1];
+    lt_quant_store16(v, codes, scales, row, kb, n_ff, amax, gpair, bi == 0);
+}
+
+// ---- weight conversion: Barbatos 36-byte split-half -> linear E2M1 + 128x4 swizzled UE4M3 -------
+
+__global__ void k_lt_convert_weight(
+    const uint8_t* __restrict__ src36,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    int32_t out_dim,
+    int32_t in_dim) {
+    const int32_t nblk_row = in_dim >> 6;
+    const int64_t nblk = (int64_t)out_dim * nblk_row;
+    const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nblk) return;
+    const int32_t row = (int32_t)(bi / nblk_row);
+    const int32_t blk = (int32_t)(bi % nblk_row);
+    const uint8_t* p = src36 + bi * 36;
+    uint8_t out8[32];
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) {
+        const uint8_t* q = p + 4 + 8 * sb;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint8_t lo = (uint8_t)(q[2 * t] & 0xFu);
+            const uint8_t hi = (uint8_t)(q[2 * t + 1] & 0xFu);
+            out8[8 * sb + t] = (uint8_t)(lo | (hi << 4));
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint8_t lo = (uint8_t)(q[2 * t] >> 4);
+            const uint8_t hi = (uint8_t)(q[2 * t + 1] >> 4);
+            out8[8 * sb + 4 + t] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+    uint8_t* dst = codes + (int64_t)row * (int64_t)(in_dim >> 1) + ((int64_t)blk << 5);
+    uint4 u0, u1;
+    memcpy(&u0, out8, 16);
+    memcpy(&u1, out8 + 16, 16);
+    reinterpret_cast<uint4*>(dst)[0] = u0;
+    reinterpret_cast<uint4*>(dst)[1] = u1;
+    const int32_t kb0 = blk << 2;
+    const size_t soff = lt_scale_offset(row, kb0, in_dim >> 4);
+    uint32_t sc4;
+    memcpy(&sc4, p, 4);
+    *reinterpret_cast<uint32_t*>(scales + soff) = sc4;
+}
+
+// ---- output conversion / copy / padding --------------------------------------------------------
+
+__global__ void k_lt_copy_bytes(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int64_t nbytes) {
+    const int64_t n16 = nbytes >> 4;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n16) {
+        reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    } else if (i == n16) {
+        for (int64_t j = n16 << 4; j < nbytes; ++j) dst[j] = src[j];
+    }
+}
+
+__global__ void k_lt_bf16_to_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    const int64_t n4 = n >> 2;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const uint2 v = reinterpret_cast<const uint2*>(src)[i];
+        float4 o;
+        o.x = __uint_as_float((uint32_t)(v.x & 0xFFFFu) << 16);
+        o.y = __uint_as_float(v.x & 0xFFFF0000u);
+        o.z = __uint_as_float((uint32_t)(v.y & 0xFFFFu) << 16);
+        o.w = __uint_as_float(v.y & 0xFFFF0000u);
+        reinterpret_cast<float4*>(dst)[i] = o;
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) dst[j] = __uint_as_float((uint32_t)src[j] << 16);
+    }
+}
+
+__global__ void k_lt_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const int64_t n4 = n >> 2;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float4 v = reinterpret_cast<const float4*>(src)[i];
+        uint2 o;
+        o.x = (uint32_t)__bfloat16_as_ushort(__float2bfloat16(v.x)) |
+              ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(v.y)) << 16);
+        o.y = (uint32_t)__bfloat16_as_ushort(__float2bfloat16(v.z)) |
+              ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(v.w)) << 16);
+        reinterpret_cast<uint2*>(dst)[i] = o;
+    } else if (i == n4) {
+        for (int64_t j = n4 << 2; j < n; ++j) {
+            dst[j] = __bfloat16_as_ushort(__float2bfloat16(src[j]));
+        }
+    }
+}
+
+// Copies rows*row_bytes of x codes into the padded buffer and zeroes pad rows.
+__global__ void k_lt_pad_x_codes(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int64_t src_bytes,
+    int64_t total_bytes) {
+    const int64_t n16 = total_bytes >> 4;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n16) {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if ((i << 4) < src_bytes) v = reinterpret_cast<const uint4*>(src)[i];
+        reinterpret_cast<uint4*>(dst)[i] = v;
+    } else if (i == n16) {
+        for (int64_t j = n16 << 4; j < total_bytes; ++j) {
+            dst[j] = (j < src_bytes) ? src[j] : (uint8_t)0;
+        }
+    }
+}
+
+// ================================================================================================
+// Host side: plans, context, cublasLt
+// ================================================================================================
+
+struct LtPlan {
+    int32_t rows;
+    int32_t out_dim;
+    int32_t in_dim;
+    int32_t out_bf16;      // requested output dtype (1 = bf16)
+    int32_t actual_bf16;   // dtype selected for the cublasLt kernel
+    int32_t m_cublas;      // M passed to cublasLt (>= rows)
+    int32_t need_pad;
+    int32_t need_convert;
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t lA;
+    cublasLtMatrixLayout_t lB;
+    cublasLtMatrixLayout_t lC;
+    cublasLtMatmulAlgo_t algo;
+    size_t ws_used;
+    void* tmp_out;
+    void* pad_x_codes;
+    LtPlan* next;
+};
+
+struct BarbatosGlimmerLtCtx {
+    cublasLtHandle_t lt;
+    void* workspace;
+    size_t workspace_bytes;
+    float* d_zero;   // device 0.0f (beta)
+    float* d_alpha;  // internal alpha slot (used when caller passes d_alpha_tmp == NULL)
+    LtPlan* plans;
+};
+
+static void lt_plan_free(LtPlan* p) {
+    if (!p) return;
+    if (p->desc) cublasLtMatmulDescDestroy(p->desc);
+    if (p->lA) cublasLtMatrixLayoutDestroy(p->lA);
+    if (p->lB) cublasLtMatrixLayoutDestroy(p->lB);
+    if (p->lC) cublasLtMatrixLayoutDestroy(p->lC);
+    if (p->tmp_out) cudaFree(p->tmp_out);
+    if (p->pad_x_codes) cudaFree(p->pad_x_codes);
+    delete p;
+}
+
+static LtPlan* lt_plan_find(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim, int32_t out_bf16) {
+    for (LtPlan* p = ctx->plans; p; p = p->next) {
+        if (p->rows == rows && p->out_dim == out_dim && p->in_dim == in_dim && p->out_bf16 == out_bf16) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// Tries to create a plan for (rows,out_dim,in_dim,out_bf16). Outside CUDA Graph capture only.
+static LtPlan* lt_plan_build(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim, int32_t out_bf16) {
+    // Candidate M values: exact M first, then padded multiples (only up to round_up(rows,128),
+    // so the caller's 128-padded activation scale tensor always covers the padded M).
+    int32_t m_cands[8];
+    int32_t n_mc = 0;
+    m_cands[n_mc++] = rows;
+    const int32_t m_pad_max = lt_round_up_i32(rows, 128);
+    const int32_t aligns[4] = {16, 32, 64, 128};
+    for (int a = 0; a < 4; ++a) {
+        const int32_t mp = lt_round_up_i32(rows, aligns[a]);
+        if (mp <= rows || mp > m_pad_max) continue;
+        bool dup = false;
+        for (int k = 0; k < n_mc; ++k) if (m_cands[k] == mp) dup = true;
+        if (!dup) m_cands[n_mc++] = mp;
+    }
+    int32_t dtypes[2] = {out_bf16 ? 1 : 0, out_bf16 ? 0 : 1};
+
+    for (int mi = 0; mi < n_mc; ++mi) {
+        const int32_t m_c = m_cands[mi];
+        for (int di = 0; di < 2; ++di) {
+            const int32_t actual_bf16 = dtypes[di];
+            const cudaDataType_t out_dt = actual_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+
+            LtPlan tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            cublasStatus_t st = cublasLtMatmulDescCreate(&tmp.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            if (st != CUBLAS_STATUS_SUCCESS) continue;
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            int32_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+            void* dummy_scale = ctx->workspace;
+            st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_scale, sizeof(dummy_scale));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_scale, sizeof(dummy_scale));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm));
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulDescDestroy(tmp.desc);
+                continue;
+            }
+            st = cublasLtMatrixLayoutCreate(&tmp.lA, CUDA_R_4F_E2M1, in_dim, out_dim, in_dim);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&tmp.lB, CUDA_R_4F_E2M1, in_dim, m_c, in_dim);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&tmp.lC, out_dt, out_dim, m_c, out_dim);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                if (tmp.lA) cublasLtMatrixLayoutDestroy(tmp.lA);
+                if (tmp.lB) cublasLtMatrixLayoutDestroy(tmp.lB);
+                cublasLtMatmulDescDestroy(tmp.desc);
+                continue;
+            }
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            size_t ws_bytes = ctx->workspace_bytes;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            cublasLtMatmulHeuristicResult_t res;
+            memset(&res, 0, sizeof(res));
+            int returned = 0;
+            st = cublasLtMatmulAlgoGetHeuristic(ctx->lt, tmp.desc, tmp.lA, tmp.lB, tmp.lC, tmp.lC, pref, 1, &res, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+                cublasLtMatmulDescDestroy(tmp.desc);
+                cublasLtMatrixLayoutDestroy(tmp.lA);
+                cublasLtMatrixLayoutDestroy(tmp.lB);
+                cublasLtMatrixLayoutDestroy(tmp.lC);
+                continue;
+            }
+
+            LtPlan* p = new LtPlan();
+            *p = tmp;
+            p->rows = rows;
+            p->out_dim = out_dim;
+            p->in_dim = in_dim;
+            p->out_bf16 = out_bf16;
+            p->actual_bf16 = actual_bf16;
+            p->m_cublas = m_c;
+            p->need_pad = (m_c != rows) ? 1 : 0;
+            p->need_convert = (actual_bf16 != out_bf16) ? 1 : 0;
+            p->algo = res.algo;
+            p->ws_used = res.workspaceSize;
+            p->next = nullptr;
+
+            const size_t out_elem = actual_bf16 ? 2u : 4u;
+            if (p->need_pad || p->need_convert) {
+                const size_t tmp_bytes = (size_t)m_c * (size_t)out_dim * out_elem;
+                if (cudaMalloc(&p->tmp_out, tmp_bytes) != cudaSuccess) {
+                    lt_plan_free(p);
+                    continue;
+                }
+            }
+            if (p->need_pad) {
+                const size_t pad_bytes = (size_t)m_c * (size_t)(in_dim >> 1);
+                if (cudaMalloc(&p->pad_x_codes, pad_bytes) != cudaSuccess) {
+                    lt_plan_free(p);
+                    continue;
+                }
+            }
+            p->next = ctx->plans;
+            ctx->plans = p;
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// Eager tiny warm-up GEMM so cuBLASLt internal state is initialized before any graph capture.
+static void lt_warmup(BarbatosGlimmerLtCtx* ctx) {
+    LtPlan* p = lt_plan_build(ctx, 128, 128, 64, 1);
+    if (!p) return;
+    void *dA = nullptr, *dB = nullptr, *dC = nullptr, *dScA = nullptr, *dScB = nullptr;
+    const size_t szA = 128u * 32u, szB = 128u * 32u, szC = 128u * 128u * 2u;
+    const size_t szSc = 128u * 4u;
+    float* dAlpha = nullptr;
+    if (cudaMalloc(&dA, szA) != cudaSuccess) return;
+    if (cudaMalloc(&dB, szB) != cudaSuccess) { cudaFree(dA); return; }
+    if (cudaMalloc(&dC, szC) != cudaSuccess) { cudaFree(dA); cudaFree(dB); return; }
+    if (cudaMalloc(&dScA, szSc) != cudaSuccess) { cudaFree(dA); cudaFree(dB); cudaFree(dC); return; }
+    if (cudaMalloc(&dScB, szSc) != cudaSuccess) { cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dScA); return; }
+    if (cudaMalloc(&dAlpha, 4u) != cudaSuccess) {
+        cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dScA); cudaFree(dScB); return;
+    }
+    cudaMemset(dA, 0, szA);
+    cudaMemset(dB, 0, szB);
+    cudaMemset(dScA, 0, szSc);
+    cudaMemset(dScB, 0, szSc);
+    float one = 1.0f;
+    cudaMemcpy(dAlpha, &one, 4u, cudaMemcpyHostToDevice);
+
+    void* scA = dScA;
+    void* scB = dScB;
+    cublasLtMatmulDescSetAttribute(p->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scA, sizeof(scA));
+    cublasLtMatmulDescSetAttribute(p->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scB, sizeof(scB));
+    for (int i = 0; i < 2; ++i) {
+        cublasLtMatmul(ctx->lt, p->desc, dAlpha, dA, p->lA, dB, p->lB, ctx->d_zero, dC, p->lC, dC, p->lC,
+                       &p->algo, ctx->workspace, ctx->workspace_bytes, nullptr);
+    }
+    cudaDeviceSynchronize();
+    cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dScA); cudaFree(dScB); cudaFree(dAlpha);
+}
+
+// ================================================================================================
+// Public API
+// ================================================================================================
+
+extern "C" {
+
+BarbatosGlimmerLtCtx* barbatos_glimmer_lt_create(size_t workspace_bytes) {
+    if (workspace_bytes == 0) workspace_bytes = BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES;
+    if (workspace_bytes < 1024u) workspace_bytes = 1024u;
+    BarbatosGlimmerLtCtx* ctx = new BarbatosGlimmerLtCtx();
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->workspace_bytes = workspace_bytes;
+    if (cudaMalloc(&ctx->workspace, workspace_bytes) != cudaSuccess) {
+        delete ctx;
+        return nullptr;
+    }
+    if (cudaMemset(ctx->workspace, 0, workspace_bytes) != cudaSuccess) {
+        cudaFree(ctx->workspace);
+        delete ctx;
+        return nullptr;
+    }
+    if (cudaMalloc(&ctx->d_zero, 4u) != cudaSuccess ||
+        cudaMalloc(&ctx->d_alpha, 4u) != cudaSuccess) {
+        if (ctx->d_zero) cudaFree(ctx->d_zero);
+        if (ctx->d_alpha) cudaFree(ctx->d_alpha);
+        cudaFree(ctx->workspace);
+        delete ctx;
+        return nullptr;
+    }
+    const float zero = 0.0f;
+    cudaMemcpy(ctx->d_zero, &zero, 4u, cudaMemcpyHostToDevice);
+    cudaMemcpy(ctx->d_alpha, &zero, 4u, cudaMemcpyHostToDevice);
+    if (cublasLtCreate(&ctx->lt) != CUBLAS_STATUS_SUCCESS) {
+        cudaFree(ctx->d_zero);
+        cudaFree(ctx->d_alpha);
+        cudaFree(ctx->workspace);
+        delete ctx;
+        return nullptr;
+    }
+    lt_warmup(ctx);
+    return ctx;
+}
+
+void barbatos_glimmer_lt_destroy(BarbatosGlimmerLtCtx* ctx) {
+    if (!ctx) return;
+    LtPlan* p = ctx->plans;
+    while (p) {
+        LtPlan* n = p->next;
+        lt_plan_free(p);
+        p = n;
+    }
+    if (ctx->lt) cublasLtDestroy(ctx->lt);
+    if (ctx->d_zero) cudaFree(ctx->d_zero);
+    if (ctx->d_alpha) cudaFree(ctx->d_alpha);
+    if (ctx->workspace) cudaFree(ctx->workspace);
+    delete ctx;
+}
+
+int32_t barbatos_glimmer_lt_prewarm(
+    BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim, int32_t out_bf16) {
+    if (!ctx || rows < 0 || out_dim <= 0 || in_dim <= 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if ((in_dim & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    if (rows > BARBATOS_GLIMMER_LT_MAX_DIM || out_dim > BARBATOS_GLIMMER_LT_MAX_DIM ||
+        in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (lt_plan_find(ctx, rows, out_dim, in_dim, out_bf16 ? 1 : 0)) return BARBATOS_GLIMMER_LT_OK;
+    LtPlan* p = lt_plan_build(ctx, rows, out_dim, in_dim, out_bf16 ? 1 : 0);
+    return p ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+}
+
+size_t barbatos_glimmer_lt_weight_codes_bytes(int32_t out_dim, int32_t in_dim) {
+    if (out_dim <= 0 || in_dim <= 0 || (in_dim & 63) != 0) return 0;
+    return (size_t)out_dim * (size_t)(in_dim >> 1);
+}
+
+size_t barbatos_glimmer_lt_weight_scales_bytes(int32_t out_dim, int32_t in_dim) {
+    if (out_dim <= 0 || in_dim <= 0) return 0;
+    const int32_t mn_pad = lt_round_up_i32(out_dim, 128);
+    const int32_t sfk_pad = lt_round_up_i32(in_dim >> 4, 4);
+    return (size_t)mn_pad * (size_t)sfk_pad;
+}
+
+int32_t barbatos_glimmer_lt_convert_weight(
+    const void* w_36b_nvfp4,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    if (!w_36b_nvfp4 || !dst_codes || !dst_swizzled_scales) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (out_dim <= 0 || in_dim <= 0 || (in_dim & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    cudaStream_t s = (cudaStream_t)stream;
+    const size_t sc_bytes = barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim);
+    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    const int64_t nblk = (int64_t)out_dim * (int64_t)(in_dim >> 6);
+    const int64_t blocks = (nblk + 255) / 256;
+    k_lt_convert_weight<<<(unsigned)blocks, 256, 0, s>>>(
+        reinterpret_cast<const uint8_t*>(w_36b_nvfp4), dst_codes, dst_swizzled_scales, out_dim, in_dim);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+size_t barbatos_glimmer_lt_act_scratch_bytes(int32_t max_rows, int32_t max_k) {
+    if (max_rows <= 0 || max_k <= 0) return 0;
+    const size_t codes_bytes = (size_t)max_rows * (size_t)(max_k >> 1);
+    const size_t scales_bytes = (size_t)lt_round_up_i32(max_rows, 128) *
+                                (size_t)lt_round_up_i32(max_k >> 4, 4);
+    const size_t off_scales = lt_align256(codes_bytes);
+    const size_t off_gscale = lt_align256(off_scales + scales_bytes);
+    const size_t off_alpha = lt_align256(off_gscale + 8u);
+    const size_t off_bf16 = lt_align256(off_alpha + 4u);
+    const size_t bf16_bytes = (size_t)max_rows * (size_t)max_k * 2u;
+    return lt_align256(off_bf16 + bf16_bytes);
+}
+
+void barbatos_glimmer_lt_scratch_layout(
+    int32_t max_rows,
+    int32_t max_k,
+    size_t* codes_off,
+    size_t* scales_off,
+    size_t* gscale_off,
+    size_t* alpha_off,
+    size_t* bf16_off) {
+    size_t co = 0, so = 0, go = 0, ao = 0, bo = 0;
+    if (max_rows > 0 && max_k > 0) {
+        const size_t codes_bytes = (size_t)max_rows * (size_t)(max_k >> 1);
+        const size_t scales_bytes = (size_t)lt_round_up_i32(max_rows, 128) *
+                                    (size_t)lt_round_up_i32(max_k >> 4, 4);
+        co = 0;
+        so = lt_align256(codes_bytes);
+        go = lt_align256(so + scales_bytes);
+        ao = lt_align256(go + 8u);
+        bo = lt_align256(ao + 4u);
+    }
+    if (codes_off) *codes_off = co;
+    if (scales_off) *scales_off = so;
+    if (gscale_off) *gscale_off = go;
+    if (alpha_off) *alpha_off = ao;
+    if (bf16_off) *bf16_off = bo;
+}
+
+int32_t barbatos_glimmer_lt_quant_f32(
+    const float* x_f32,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_a_gscale_dev,
+    int32_t rows,
+    int32_t k,
+    void* stream) {
+    if (!x_f32 || !dst_codes || !dst_swizzled_scales || !dst_a_gscale_dev) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows < 0 || k <= 0 || (k & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    cudaStream_t s = (cudaStream_t)stream;
+    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(k >> 4);
+    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    k_lt_reset_pair<<<1, 1, 0, s>>>(dst_a_gscale_dev);
+    const int64_t n4 = (int64_t)rows * (int64_t)(k >> 2);
+    int64_t blocks = (n4 + 255) / 256;
+    if (blocks > 2048) blocks = 2048;
+    if (blocks < 1) blocks = 1;
+    k_lt_amax_f32<<<(unsigned)blocks, 256, 0, s>>>(x_f32, n4, dst_a_gscale_dev + 1);
+    const int64_t total = (int64_t)rows * (int64_t)(k >> 4);
+    const int64_t qblocks = (total + 255) / 256;
+    k_lt_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
+        x_f32, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+int32_t barbatos_glimmer_lt_swiglu_quant_f32(
+    const float* gate_up_f32,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_gscale_dev,
+    int32_t rows,
+    int32_t n_ff,
+    void* stream) {
+    if (!gate_up_f32 || !dst_codes || !dst_swizzled_scales || !dst_gscale_dev) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows < 0 || n_ff <= 0 || (n_ff & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    cudaStream_t s = (cudaStream_t)stream;
+    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(n_ff >> 4);
+    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    k_lt_reset_pair<<<1, 1, 0, s>>>(dst_gscale_dev);
+    const int64_t total4 = (int64_t)rows * (int64_t)(n_ff >> 2);
+    int64_t blocks = (total4 + 255) / 256;
+    if (blocks > 2048) blocks = 2048;
+    if (blocks < 1) blocks = 1;
+    k_lt_swiglu_amax_f32<<<(unsigned)blocks, 256, 0, s>>>(gate_up_f32, (int64_t)rows, n_ff, dst_gscale_dev + 1);
+    const int64_t total = (int64_t)rows * (int64_t)(n_ff >> 4);
+    const int64_t qblocks = (total + 255) / 256;
+    k_lt_swiglu_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
+        gate_up_f32, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+int32_t barbatos_glimmer_lt_swiglu_quant_bf16(
+    const void* gate_up_bf16,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_gscale_dev,
+    int32_t rows,
+    int32_t n_ff,
+    void* stream) {
+    if (!gate_up_bf16 || !dst_codes || !dst_swizzled_scales || !dst_gscale_dev) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows < 0 || n_ff <= 0 || (n_ff & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    cudaStream_t s = (cudaStream_t)stream;
+    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(n_ff >> 4);
+    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    k_lt_reset_pair<<<1, 1, 0, s>>>(dst_gscale_dev);
+    const uint16_t* gu = reinterpret_cast<const uint16_t*>(gate_up_bf16);
+    const int64_t total4 = (int64_t)rows * (int64_t)(n_ff >> 2);
+    int64_t blocks = (total4 + 255) / 256;
+    if (blocks > 2048) blocks = 2048;
+    if (blocks < 1) blocks = 1;
+    k_lt_swiglu_amax_bf16<<<(unsigned)blocks, 256, 0, s>>>(gu, (int64_t)rows, n_ff, dst_gscale_dev + 1);
+    const int64_t total = (int64_t)rows * (int64_t)(n_ff >> 4);
+    const int64_t qblocks = (total + 255) / 256;
+    k_lt_swiglu_quant_bf16<<<(unsigned)qblocks, 256, 0, s>>>(
+        gu, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+// Shared prequantized GEMM driver. `out_ptr` is either float* (out_bf16=0) or bf16 (out_bf16=1).
+static int32_t lt_gemm_prequant(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const uint8_t* x_codes,
+    const uint8_t* x_scales,
+    const float* x_gscale_dev,
+    void* out_ptr,
+    float* d_alpha_tmp,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t out_bf16,
+    void* stream) {
+    if (!ctx || !w_codes || !w_scales || !x_codes || !x_scales || !x_gscale_dev || !out_ptr) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows < 0 || out_dim <= 0 || in_dim <= 0 || (in_dim & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    if (rows > BARBATOS_GLIMMER_LT_MAX_DIM || out_dim > BARBATOS_GLIMMER_LT_MAX_DIM ||
+        in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
+
+    cudaStream_t s = (cudaStream_t)stream;
+    LtPlan* p = lt_plan_find(ctx, rows, out_dim, in_dim, out_bf16);
+    if (!p) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaError_t ce = cudaStreamIsCapturing(s, &cap);
+        if (ce == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return BARBATOS_GLIMMER_LT_ERR_NOT_PREWARMED;
+        }
+        p = lt_plan_build(ctx, rows, out_dim, in_dim, out_bf16);
+        if (!p) return BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+    }
+
+    float* d_alpha = d_alpha_tmp ? d_alpha_tmp : ctx->d_alpha;
+    // Device-side alpha = a_gscale * w_gscale (zero host sync, graph safe).
+    k_lt_alpha<<<1, 1, 0, s>>>(d_alpha, x_gscale_dev, w_gscale);
+
+    const uint8_t* xc = x_codes;
+    const uint8_t* xs = x_scales;
+    if (p->need_pad) {
+        const int64_t row_bytes = (int64_t)(in_dim >> 1);
+        const int64_t src_bytes = (int64_t)rows * row_bytes;
+        const int64_t total_bytes = (int64_t)p->m_cublas * row_bytes;
+        const int64_t n16 = total_bytes >> 4;
+        const unsigned blocks = (unsigned)((n16 + 1 + 255) / 256);
+        k_lt_pad_x_codes<<<blocks, 256, 0, s>>>(
+            x_codes, reinterpret_cast<uint8_t*>(p->pad_x_codes), src_bytes, total_bytes);
+        xc = reinterpret_cast<const uint8_t*>(p->pad_x_codes);
+    }
+
+    void* scA = const_cast<void*>(reinterpret_cast<const void*>(w_scales));
+    void* scB = const_cast<void*>(reinterpret_cast<const void*>(xs));
+    cublasStatus_t st = cublasLtMatmulDescSetAttribute(
+        p->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scA, sizeof(scA));
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        st = cublasLtMatmulDescSetAttribute(
+            p->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scB, sizeof(scB));
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) return BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+
+    void* out_dev = out_ptr;
+    if (p->need_pad || p->need_convert) out_dev = p->tmp_out;
+
+    st = cublasLtMatmul(
+        ctx->lt, p->desc, d_alpha, w_codes, p->lA, xc, p->lB, ctx->d_zero,
+        out_dev, p->lC, out_dev, p->lC, &p->algo,
+        ctx->workspace, ctx->workspace_bytes, s);
+    if (st != CUBLAS_STATUS_SUCCESS) return BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+
+    if (p->need_pad || p->need_convert) {
+        const int64_t n = (int64_t)rows * (int64_t)out_dim;
+        const int32_t src_bf16 = p->actual_bf16;
+        const int32_t dst_bf16 = out_bf16;
+        if (src_bf16 == dst_bf16) {
+            const int64_t elem = src_bf16 ? 2 : 4;
+            const int64_t nbytes = n * elem;
+            const int64_t n16 = nbytes >> 4;
+            const unsigned blocks = (unsigned)((n16 + 1 + 255) / 256);
+            k_lt_copy_bytes<<<blocks, 256, 0, s>>>(
+                reinterpret_cast<const uint8_t*>(p->tmp_out),
+                reinterpret_cast<uint8_t*>(out_ptr), nbytes);
+        } else if (src_bf16 && !dst_bf16) {
+            const int64_t n4 = n >> 2;
+            const unsigned blocks = (unsigned)((n4 + 1 + 255) / 256);
+            k_lt_bf16_to_f32<<<blocks, 256, 0, s>>>(
+                reinterpret_cast<const uint16_t*>(p->tmp_out),
+                reinterpret_cast<float*>(out_ptr), n);
+        } else {
+            const int64_t n4 = n >> 2;
+            const unsigned blocks = (unsigned)((n4 + 1 + 255) / 256);
+            k_lt_f32_to_bf16<<<blocks, 256, 0, s>>>(
+                reinterpret_cast<const float*>(p->tmp_out),
+                reinterpret_cast<uint16_t*>(out_ptr), n);
+        }
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    }
+    return BARBATOS_GLIMMER_LT_OK;
+}
+
+int32_t barbatos_glimmer_lt_gemm_prequant_f32(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const uint8_t* x_codes,
+    const uint8_t* x_scales,
+    const float* x_gscale_dev,
+    float* out_f32,
+    float* d_alpha_tmp,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    return lt_gemm_prequant(ctx, w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev,
+                            out_f32, d_alpha_tmp, rows, out_dim, in_dim, 0, stream);
+}
+
+int32_t barbatos_glimmer_lt_gemm_prequant_bf16(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const uint8_t* x_codes,
+    const uint8_t* x_scales,
+    const float* x_gscale_dev,
+    void* out_bf16,
+    float* d_alpha_tmp,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    return lt_gemm_prequant(ctx, w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev,
+                            out_bf16, d_alpha_tmp, rows, out_dim, in_dim, 1, stream);
+}
+
+static int32_t lt_gemm_full(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const float* x_f32,
+    void* out_ptr,
+    void* scratch,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t out_bf16,
+    void* stream) {
+    if (!ctx || !w_codes || !w_scales || !x_f32 || !out_ptr || !scratch) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows < 0 || out_dim <= 0 || in_dim <= 0 || (in_dim & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    size_t co = 0, so = 0, go = 0, ao = 0, bo = 0;
+    barbatos_glimmer_lt_scratch_layout(rows, in_dim, &co, &so, &go, &ao, &bo);
+    uint8_t* base = reinterpret_cast<uint8_t*>(scratch);
+    uint8_t* codes = base + co;
+    uint8_t* scales = base + so;
+    float* gpair = reinterpret_cast<float*>(base + go);
+    float* alpha = reinterpret_cast<float*>(base + ao);
+    int32_t rc = barbatos_glimmer_lt_quant_f32(x_f32, codes, scales, gpair, rows, in_dim, stream);
+    if (rc != 0) return rc;
+    return lt_gemm_prequant(ctx, w_codes, w_scales, w_gscale, codes, scales, gpair,
+                            out_ptr, alpha, rows, out_dim, in_dim, out_bf16, stream);
+}
+
+int32_t barbatos_glimmer_lt_gemm_f32(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const float* x_f32,
+    float* out_f32,
+    void* scratch,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    return lt_gemm_full(ctx, w_codes, w_scales, w_gscale, x_f32, out_f32, scratch,
+                        rows, out_dim, in_dim, 0, stream);
+}
+
+int32_t barbatos_glimmer_lt_gemm_bf16(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const float* x_f32,
+    void* out_bf16,
+    void* scratch,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    return lt_gemm_full(ctx, w_codes, w_scales, w_gscale, x_f32, out_bf16, scratch,
+                        rows, out_dim, in_dim, 1, stream);
+}
+
+}  // extern "C"

@@ -1,178 +1,473 @@
+// Muse Glimmer 1.5 30B NVFP4 paired DFlash-2 drafter (Meta checkpoint).
+//
+// Exact math follows Meta's DFlash2DraftModel reference:
+//   * 5-layer block-16 non-causal block-diffusion drafter (anchor row 0 + 15
+//     mask rows), 32 Q / 8 KV heads x 128 dims, SWA-2048 over committed context
+//     + all 16 in-block keys, NeoX RoPE theta=500000, per-head RMSNorm.
+//   * 2-tap group-16 dynamic causal convolutions on both attention and MLP
+//     inputs (pre/post sides), with the dynamic kernel projected from the
+//     normalized layer input (attention) / post-attention normed hidden (MLP).
+//   * Shared target LM head / token embedding + rank-256 top-16 bilinear
+//     candidate selector (predecessor_codebook * hidden_projection, dotted with
+//     successor_codebook).
+//   * All NVFP4 projections use barbatos_qwen4_nvfp4_dense_gemm_f32 (now up to
+//     in_dim 65536, so fc in_dim=33280 and down_proj in_dim=19968 run natively
+//     on Blackwell Tensor Cores).
+
 #include "barbatos_glimmer_dflash2.h"
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <math.h>
+
 extern "C" int barbatos_qwen4_nvfp4_dense_gemm_f32(const void *, float,
                                                    const float *, float *, int,
                                                    int, int, void *, void *);
+
 namespace {
-constexpr int H = 6656, I = 19968, Q = 4096, D = 1024, V = 202048, G = 416;
-__device__ float bf(unsigned short w) {
-  return __uint_as_float(unsigned(w) << 16);
+
+constexpr int H = 6656;
+constexpr int I = 19968;
+constexpr int Q = 4096;
+constexpr int D = 1024;
+constexpr int V = 202048;
+constexpr int G = 416; // H / 16
+constexpr int kLayers = 5;
+constexpr int kBlock = 16;
+constexpr int kMaskId = 201818;
+constexpr int kRank = 256;
+constexpr int kTopK = 16;
+constexpr int kWindow = 2048;
+constexpr int kRingCap = 2048;
+constexpr int kKVHeads = 8;
+constexpr float kRmsEps = 1e-5f;
+constexpr float kRopeTheta = 500000.0f;
+constexpr float kAttnScale = 0.08838834764831845f; // 1 / sqrt(128)
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float bf16_to_f32(unsigned short w) {
+  return __uint_as_float((unsigned)w << 16);
 }
-__device__ float weight(GdfMatrix w, int i) {
-  const auto p = w.data + i / 64 * 36;
-  int s = i / 16 % 4;
-  int a = (p[4 + s * 8 + i % 8] >> (i & 8 ? 4 : 0)) & 15;
-  constexpr float mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
-  __nv_fp8_e4m3 scale;
-  scale.__x = p[s];
-  return (a & 8 ? -1 : 1) * mag[a & 7] * float(scale) * w.scale;
+
+// Exact positive UE4M3 (NVFP4 subblock scale) decode; code 0x7F is never
+// emitted by the packer.
+__device__ __forceinline__ float ue4m3_to_f32(unsigned char code) {
+  const unsigned e = ((unsigned)code >> 3) & 15u;
+  const unsigned m = (unsigned)code & 7u;
+  if (e == 0u)
+    return (float)m * 0.001953125f;
+  const unsigned bits = ((e + 120u) << 23) | (m << 20);
+  return __uint_as_float(bits);
 }
-__device__ float sum(float x) {
-  for (int i = 16; i; i /= 2)
-    x += __shfl_xor_sync(~0u, x, i);
+
+__device__ __forceinline__ float nvfp4_weight_row(const uint8_t *row,
+                                                  long long col,
+                                                  float gscale) {
+  const uint8_t *p = row + (col >> 6) * 36ll;
+  const int s = (int)((col >> 4) & 3ll);
+  const int e = (int)(col & 15ll);
+  const int byte = (int)p[4 + s * 8 + (e & 7)];
+  const int nib = (byte >> (e >= 8 ? 4 : 0)) & 15;
+  constexpr float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  const float v = mag[nib & 7] * ue4m3_to_f32(p[s]) * gscale;
+  return (nib & 8) ? -v : v;
+}
+
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+  for (int o = 16; o; o >>= 1)
+    x += __shfl_xor_sync(0xffffffffu, x, o);
   return x;
 }
-__global__ void linear(GdfMatrix w, const uint16_t *raw, const float *x,
-                       float *y, int n, int m) {
-  int j = blockIdx.x * 8 + threadIdx.x / 32, l = threadIdx.x % 32,
-      r = blockIdx.y;
-  if (j >= m)
-    return;
-  float a = 0;
-  for (int i = l; i < n; i += 32) {
-    float v = x[r * n + i];
-    a = fmaf(raw ? bf(raw[j * n + i]) : weight(w, j * n + i),
-             raw ? v : bf(__bfloat16_as_ushort(__float2bfloat16(v))), a);
-  }
-  a = sum(a);
-  if (!l)
-    y[r * m + j] = a;
-}
-__global__ void embed(GdfMatrix w, const int *ids, float *x) {
-  int r = blockIdx.x, id = r % 16 ? 201818 : ids[r / 16];
+
+// ---------------------------------------------------------------------------
+// Work layout (all F32, row-major). Must stay 256-byte aligned at scratch.
+// ---------------------------------------------------------------------------
+
+constexpr int kUsedFloatsPerRow = 3 * H + 4 * G + 2 * Q + 2 * D + 2 * I + V;
+constexpr int kScratchFloatsPerRow = 24448;
+constexpr int kStride = kUsedFloatsPerRow + kScratchFloatsPerRow;
+static_assert(kUsedFloatsPerRow == 273856, "Work used size");
+static_assert(kScratchFloatsPerRow * 4 >= 18720, "Work scratch reserve");
+static_assert((kStride * 4) % 256 == 0, "Work row stride alignment");
+static_assert(((kUsedFloatsPerRow * 4) % 256) == 0,
+              "Work scratch offset alignment");
+
+struct Work {
+  float *x, *z, *a, *dyn, *q, *k, *v, *att, *gate, *up, *logits, *scratch;
+  __host__ __device__ Work(float *p, int n)
+      : x(p), z(x + (size_t)n * H), a(z + (size_t)n * H),
+        dyn(a + (size_t)n * H), q(dyn + (size_t)n * 4 * G),
+        k(q + (size_t)n * Q), v(k + (size_t)n * D), att(v + (size_t)n * D),
+        gate(att + (size_t)n * Q), up(gate + (size_t)n * I),
+        logits(up + (size_t)n * I), scratch(logits + (size_t)n * V) {}
+};
+
+// ---------------------------------------------------------------------------
+// Embedding, norms, linear BF16, conv, silu
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(256) embed_kernel(GdfMatrix w,
+                                                    const int *anchors,
+                                                    float *x) {
+  const int r = blockIdx.x;
+  const int lane_t = r % kBlock;
+  const int b = r / kBlock;
+  const int id = lane_t == 0 ? anchors[b] : kMaskId;
+  const uint8_t *row = w.data + (size_t)id * (size_t)(H / 64) * 36u;
+  float *dst = x + (size_t)r * H;
   for (int i = threadIdx.x; i < H; i += 256)
-    x[r * H + i] = weight(w, id * H + i);
+    dst[i] = nvfp4_weight_row(row, i, w.scale);
 }
-__global__ void norm(const float *x, const float *w, float *y, int k = 0) {
-  int r = blockIdx.x, t = threadIdx.x;
-  x += (k ? r / k * 16 + r % k + 1 : r) * H;
-  __shared__ float a[256];
-  float v = 0;
-  for (int i = t; i < H; i += 256)
-    v = fmaf(x[i], x[i], v);
-  a[t] = v;
+
+// RMSNorm. When k > 0, row r maps to block row (r/k)*16 + (r%k) + 1, skipping
+// the anchor row 0 and compacting draft rows of each lane.
+__global__ void __launch_bounds__(256) norm_kernel(const float *x,
+                                                   const float *w, float *y,
+                                                   int k) {
+  const int r = blockIdx.x;
+  const int t = threadIdx.x;
+  const int row = k ? (r / k) * kBlock + (r % k) + 1 : r;
+  const float *xr = x + (size_t)row * H;
+  float *yr = y + (size_t)r * H;
+  __shared__ float red[256];
+  float v = 0.f;
+  for (int i = t; i < H; i += 256) {
+    const float a = xr[i];
+    v = fmaf(a, a, v);
+  }
+  red[t] = v;
   __syncthreads();
   for (int i = 128; i; i /= 2) {
     if (t < i)
-      a[t] += a[t + i];
+      red[t] += red[t + i];
     __syncthreads();
   }
-  float f = rsqrtf(a[0] / H + 1e-5f);
+  const float inv = rsqrtf(red[0] * (1.f / (float)H) + kRmsEps);
   for (int i = t; i < H; i += 256)
-    y[r * H + i] = x[i] * f * w[i];
+    yr[i] = xr[i] * inv * w[i];
 }
-__global__ void conv(const float *z, const float *d, const float *base,
-                     float *y, int post) {
-  int r = blockIdx.x;
-  d += (4 * r + 2 * post) * G;
-  base += 2 * post * H;
+
+// BF16 [m, n] x F32 [rows, n]^T -> F32 [rows, m]. One warp per output row.
+__global__ void __launch_bounds__(256) bf16_linear_kernel(
+    const uint16_t *__restrict__ w, const float *__restrict__ x,
+    float *__restrict__ y, int rows, int m, int n) {
+  const int j = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int l = threadIdx.x & 31;
+  const int r = blockIdx.y;
+  if (j >= m || r >= rows)
+    return;
+  const uint16_t *wr = w + (size_t)j * n;
+  const float *xr = x + (size_t)r * n;
+  float acc = 0.f;
+  for (int i = l; i < n; i += 32)
+    acc = fmaf(bf16_to_f32(__ldg(wr + i)), xr[i], acc);
+  acc = warp_sum(acc);
+  if (l == 0)
+    y[(size_t)r * m + j] = acc;
+}
+
+// Scalar NVFP4 fallback (fast == 0); one warp per output row.
+__global__ void __launch_bounds__(256) nvfp4_linear_kernel(
+    GdfMatrix w, const float *__restrict__ x, float *__restrict__ y, int rows,
+    int m, int n) {
+  const int j = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int l = threadIdx.x & 31;
+  const int r = blockIdx.y;
+  if (j >= m || r >= rows)
+    return;
+  const uint8_t *wr = w.data + (size_t)j * (size_t)(n / 64) * 36u;
+  const float *xr = x + (size_t)r * n;
+  float acc = 0.f;
+  for (int i = l; i < n; i += 32)
+    acc = fmaf(nvfp4_weight_row(wr, i, w.scale), xr[i], acc);
+  acc = warp_sum(acc);
+  if (l == 0)
+    y[(size_t)r * m + j] = acc;
+}
+
+// 2-tap group-16 dynamic causal convolution.
+//   post=0: pre-conv on normalized input, y = conv
+//   post=1: post-conv on sublayer output, y += conv
+__global__ void __launch_bounds__(256) conv_kernel(
+    const float *__restrict__ z, const float *__restrict__ dyn,
+    const float *__restrict__ base, float *__restrict__ y, int post,
+    int rows) {
+  const int r = blockIdx.x;
+  if (r >= rows)
+    return;
+  const float *dr = dyn + (size_t)r * 4 * G;
+  const float *br = base + post * 2 * H;
+  const float *zr = z + (size_t)r * H;
+  const float *zp = (r % kBlock) ? (zr - H) : zr;
+  float *yr = y + (size_t)r * H;
+  const int dyn_off = post * 2 * G;
   for (int i = threadIdx.x; i < H; i += 256) {
-    int j = r * H + i, g = i / 16;
-    float a = z[j] * (base[i] + d[g]);
-    if (r % 16)
-      a = fmaf(z[j - H], base[H + i] + d[G + g], a);
-    y[j] = post ? y[j] + a : a;
+    const int g = i >> 4;
+    float acc = (br[i] + dr[dyn_off + g]) * zr[i];
+    if (r % kBlock)
+      acc = fmaf(br[H + i] + dr[dyn_off + G + g], zp[i], acc);
+    if (post)
+      yr[i] += acc;
+    else
+      yr[i] = acc;
   }
 }
-__global__ void rope(float *x, const float *w, const int *pos, const int *pairs,
-                     float *cache, const float *v, float *vc) {
-  int r = blockIdx.y, h = blockIdx.x, t = threadIdx.x;
-  int p = pairs ? pairs[2 * r + 1] : pos[r / 16] + r % 16;
-  int j = (r * gridDim.x + h) * 128;
-  x += j;
-  __shared__ float a[64];
-  float u = x[t], b = x[t + 64];
-  a[t] = u * u + b * b;
+
+__global__ void __launch_bounds__(256) silu_mul_kernel(float *__restrict__ g,
+                                                       const float *__restrict__ u) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  g[i] = (g[i] / (1.f + expf(-g[i]))) * u[i];
+}
+
+// Per-head RMSNorm + NeoX RoPE for Q/K in the block forward.
+__global__ void __launch_bounds__(64) qk_norm_rope_kernel(
+    float *__restrict__ x, const float *__restrict__ norm_w,
+    const int *__restrict__ positions, int heads) {
+  const int row = blockIdx.y;
+  const int h = blockIdx.x;
+  const int t = threadIdx.x; // 0..63
+  const int b = row / kBlock;
+  const int tr = row % kBlock;
+  const int pos = positions[b] + tr;
+  float *v = x + ((size_t)row * heads + h) * 128;
+  float u = v[t];
+  float w = v[t + 64];
+  __shared__ float red[64];
+  red[t] = u * u + w * w;
   __syncthreads();
   for (int i = 32; i; i /= 2) {
     if (t < i)
-      a[t] += a[t + i];
+      red[t] += red[t + i];
     __syncthreads();
   }
-  float f = rsqrtf(a[0] / 128 + 1e-5f);
-  u *= f * w[t];
-  b *= f * w[t + 64];
-  double sn, cs;
-  sincos(p * pow(500000., -t / 64.), &sn, &cs);
-  if (pairs) {
-    int off = (pairs[2 * r] * 2048 + p % 2048) * D + h * 128;
-    x = cache + off;
-    vc[off + t] = v[j + t];
-    vc[off + t + 64] = v[j + t + 64];
-  }
-  x[t] = u * float(cs) - b * float(sn);
-  x[t + 64] = b * float(cs) + u * float(sn);
+  const float inv = rsqrtf(red[0] * (1.f / 128.f) + kRmsEps);
+  u *= inv * norm_w[t];
+  w *= inv * norm_w[t + 64];
+  const float freq = powf(kRopeTheta, -(float)t / 64.f);
+  float sn, cs;
+  sincosf((float)pos * freq, &sn, &cs);
+  v[t] = u * cs - w * sn;
+  v[t + 64] = w * cs + u * sn;
 }
-// Independent warp per query. Online softmax includes every in-block key.
-__global__ void attention(const float *q, const float *k, const float *v,
-                          const float *ck, const float *cv, const int *pos,
-                          float *out) {
-  int r = blockIdx.y, b = r / 16, h = blockIdx.x, l = threadIdx.x, p = pos[b];
-  int j = r * Q + h * 128 + l;
-  float a[4] = {}, m = -INFINITY, z = 0;
-  for (int i = max(0, p + r % 16 - 2047); i < p + 16; i++) {
-    int off =
-        (i < p ? b * 2048 + i % 2048 : b * 16 + i - p) * D + h / 4 * 128 + l;
-    float dot = 0;
-    for (int t = 0; t < 4; t++)
-      dot = fmaf(q[j + t * 32], (i < p ? ck : k)[off + t * 32], dot);
-    dot = sum(dot) * 0.08838834764831845f;
-    float next = fmaxf(m, dot), alpha = expf(m - next), beta = expf(dot - next);
-    z = z * alpha + beta;
-    m = next;
-    for (int t = 0; t < 4; t++)
-      a[t] = a[t] * alpha + beta * (i < p ? cv : v)[off + t * 32];
-  }
-  for (int t = 0; t < 4; t++)
-    out[j + t * 32] = a[t] / z;
-}
-__global__ void silu(float *g, const float *u) {
-  int i = blockIdx.x * 256 + threadIdx.x;
-  g[i] = g[i] / (1 + expf(-g[i])) * u[i];
-}
-// Exact top-16 from shared head, then autoregressive rank-256 rerank.
-__global__ void select_ids(float *logits, const float *g, const uint16_t *pred,
-                           const uint16_t *succ, const int *anchor, int *ids,
-                           int k) {
-  int b = blockIdx.x, t = threadIdx.x;
-  __shared__ float scores[256];
-  __shared__ int indices[256], prev;
-  if (!t)
-    prev = anchor[b];
+
+// ---------------------------------------------------------------------------
+// Context commit: per-layer KV projection output -> norm + rope + ring write
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(64) commit_kv_kernel(
+    const float *__restrict__ k, const float *__restrict__ v,
+    const float *__restrict__ k_norm, const int *__restrict__ pairs,
+    int slot_base, int pos_base, float *__restrict__ keys,
+    float *__restrict__ values, int cap) {
+  const int r = blockIdx.y;
+  const int h = blockIdx.x; // 0..7
+  const int t = threadIdx.x;
+  const int slot = pairs ? pairs[2 * r] : slot_base;
+  const int pos = pairs ? pairs[2 * r + 1] : pos_base + r;
+  const size_t kv = ((size_t)r * kKVHeads + h) * 128;
+  const float u0 = k[kv + t];
+  const float u1 = k[kv + t + 64];
+  __shared__ float red[64];
+  red[t] = u0 * u0 + u1 * u1;
   __syncthreads();
-  for (int r = b * k; r < (b + 1) * k; r++) {
-    float *row = logits + r * V;
+  for (int i = 32; i; i /= 2) {
+    if (t < i)
+      red[t] += red[t + i];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(red[0] * (1.f / 128.f) + kRmsEps);
+  const float a = u0 * inv * k_norm[t];
+  const float c = u1 * inv * k_norm[t + 64];
+  const float freq = powf(kRopeTheta, -(float)t / 64.f);
+  float sn, cs;
+  sincosf((float)pos * freq, &sn, &cs);
+  const int cell = pos & (cap - 1);
+  const size_t off = (((size_t)slot * cap + cell) * kKVHeads + h) * 128;
+  keys[off + t] = a * cs - c * sn;
+  keys[off + t + 64] = c * cs + a * sn;
+  values[off + t] = v[kv + t];
+  values[off + t + 64] = v[kv + t + 64];
+}
+
+// ---------------------------------------------------------------------------
+// Block attention: shared-KV, GQA-4, non-causal sliding window=2048.
+// One CTA covers one kv head and R block rows (R*4 queries), with 8 warps
+// sharing each 16-key K/V tile in shared memory (`QPW = R/2` queries/warp).
+// ---------------------------------------------------------------------------
+
+template <int R>
+__global__ void __launch_bounds__(256) attn_kernel(
+    const float *__restrict__ q, const float *__restrict__ k_block,
+    const float *__restrict__ v_block, const float *__restrict__ keys,
+    const float *__restrict__ values, const int *__restrict__ positions,
+    const int *__restrict__ slot_ids, float *__restrict__ out, int cap) {
+  constexpr int QPW = R / 2;
+  __shared__ float s_k[16][128];
+  __shared__ float s_v[16][128];
+
+  const int kv_head = blockIdx.x;
+  const int row_group = blockIdx.y;
+  const int b = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int slot = slot_ids ? slot_ids[b] : b;
+  const int p = positions[b];
+  const int row0 = row_group * R;
+
+  float qreg[QPW][4];
+  float acc[QPW][4];
+  float m[QPW];
+  float l[QPW];
+  int lo[QPW];
+  int grow[QPW];
+  int head[QPW];
+#pragma unroll
+  for (int qi = 0; qi < QPW; ++qi) {
+    const int qlocal = warp * QPW + qi;
+    const int row_local = qlocal >> 2;
+    const int qh = qlocal & 3;
+    const int tq = row0 + row_local;
+    const int gh = kv_head * 4 + qh;
+    grow[qi] = b * kBlock + tq;
+    head[qi] = gh;
+    const float *qp = q + ((size_t)grow[qi] * Q + gh * 128);
+    qreg[qi][0] = qp[lane];
+    qreg[qi][1] = qp[lane + 32];
+    qreg[qi][2] = qp[lane + 64];
+    qreg[qi][3] = qp[lane + 96];
+    acc[qi][0] = acc[qi][1] = acc[qi][2] = acc[qi][3] = 0.f;
+    m[qi] = -INFINITY;
+    l[qi] = 0.f;
+    int low = p + tq - (kWindow - 1);
+    lo[qi] = low > 0 ? low : 0;
+  }
+
+  int lo_union = p + row0 - (kWindow - 1);
+  if (lo_union < 0)
+    lo_union = 0;
+  const int k_end = p + kBlock;
+
+  for (int kk = lo_union; kk < k_end; kk += 16) {
+    const int n_t = (k_end - kk) < 16 ? (k_end - kk) : 16;
+    for (int idx = tid; idx < n_t * 128; idx += 256) {
+      const int u = idx >> 7;
+      const int d = idx & 127;
+      const int pos = kk + u;
+      float kv, vv;
+      if (pos < p) {
+        const int cell = pos & (cap - 1);
+        const size_t off =
+            (((size_t)slot * cap + cell) * kKVHeads + kv_head) * 128 + d;
+        kv = keys[off];
+        vv = values[off];
+      } else {
+        const int br = pos - p;
+        const size_t off =
+            ((size_t)(b * kBlock + br) * D) + kv_head * 128 + d;
+        kv = k_block[off];
+        vv = v_block[off];
+      }
+      s_k[u][d] = kv;
+      s_v[u][d] = vv;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+      if (u >= n_t)
+        break;
+      const int pos = kk + u;
+#pragma unroll
+      for (int qi = 0; qi < QPW; ++qi) {
+        if (pos < lo[qi])
+          continue;
+        float dot = 0.f;
+        dot = fmaf(qreg[qi][0], s_k[u][lane], dot);
+        dot = fmaf(qreg[qi][1], s_k[u][lane + 32], dot);
+        dot = fmaf(qreg[qi][2], s_k[u][lane + 64], dot);
+        dot = fmaf(qreg[qi][3], s_k[u][lane + 96], dot);
+        dot = warp_sum(dot) * kAttnScale;
+        const float next = fmaxf(m[qi], dot);
+        const float alpha = expf(m[qi] - next);
+        const float beta = expf(dot - next);
+        l[qi] = l[qi] * alpha + beta;
+        acc[qi][0] = fmaf(acc[qi][0], alpha, beta * s_v[u][lane]);
+        acc[qi][1] = fmaf(acc[qi][1], alpha, beta * s_v[u][lane + 32]);
+        acc[qi][2] = fmaf(acc[qi][2], alpha, beta * s_v[u][lane + 64]);
+        acc[qi][3] = fmaf(acc[qi][3], alpha, beta * s_v[u][lane + 96]);
+        m[qi] = next;
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int qi = 0; qi < QPW; ++qi) {
+    const float inv_l = l[qi] > 0.f ? (1.f / l[qi]) : 0.f;
+    float *op = out + ((size_t)grow[qi] * Q + head[qi] * 128);
+    op[lane] = acc[qi][0] * inv_l;
+    op[lane + 32] = acc[qi][1] * inv_l;
+    op[lane + 64] = acc[qi][2] * inv_l;
+    op[lane + 96] = acc[qi][3] * inv_l;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Top-16 candidate extraction + rank-256 bilinear reranking (selector)
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(256) select_ids_kernel(
+    float *__restrict__ logits, const float *__restrict__ g,
+    const uint16_t *__restrict__ pred, const uint16_t *__restrict__ succ,
+    const int *__restrict__ anchors, int *__restrict__ ids, int k) {
+  const int b = blockIdx.x;
+  const int t = threadIdx.x;
+  __shared__ float scores[256];
+  __shared__ int indices[256];
+  __shared__ int prev;
+  if (t == 0)
+    prev = anchors[b];
+  __syncthreads();
+
+  for (int r = b * k; r < (b + 1) * k; ++r) {
+    float *row = logits + (size_t)r * V;
     float best = -INFINITY;
     int id = V;
-    for (int c = 0; c < 16; c++) {
+    for (int c = 0; c < kTopK; ++c) {
       float a = -INFINITY;
       int ix = V;
-      for (int i = t; i < V; i += 256)
+      for (int i = t; i < V; i += 256) {
         if (row[i] > a) {
           a = row[i];
           ix = i;
         }
+      }
       scores[t] = a;
       indices[t] = ix;
       __syncthreads();
       for (int i = 128; i; i /= 2) {
-        if (t < i &&
-            (scores[t + i] > scores[t] ||
-             (scores[t + i] == scores[t] && indices[t + i] < indices[t]))) {
+        if (t < i && (scores[t + i] > scores[t] ||
+                      (scores[t + i] == scores[t] &&
+                       indices[t + i] < indices[t]))) {
           scores[t] = scores[t + i];
           indices[t] = indices[t + i];
         }
         __syncthreads();
       }
-      float top = scores[0];
+      const float top = scores[0];
       ix = indices[0];
       if (ix == V)
-        return;
-      float f =
-          bf(pred[prev * 256 + t]) * g[r * 256 + t] * bf(succ[ix * 256 + t]);
-      if (!t)
+        break;
+      const float pv = (prev >= 0 && prev < V)
+                           ? bf16_to_f32(pred[(size_t)prev * 256 + t])
+                           : 0.f;
+      const float sv = (ix >= 0 && ix < V)
+                           ? bf16_to_f32(succ[(size_t)ix * 256 + t])
+                           : 0.f;
+      const float f = pv * g[(size_t)r * 256 + t] * sv;
+      if (t == 0)
         row[ix] = -INFINITY;
       __syncthreads();
       scores[t] = f;
@@ -182,8 +477,8 @@ __global__ void select_ids(float *logits, const float *g, const uint16_t *pred,
           scores[t] += scores[t + i];
         __syncthreads();
       }
-      if (!t) {
-        float score = top + scores[0];
+      if (t == 0) {
+        const float score = top + scores[0];
         if (score > best || (score == best && ix < id)) {
           best = score;
           id = ix;
@@ -191,7 +486,7 @@ __global__ void select_ids(float *logits, const float *g, const uint16_t *pred,
       }
       __syncthreads();
     }
-    if (!t) {
+    if (t == 0) {
       prev = id;
       ids[r] = id;
     }
@@ -199,91 +494,239 @@ __global__ void select_ids(float *logits, const float *g, const uint16_t *pred,
   }
 }
 
-constexpr int stride = V + 12 * H + 16384;
-struct Work {
-  float *x, *z, *a, *dyn, *q, *k, *v, *att, *gate, *up, *logits, *scratch;
-  Work(float *p, int n)
-      : x(p), z(x + n * H), a(z + n * H), dyn(a + n * H), q(dyn + n * 4 * G),
-        k(q + n * Q), v(k + n * D), att(v + n * D), gate(att + n * Q),
-        up(gate + n * I), logits(up + n * I), scratch(logits + n * V) {}
-};
-int gemm(GdfMatrix w, const float *x, float *y, int rows, int m, int n, Work &t,
-         int fast, cudaStream_t st) {
+// ---------------------------------------------------------------------------
+// Commit gather (strided taps -> contiguous [n, 5H]) + ring clearing
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(256) gather_taps_kernel(
+    const float *__restrict__ taps, int n, int token_stride, int tap_stride,
+    float *__restrict__ dst) {
+  const long long total = (long long)n * 5ll * H;
+  for (long long idx = (long long)blockIdx.x * 256 + threadIdx.x; idx < total;
+       idx += (long long)gridDim.x * 256) {
+    const int row = (int)(idx / (5ll * H));
+    const int rem = (int)(idx - (long long)row * 5ll * H);
+    const int tap = rem / H;
+    const int i = rem - tap * H;
+    dst[idx] = taps[(size_t)row * (size_t)token_stride +
+                    (size_t)tap * (size_t)tap_stride + (size_t)i];
+  }
+}
+
+__global__ void __launch_bounds__(256) clear_ring_kernel(
+    float *__restrict__ keys, float *__restrict__ values, int slot, int cap,
+    int lo, int hi) {
+  const int span = hi - lo;
+  if (span <= 0)
+    return;
+  const int n_cells = span >= cap ? cap : span;
+  const long long total = (long long)n_cells * D;
+  for (long long idx = (long long)blockIdx.x * 256 + threadIdx.x; idx < total;
+       idx += (long long)gridDim.x * 256) {
+    const int c = (int)(idx / D);
+    const int d = (int)(idx - (long long)c * D);
+    const int cell = (span >= cap) ? c : ((lo + c) & (cap - 1));
+    const size_t off = ((size_t)slot * cap + cell) * D + d;
+    keys[off] = 0.f;
+    values[off] = 0.f;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Host launch helpers
+// ---------------------------------------------------------------------------
+
+int gemm(GdfMatrix w, const float *x, float *y, int rows, int out_dim,
+         int in_dim, Work &t, int fast, cudaStream_t st) {
   if (!w.data)
     return 1;
-  // Qwen's mixed-activation path cannot take fc or down's wide K.
-  if (fast && n <= 8192)
-    return barbatos_qwen4_nvfp4_dense_gemm_f32(w.data, w.scale, x, y, rows, m,
-                                               n, t.scratch, st);
-  linear<<<dim3(m / 8, rows), 256, 0, st>>>(w, nullptr, x, y, n, m);
-  return cudaGetLastError();
+  if (fast) {
+    const int rc = barbatos_qwen4_nvfp4_dense_gemm_f32(
+        w.data, w.scale, x, y, rows, out_dim, in_dim, t.scratch, st);
+    return rc;
+  }
+  nvfp4_linear_kernel<<<dim3((out_dim + 7) / 8, rows), 256, 0, st>>>(
+      w, x, y, rows, out_dim, in_dim);
+  return (int)cudaGetLastError();
 }
+
+int commit_impl(const GdfDescriptor *d, int n, const float *taps,
+                int token_stride, int tap_stride, const int *pairs, int slot,
+                int pos0, cudaStream_t st) {
+  Work t(d->workspace, n);
+  const float *src = taps;
+  if (token_stride != 5 * H || tap_stride != H) {
+    const long long total = (long long)n * 5ll * H;
+    const int blocks = (int)((total + 255) / 256);
+    gather_taps_kernel<<<blocks, 256, 0, st>>>(taps, n, token_stride,
+                                               tap_stride, t.logits);
+    src = t.logits;
+  }
+  int rc = gemm(d->fc, src, t.x, n, H, 5 * H, t, d->fast, st);
+  if (rc)
+    return rc;
+  norm_kernel<<<n, 256, 0, st>>>(t.x, d->hidden_norm, t.z, 0);
+  for (int l = 0; l < kLayers; ++l) {
+    const GdfLayer &L = d->layers[l];
+    rc = gemm(L.k, t.z, t.k, n, D, H, t, d->fast, st);
+    if (rc)
+      return rc;
+    rc = gemm(L.v, t.z, t.v, n, D, H, t, d->fast, st);
+    if (rc)
+      return rc;
+    commit_kv_kernel<<<dim3(kKVHeads, n), 64, 0, st>>>(
+        t.k, t.v, L.kn, pairs, slot, pos0, L.keys, L.values, d->ring_cap);
+  }
+  return (int)cudaGetLastError();
+}
+
 } // namespace
-#define PROJECT(W, X, Y, M, N)                                                 \
-  do {                                                                         \
-    int err = gemm(W, X, Y, rows, M, N, t, d->fast, st);                       \
-    if (err)                                                                   \
-      return err;                                                              \
-  } while (0)
-size_t barbatos_glimmer_df2_workspace_bytes(int b) {
-  return b > 0 && b <= 32 ? size_t(b) * 16 * stride * sizeof(float) : 0;
+
+extern "C" {
+
+size_t barbatos_glimmer_df2_workspace_bytes(int batch) {
+  if (batch < 1 || batch > 32)
+    return 0;
+  return (size_t)batch * (size_t)kBlock * (size_t)kStride * sizeof(float);
 }
-int barbatos_glimmer_df2_commit(const GdfDescriptor *d, int rows,
+
+int barbatos_glimmer_df2_commit(const GdfDescriptor *d, int n,
                                 const float *taps, const int *pairs,
                                 void *stream) {
-  if (!d || !taps || !pairs || !d->workspace || rows < 1 || rows > 512)
-    return 1;
-  auto st = (cudaStream_t)stream;
-  Work t(d->workspace, rows);
-  PROJECT(d->fc, taps, t.x, H, 5 * H);
-  norm<<<rows, 256, 0, st>>>(t.x, d->hidden_norm, t.z);
-  for (auto &l : d->layers) {
-    PROJECT(l.k, t.z, t.k, D, H);
-    PROJECT(l.v, t.z, t.v, D, H);
-    rope<<<dim3(8, rows), 64, 0, st>>>(t.k, l.kn, nullptr, pairs, l.keys, t.v,
-                                       l.values);
-  }
-  return cudaGetLastError();
+  return barbatos_glimmer_df2_commit_strided(d, n, taps, 5 * H, H, pairs,
+                                             stream);
 }
-int barbatos_glimmer_df2_forward(const GdfDescriptor *d, int b, int count,
+
+int barbatos_glimmer_df2_commit_strided(const GdfDescriptor *d, int n,
+                                        const float *taps, int token_stride,
+                                        int tap_stride, const int *pairs,
+                                        void *stream) {
+  if (!d || !taps || !pairs || !d->workspace || !d->fc.data ||
+      !d->hidden_norm || n < 1 || n > 512 || token_stride < H ||
+      tap_stride < H || d->ring_cap != kRingCap)
+    return 1;
+  return commit_impl(d, n, taps, token_stride, tap_stride, pairs, 0, 0,
+                     (cudaStream_t)stream);
+}
+
+int barbatos_glimmer_df2_commit_slot(const GdfDescriptor *d, int n,
+                                     const float *taps, int token_stride,
+                                     int tap_stride, int slot, int pos0,
+                                     void *stream) {
+  if (!d || !taps || !d->workspace || !d->fc.data || !d->hidden_norm ||
+      n < 1 || n > 512 || slot < 0 || pos0 < 0 || token_stride < H ||
+      tap_stride < H || d->ring_cap != kRingCap)
+    return 1;
+  return commit_impl(d, n, taps, token_stride, tap_stride, nullptr, slot, pos0,
+                     (cudaStream_t)stream);
+}
+
+int barbatos_glimmer_df2_forward(const GdfDescriptor *d, int b, int k,
                                  void *stream) {
-  if (!d || !d->workspace || !d->anchors || !d->positions || !d->ids || b < 1 ||
-      b > 32 || count < 1 || count > 15)
+  if (!d || !d->workspace || !d->anchors || !d->positions || !d->ids ||
+      !d->embedding.data || !d->head.data || !d->hidden_norm || !d->norm ||
+      !d->selector || !d->pred || !d->succ || b < 1 || b > 32 || k < 1 ||
+      k > 15 || d->ring_cap != kRingCap)
     return 1;
-  auto st = (cudaStream_t)stream;
-  int rows = 16 * b;
+  const auto st = (cudaStream_t)stream;
+  const int rows = kBlock * b;
+  const int out_rows = b * k;
   Work t(d->workspace, rows);
-  embed<<<rows, 256, 0, st>>>(d->embedding, d->anchors, t.x);
-  for (auto &l : d->layers)
-    for (int side = 0; side < 2; side++) {
-      norm<<<rows, 256, 0, st>>>(t.x, side ? l.post_norm : l.input_norm, t.z);
-      linear<<<dim3(G / 2, rows), 256, 0, st>>>({}, l.projection[side], t.z,
-                                                t.dyn, H, 4 * G);
-      conv<<<rows, 256, 0, st>>>(t.z, t.dyn, l.base[side], t.a, 0);
+
+  embed_kernel<<<rows, 256, 0, st>>>(d->embedding, d->anchors, t.x);
+
+  for (int l = 0; l < kLayers; ++l) {
+    const GdfLayer &L = d->layers[l];
+    for (int side = 0; side < 2; ++side) {
+      norm_kernel<<<rows, 256, 0, st>>>(t.x, side ? L.post_norm : L.input_norm,
+                                        t.z, 0);
+      bf16_linear_kernel<<<dim3((4 * G) / 8, rows), 256, 0, st>>>(
+          L.projection[side], t.z, t.dyn, rows, 4 * G, H);
+      conv_kernel<<<rows, 256, 0, st>>>(t.z, t.dyn, L.base[side], t.a, 0,
+                                        rows);
       if (!side) {
-        PROJECT(l.q, t.a, t.q, Q, H);
-        PROJECT(l.k, t.a, t.k, D, H);
-        PROJECT(l.v, t.a, t.v, D, H);
-        rope<<<dim3(32, rows), 64, 0, st>>>(t.q, l.qn, d->positions, nullptr,
-                                            nullptr, nullptr, nullptr);
-        rope<<<dim3(8, rows), 64, 0, st>>>(t.k, l.kn, d->positions, nullptr,
-                                           nullptr, nullptr, nullptr);
-        attention<<<dim3(32, rows), 32, 0, st>>>(t.q, t.k, t.v, l.keys,
-                                                 l.values, d->positions, t.att);
-        PROJECT(l.o, t.att, t.z, H, Q);
+        int rc = gemm(L.q, t.a, t.q, rows, Q, H, t, d->fast, st);
+        if (rc)
+          return rc;
+        rc = gemm(L.k, t.a, t.k, rows, D, H, t, d->fast, st);
+        if (rc)
+          return rc;
+        rc = gemm(L.v, t.a, t.v, rows, D, H, t, d->fast, st);
+        if (rc)
+          return rc;
+        qk_norm_rope_kernel<<<dim3(32, rows), 64, 0, st>>>(t.q, L.qn,
+                                                           d->positions, 32);
+        qk_norm_rope_kernel<<<dim3(kKVHeads, rows), 64, 0, st>>>(
+            t.k, L.kn, d->positions, kKVHeads);
+        const int cap = d->ring_cap;
+        if (b <= 2) {
+          attn_kernel<2><<<dim3(kKVHeads, 8, b), 256, 0, st>>>(
+              t.q, t.k, t.v, L.keys, L.values, d->positions, d->slot_ids,
+              t.att, cap);
+        } else if (b <= 8) {
+          attn_kernel<4><<<dim3(kKVHeads, 4, b), 256, 0, st>>>(
+              t.q, t.k, t.v, L.keys, L.values, d->positions, d->slot_ids,
+              t.att, cap);
+        } else {
+          attn_kernel<8><<<dim3(kKVHeads, 2, b), 256, 0, st>>>(
+              t.q, t.k, t.v, L.keys, L.values, d->positions, d->slot_ids,
+              t.att, cap);
+        }
+        rc = (int)cudaGetLastError();
+        if (rc)
+          return rc;
+        rc = gemm(L.o, t.att, t.z, rows, H, Q, t, d->fast, st);
+        if (rc)
+          return rc;
       } else {
-        PROJECT(l.gate, t.a, t.gate, I, H);
-        PROJECT(l.up, t.a, t.up, I, H);
-        silu<<<rows * I / 256, 256, 0, st>>>(t.gate, t.up);
-        PROJECT(l.down, t.gate, t.z, H, I);
+        int rc = gemm(L.gate, t.a, t.gate, rows, I, H, t, d->fast, st);
+        if (rc)
+          return rc;
+        rc = gemm(L.up, t.a, t.up, rows, I, H, t, d->fast, st);
+        if (rc)
+          return rc;
+        silu_mul_kernel<<<rows * I / 256, 256, 0, st>>>(t.gate, t.up);
+        rc = gemm(L.down, t.gate, t.z, rows, H, I, t, d->fast, st);
+        if (rc)
+          return rc;
       }
-      conv<<<rows, 256, 0, st>>>(t.z, t.dyn, l.base[side], t.x, 1);
+      conv_kernel<<<rows, 256, 0, st>>>(t.z, t.dyn, L.base[side], t.x, 1,
+                                        rows);
     }
-  rows = b * count;
-  norm<<<rows, 256, 0, st>>>(t.x, d->norm, t.z, count);
-  PROJECT(d->head, t.z, t.logits, V, H);
-  linear<<<dim3(32, rows), 256, 0, st>>>({}, d->selector, t.z, t.a, H, 256);
-  select_ids<<<b, 256, 0, st>>>(t.logits, t.a, d->pred, d->succ, d->anchors,
-                                d->ids, count);
-  return cudaGetLastError();
+  }
+
+  norm_kernel<<<out_rows, 256, 0, st>>>(t.x, d->norm, t.z, k);
+  int rc = gemm(d->head, t.z, t.logits, out_rows, V, H, t, d->fast, st);
+  if (rc)
+    return rc;
+  bf16_linear_kernel<<<dim3(kRank / 8, out_rows), 256, 0, st>>>(
+      d->selector, t.z, t.a, out_rows, kRank, H);
+  select_ids_kernel<<<b, 256, 0, st>>>(t.logits, t.a, d->pred, d->succ,
+                                       d->anchors, d->ids, k);
+  return (int)cudaGetLastError();
 }
+
+int barbatos_glimmer_df2_clear_cells(const GdfDescriptor *d, int slot,
+                                     int lo_pos, int hi_pos, void *stream) {
+  if (!d || slot < 0 || !d->workspace || d->ring_cap != kRingCap ||
+      hi_pos <= lo_pos)
+    return 0;
+  const auto st = (cudaStream_t)stream;
+  for (int l = 0; l < kLayers; ++l) {
+    const GdfLayer &L = d->layers[l];
+    if (!L.keys || !L.values)
+      continue;
+    const long long span = (long long)hi_pos - (long long)lo_pos;
+    const int n_cells =
+        span >= d->ring_cap ? d->ring_cap : (int)(span > 0 ? span : 0);
+    if (n_cells <= 0)
+      continue;
+    const long long total = (long long)n_cells * D;
+    const int blocks = (int)((total + 255) / 256);
+    clear_ring_kernel<<<blocks, 256, 0, st>>>(L.keys, L.values, slot,
+                                              d->ring_cap, lo_pos, hi_pos);
+  }
+  return (int)cudaGetLastError();
+}
+
+} // extern "C"

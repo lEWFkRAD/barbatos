@@ -36,10 +36,16 @@
 
 #![allow(dead_code)]
 
-use anyhow::{anyhow, bail, Result};
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream};
 use barbatos_loader::BasaltContainer;
 
+use super::dflash2::{
+    adaptive_draft_k, verify_drafts_greedy, GlimmerDflash2Runtime, DF2_MAX_BATCH,
+    DF2_MAX_DRAFT_K, DF2_PACK_PATH,
+};
 use super::forward::{
     forward_batch, forward_batch_with_graph_cache, ForwardBatch, GlimmerSampleMode,
 };
@@ -47,7 +53,7 @@ use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
 use super::kv_pool::{GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu};
 use super::scratch::{
     prefill_chunk_from_env, read_pinned_i32, GlimmerSampleParamsGpu, GlimmerScratch,
-    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_MAX_SLOTS_LIMIT,
+    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS,
 };
 use super::weights::{GlimmerGeometry, GlimmerWeights, GlimmerWeightsConfig};
 
@@ -57,6 +63,56 @@ const SAMPLE_PARAM_BYTES: usize = std::mem::size_of::<GlimmerSampleParamsGpu>();
 pub const GLIMMER_DEFAULT_MAX_NEW_TOKENS: usize = 1024;
 /// Minimum shared prefix (tokens) worth copying KV for.
 pub const GLIMMER_MIN_PREFIX_REUSE: usize = 16;
+
+/// Hard upper bound on executor slots (matches `glimmer_server::GLIMMER_MAX_SLOTS`).
+pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 256;
+/// Env var selecting the DFlash-2 sidecar pack (`off`/empty disables).
+pub const GLIMMER_DFLASH2_ENV: &str = "BARBATOS_GLIMMER_DFLASH2";
+/// Env override for the maximum speculative draft length (`1..=15`).
+pub const GLIMMER_DFLASH2_K_ENV: &str = "BARBATOS_GLIMMER_DFLASH2_K";
+/// Env override for the maximum speculative decode batch (`1..=32`).
+pub const GLIMMER_DFLASH2_MAX_B_ENV: &str = "BARBATOS_GLIMMER_DFLASH2_MAX_B";
+/// Default maximum speculative draft length.
+pub const GLIMMER_DFLASH2_DEFAULT_K: usize = 8;
+/// Default maximum speculative batch size.
+pub const GLIMMER_DFLASH2_DEFAULT_MAX_B: usize = 16;
+
+/// Resolve `BARBATOS_GLIMMER_DFLASH2` to an optional sidecar pack path.
+pub fn dflash2_path_from_env() -> Option<PathBuf> {
+    let raw = std::env::var(GLIMMER_DFLASH2_ENV).ok()?;
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" | "no" | "none" => None,
+        "1" | "true" | "on" | "yes" | "auto" => Some(PathBuf::from(DF2_PACK_PATH)),
+        _ => Some(PathBuf::from(trimmed)),
+    }
+}
+
+fn env_usize_clamped(name: &str, default: usize, lo: usize, hi: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(lo, hi))
+        .unwrap_or(default)
+}
+
+pub fn dflash2_max_k_from_env() -> usize {
+    env_usize_clamped(
+        GLIMMER_DFLASH2_K_ENV,
+        GLIMMER_DFLASH2_DEFAULT_K,
+        1,
+        DF2_MAX_DRAFT_K,
+    )
+}
+
+pub fn dflash2_max_b_from_env() -> usize {
+    env_usize_clamped(
+        GLIMMER_DFLASH2_MAX_B_ENV,
+        GLIMMER_DFLASH2_DEFAULT_MAX_B,
+        1,
+        DF2_MAX_BATCH,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Sampling
@@ -692,6 +748,189 @@ pub fn commit_step(
 }
 
 // ---------------------------------------------------------------------------
+// DFlash-2 speculative step planning
+// ---------------------------------------------------------------------------
+
+/// A validated speculative decode plan over `slots` (all `Decode`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dflash2SpecPlan {
+    pub slots: Vec<usize>,
+    pub draft_k: usize,
+    /// Total verification rows `slots.len() * (draft_k + 1)`.
+    pub rows: usize,
+    pub anchor_tokens: Vec<i32>,
+    pub positions: Vec<i32>,
+}
+
+/// Pure eligibility + plan builder for the DFlash-2 speculative fast path.
+///
+/// Returns `Some(plan)` only when *every* active slot is decoding greedily at
+/// `pos >= 1`, its committed drafter length equals `pos`, it has at least two
+/// tokens of budget left, the whole verify batch fits `max_rows` (and every
+/// verify row is sampled, so callers should pass `min(scratch.max_rows,
+/// scratch.max_slots)`), and `adaptive_draft_k` yields `k >= 1`.
+///
+/// `committed_lens` is indexed by slot id (`df2.committed_len(slot)`).
+pub fn can_speculate_batch(
+    dflash2_loaded: bool,
+    slots: &[GlimmerSlotRuntime],
+    committed_lens: &[usize],
+    max_ctx: usize,
+    max_rows: usize,
+    max_b: usize,
+    max_k: usize,
+    accept_rate: f64,
+) -> Option<Dflash2SpecPlan> {
+    if !dflash2_loaded
+        || slots.is_empty()
+        || max_ctx == 0
+        || max_rows == 0
+        || max_b == 0
+        || max_k == 0
+    {
+        return None;
+    }
+    let max_b = max_b.min(DF2_MAX_BATCH);
+    let max_k = max_k.min(DF2_MAX_DRAFT_K);
+
+    let mut decode: Vec<&GlimmerSlotRuntime> = Vec::new();
+    for s in slots {
+        match s.state {
+            GlimmerSlotState::Prefill => return None,
+            GlimmerSlotState::Decode => decode.push(s),
+            GlimmerSlotState::Free | GlimmerSlotState::Finished => {}
+        }
+    }
+    let n = decode.len();
+    if n == 0 || n > max_b {
+        return None;
+    }
+
+    let mut min_remaining = usize::MAX;
+    for s in &decode {
+        // Greedy: temperature <= 0 / non-finite, or top_k == 1.
+        if !(s.sampling.is_greedy() || s.sampling.top_k == 1) {
+            return None;
+        }
+        if s.pos < 1 {
+            return None;
+        }
+        let pos = s.pos as usize;
+        let committed = committed_lens.get(s.slot_id).copied()?;
+        if committed != pos {
+            return None;
+        }
+        let remaining = s.max_new_tokens.saturating_sub(s.generated.len());
+        if remaining < 2 {
+            return None;
+        }
+        min_remaining = min_remaining.min(remaining);
+    }
+
+    let draft_k = adaptive_draft_k(n, accept_rate)
+        .min(max_k)
+        .min(min_remaining - 1);
+    if draft_k == 0 {
+        return None;
+    }
+    // Every verify row must terminate inside max_ctx.
+    for s in &decode {
+        let end = s.pos as i64 + draft_k as i64 + 1;
+        if end >= max_ctx as i64 {
+            return None;
+        }
+    }
+    let rows = n * (draft_k + 1);
+    if rows > max_rows {
+        return None;
+    }
+
+    Some(Dflash2SpecPlan {
+        slots: decode.iter().map(|s| s.slot_id).collect(),
+        draft_k,
+        rows,
+        anchor_tokens: decode.iter().map(|s| s.next_token).collect(),
+        positions: decode.iter().map(|s| s.pos).collect(),
+    })
+}
+
+/// Result of applying one slot's greedy verification within a speculative batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dflash2SpecVerdict {
+    /// Tokens actually emitted (truncated at the first stop token).
+    pub emitted: Vec<i32>,
+    /// Number of proposed drafts that matched the target argmax.
+    pub n_accepted: usize,
+    /// Number of valid tap/KV rows `0..n_commit` produced by this slot.
+    pub n_commit: usize,
+    /// New slot position (`pos_i + n_commit`); equals the drafter's committed length.
+    pub new_pos: i32,
+    pub finished: bool,
+    pub stop_reason: Option<GlimmerStopReason>,
+}
+
+/// Apply a slot's greedy speculative verification, truncating at the first
+/// stop token (`<|eot|>` / extra stop / `max_new_tokens` / context limit).
+///
+/// Position invariant: with `n_accepted` accepted drafts, rows
+/// `0..=n_accepted` (i.e. `n_accepted + 1` rows, starting with the anchor row)
+/// wrote valid target KV/taps at positions `pos_i..=pos_i + n_accepted`, and
+/// the emitted bonus/correction token becomes the next step's `next_token`
+/// fed at `new_pos = pos_i + n_accepted + 1`. On an early stop at emitted
+/// index `m`, only rows `0..=m` are committed and `new_pos = pos_i + m + 1`.
+pub fn apply_speculative_verdict(
+    slot: &mut GlimmerSlotRuntime,
+    pos_i: i32,
+    draft_tokens: &[i32],
+    verify_argmax: &[i32],
+    stop: &GlimmerStopConfig,
+    max_ctx: usize,
+) -> Result<Dflash2SpecVerdict> {
+    let (emitted, n_accepted) = verify_drafts_greedy(draft_tokens, verify_argmax);
+    if emitted.is_empty() {
+        bail!(
+            "glimmer dflash2 speculative verify: malformed drafts/argmax for slot {}",
+            slot.slot_id
+        );
+    }
+    let mut kept = 0usize;
+    let mut stop_reason: Option<GlimmerStopReason> = None;
+    for (m, &tok) in emitted.iter().enumerate() {
+        slot.generated.push(tok);
+        slot.next_token = tok;
+        let next_pos = pos_i + m as i32 + 1;
+        let gen_len = slot.generated.len();
+        let mut reason = stop_reason_for(tok, stop, gen_len, slot.max_new_tokens);
+        if reason.is_none() && next_pos >= 0 && next_pos as usize >= max_ctx {
+            reason = Some(GlimmerStopReason::ContextLimit);
+        }
+        kept = m + 1;
+        if let Some(r) = reason {
+            stop_reason = Some(r);
+            break;
+        }
+    }
+    let emitted = emitted[..kept].to_vec();
+    let new_pos = pos_i + kept as i32;
+    slot.pos = new_pos;
+    if let Some(r) = stop_reason {
+        slot.state = GlimmerSlotState::Finished;
+        slot.stop_reason = Some(r);
+    } else {
+        slot.state = GlimmerSlotState::Decode;
+        slot.stop_reason = None;
+    }
+    Ok(Dflash2SpecVerdict {
+        emitted,
+        n_accepted,
+        n_commit: kept,
+        new_pos,
+        finished: stop_reason.is_some(),
+        stop_reason,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Slot pool
 // ---------------------------------------------------------------------------
 
@@ -911,6 +1150,11 @@ pub struct GlimmerExecutorConfig {
     /// Reuse KV prefix from a finished/decode slot on admit.
     pub reuse_prefix: bool,
     pub max_new_tokens_default: usize,
+    /// Optional DFlash-2 sidecar pack; `None` falls back to
+    /// `BARBATOS_GLIMMER_DFLASH2` at [`GlimmerExecutor::new`].
+    pub dflash2_path: Option<PathBuf>,
+    /// Maximum speculative draft length (`1..=15`, default 8).
+    pub dflash2_max_k: usize,
 }
 
 impl Default for GlimmerExecutorConfig {
@@ -927,6 +1171,8 @@ impl Default for GlimmerExecutorConfig {
             capture_taps: false,
             reuse_prefix: true,
             max_new_tokens_default: GLIMMER_DEFAULT_MAX_NEW_TOKENS,
+            dflash2_path: None,
+            dflash2_max_k: dflash2_max_k_from_env(),
         }
     }
 }
@@ -943,9 +1189,9 @@ impl GlimmerExecutorConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.max_slots == 0 || self.max_slots > GLIMMER_MAX_SLOTS_LIMIT {
+        if self.max_slots == 0 || self.max_slots > GLIMMER_EXECUTOR_MAX_SLOTS {
             bail!(
-                "GlimmerExecutorConfig: max_slots {} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}",
+                "GlimmerExecutorConfig: max_slots {} out of 1..={GLIMMER_EXECUTOR_MAX_SLOTS}",
                 self.max_slots
             );
         }
@@ -1013,15 +1259,42 @@ pub struct GlimmerExecutor {
     pub stop: GlimmerStopConfig,
     pub stream: CudaStream,
     pub steps: u64,
+    /// Optional DFlash-2 speculative drafter (`None` = plain decode).
+    pub dflash2: Option<GlimmerDflash2Runtime>,
+    /// Hard cap on speculative decode batch size (`1..=32`).
+    pub dflash2_max_b: usize,
+    /// Total draft tokens proposed by speculative steps.
+    pub dflash2_proposed: u64,
+    /// Total draft tokens accepted by greedy verification.
+    pub dflash2_accepted: u64,
+    /// Number of speculative decode steps executed.
+    pub dflash2_steps: u64,
 }
 
 impl GlimmerExecutor {
     /// Load weights, allocate the KV pool + scratch and size the slot pool.
+    ///
+    /// When `config.dflash2_path` is `None`, `BARBATOS_GLIMMER_DFLASH2` is
+    /// consulted. Binding a DFlash-2 sidecar forces `capture_taps = true`,
+    /// allocates the tap buffer, disables KV prefix reuse on admit, and loads
+    /// the 81-tensor drafter pack bound to the target embedding / LM head.
     pub fn new(
         pack: &BasaltContainer,
-        config: GlimmerExecutorConfig,
+        mut config: GlimmerExecutorConfig,
         stream: CudaStream,
     ) -> Result<Self> {
+        let resolved_dflash2_path = config
+            .dflash2_path
+            .clone()
+            .or_else(dflash2_path_from_env);
+        config.dflash2_path = resolved_dflash2_path.clone();
+        config.dflash2_max_k = config
+            .dflash2_max_k
+            .clamp(1, DF2_MAX_DRAFT_K);
+        let dflash2_max_b = dflash2_max_b_from_env();
+        if resolved_dflash2_path.is_some() {
+            config.capture_taps = true;
+        }
         config.validate()?;
         let geom = super::weights::glimmer_geometry_from_pack(pack)?;
         let wcfg = GlimmerWeightsConfig {
@@ -1045,6 +1318,15 @@ impl GlimmerExecutor {
         if config.capture_taps {
             scratch.ensure_taps()?;
         }
+        let dflash2 = match resolved_dflash2_path.as_ref() {
+            Some(path) => Some(
+                GlimmerDflash2Runtime::load(path, &weights, config.max_slots, &stream)
+                    .with_context(|| {
+                        format!("loading glimmer dflash2 pack {}", path.display())
+                    })?,
+            ),
+            None => None,
+        };
         let stop = GlimmerStopConfig::from_geometry(&geom);
         let pool = GlimmerSlotPool::new(config.max_slots, config.max_ctx);
         Ok(Self {
@@ -1057,6 +1339,11 @@ impl GlimmerExecutor {
             stop,
             stream,
             steps: 0,
+            dflash2,
+            dflash2_max_b,
+            dflash2_proposed: 0,
+            dflash2_accepted: 0,
+            dflash2_steps: 0,
         })
     }
 
@@ -1066,6 +1353,39 @@ impl GlimmerExecutor {
 
     pub fn pool_stats(&self) -> GlimmerPoolStats {
         self.pool.stats()
+    }
+
+    /// True when a DFlash-2 drafter sidecar is loaded and speculative decode is available.
+    #[inline]
+    pub fn dflash2_loaded(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Overall greedy acceptance rate (`accepted / proposed`), 0.0 before any drafts.
+    #[inline]
+    pub fn dflash2_accept_rate(&self) -> f64 {
+        if self.dflash2_proposed == 0 {
+            0.0
+        } else {
+            self.dflash2_accepted as f64 / self.dflash2_proposed as f64
+        }
+    }
+
+    /// Telemetry triple `(steps, accepted_drafts, proposed_drafts)`.
+    #[inline]
+    pub fn dflash2_stats(&self) -> (u64, u64, u64) {
+        (self.dflash2_steps, self.dflash2_accepted, self.dflash2_proposed)
+    }
+
+    /// Rolling acceptance rate fed to [`adaptive_draft_k`]: optimistic `1.0`
+    /// before any proposals, clamped to `0.25..=1.0` so backoff never disables
+    /// speculation permanently.
+    fn dflash2_rolling_accept_rate(&self) -> f64 {
+        if self.dflash2_proposed == 0 {
+            1.0
+        } else {
+            (self.dflash2_accepted as f64 / self.dflash2_proposed as f64).clamp(0.25, 1.0)
+        }
     }
 
     /// Drop every captured graph (call after resizing pools or re-fusing).
@@ -1087,7 +1407,13 @@ impl GlimmerExecutor {
             )
         })?;
         let mut start_pos = 0usize;
-        if self.config.reuse_prefix && prompt.len() > GLIMMER_MIN_PREFIX_REUSE + 1 {
+        // With a DFlash-2 drafter bound, a copied prefix would desync the
+        // drafter's context ring from target KV, so prefix reuse is disabled
+        // and the slot always starts a fresh prefill from position 0.
+        if self.dflash2.is_none()
+            && self.config.reuse_prefix
+            && prompt.len() > GLIMMER_MIN_PREFIX_REUSE + 1
+        {
             if let Some(m) =
                 self.pool
                     .find_prefix_match(prompt, Some(slot), GLIMMER_MIN_PREFIX_REUSE)
@@ -1102,16 +1428,59 @@ impl GlimmerExecutor {
         }
         self.pool
             .admit_at(slot, prompt, sampling, max_new_tokens, start_pos)?;
+        if let Some(df2) = self.dflash2.as_mut() {
+            df2.clear_slot_ring(slot, &self.stream)?;
+        }
         Ok(slot)
     }
 
     /// Release a slot's session state.
     pub fn release(&mut self, slot: usize) {
         self.pool.release(slot);
+        if let Some(df2) = self.dflash2.as_mut() {
+            let _ = df2.reset_slot(slot);
+        }
     }
 
     /// Run one continuous-batching step.
+    ///
+    /// With a DFlash-2 drafter loaded and every active slot decoding greedily
+    /// at a committed position, runs one batched speculative verify step
+    /// (draft `k`, verify `n * (k + 1)` rows in one forward pass). Otherwise
+    /// runs the regular continuous-batching step and commits any captured taps
+    /// so the drafter ring stays exactly at each slot's `pos`.
     pub fn step(&mut self) -> Result<GlimmerStepOutput> {
+        if self.dflash2.is_some() {
+            let committed_lens: Vec<usize> = (0..self.config.max_slots)
+                .map(|s| {
+                    self.dflash2
+                        .as_ref()
+                        .map(|d| d.committed_len(s))
+                        .unwrap_or(0)
+                })
+                .collect();
+            // Every verify row is sampled, so both the flat-row and sample-row
+            // capacities bound the verification batch.
+            let max_rows_budget = self.scratch.max_rows.min(self.scratch.max_slots);
+            let rate = self.dflash2_rolling_accept_rate();
+            if let Some(plan) = can_speculate_batch(
+                true,
+                &self.pool.slots,
+                &committed_lens,
+                self.config.max_ctx,
+                max_rows_budget,
+                self.dflash2_max_b,
+                self.config.dflash2_max_k,
+                rate,
+            ) {
+                return self.step_speculative(&plan);
+            }
+        }
+        self.step_normal()
+    }
+
+    /// Regular (non-speculative) continuous-batching step.
+    fn step_normal(&mut self) -> Result<GlimmerStepOutput> {
         let max_rows = self.config.scratch_rows();
         let batch = self
             .pool
@@ -1214,6 +1583,9 @@ impl GlimmerExecutor {
             )?;
         }
 
+        // ---- Commit DFlash-2 taps for every slot segment in this batch ----
+        self.commit_dflash2_taps_for_batch(&batch)?;
+
         // ---- Download sampled ids ----
         let sampled = if n_sample > 0 {
             {
@@ -1250,6 +1622,284 @@ impl GlimmerExecutor {
             rows,
             n_sample,
             sampled_ids: sampled,
+            outputs,
+        })
+    }
+
+    /// Commit the captured `scratch.tap_out` rows for every slot segment of a
+    /// normal forward batch into the drafter's context ring.
+    ///
+    /// Segment rows are contiguous in the flat batch with absolute positions
+    /// `row0.pos + j`, so `commit_taps_tap_major(slot, pos_start, n, tap_out,
+    /// scratch.max_rows, row0)` advances `df2.slot_committed_len(slot)` by `n`
+    /// to exactly `slot_rt.pos` after [`commit_step`].
+    fn commit_dflash2_taps_for_batch(&mut self, batch: &GlimmerStepBatch) -> Result<()> {
+        if self.dflash2.is_none() || self.scratch.tap_out.is_none() {
+            return Ok(());
+        }
+        let tap_stride = self.scratch.max_rows;
+        let mut i = 0usize;
+        while i < batch.rows.len() {
+            let slot = batch.rows[i].slot;
+            let mut j = i + 1;
+            while j < batch.rows.len() && batch.rows[j].slot == slot {
+                j += 1;
+            }
+            let n_tokens = j - i;
+            let pos_start = batch.rows[i].pos as usize;
+            if let Some(df2) = self.dflash2.as_mut() {
+                let committed = df2.committed_len(slot);
+                let effective_pos = if committed == pos_start {
+                    Some(pos_start)
+                } else if committed > pos_start {
+                    // Stale extra rows from an abandoned speculative step:
+                    // roll back logically to the scheduler's position.
+                    df2.rollback_slot(slot, pos_start)?;
+                    Some(pos_start)
+                } else {
+                    // Drafter lost this slot's context (e.g. failed commit);
+                    // skip rather than poison the target step.
+                    tracing::warn!(
+                        slot,
+                        committed,
+                        pos_start,
+                        "glimmer dflash2 tap commit skipped: committed length behind slot position"
+                    );
+                    None
+                };
+                if let (Some(pos0), Some(tap_out)) = (effective_pos, self.scratch.tap_out.as_ref()) {
+                    df2.commit_taps_tap_major(
+                        slot,
+                        pos0,
+                        n_tokens,
+                        tap_out,
+                        tap_stride,
+                        i,
+                        &self.stream,
+                    )?;
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Batched speculative verify step for a validated [`Dflash2SpecPlan`].
+    fn step_speculative(&mut self, plan: &Dflash2SpecPlan) -> Result<GlimmerStepOutput> {
+        if plan.slots.is_empty()
+            || plan.draft_k == 0
+            || plan.draft_k > DF2_MAX_DRAFT_K
+            || plan.rows != plan.slots.len() * (plan.draft_k + 1)
+        {
+            bail!("glimmer dflash2 step_speculative: malformed plan");
+        }
+        let k = plan.draft_k;
+        let row_stride = k + 1;
+        let n_slots = plan.slots.len();
+        let total_rows = plan.rows;
+
+        // 1. Draft `k` tokens per slot from the DFlash-2 block forward.
+        let proposals = {
+            let df2 = self
+                .dflash2
+                .as_mut()
+                .ok_or_else(|| anyhow!("glimmer dflash2 step_speculative: drafter not loaded"))?;
+            let proposals = df2.propose_batch(
+                &plan.slots,
+                &plan.anchor_tokens,
+                &plan.positions,
+                k,
+                &self.weights,
+                &self.stream,
+            )?;
+            if proposals.len() != n_slots || proposals.iter().any(|p| p.len() != k) {
+                bail!(
+                    "glimmer dflash2 propose_batch: malformed proposals ({} lanes, expected {n_slots} x {k})",
+                    proposals.len()
+                );
+            }
+            proposals
+        };
+
+        // 2. Build the flat verification batch: per slot row 0 is the anchor,
+        //    rows 1..=k are the proposed drafts at consecutive positions.
+        let mut slot_ids = Vec::with_capacity(total_rows);
+        let mut positions = Vec::with_capacity(total_rows);
+        let mut tokens = Vec::with_capacity(total_rows);
+        for (i, &slot) in plan.slots.iter().enumerate() {
+            let pos = plan.positions[i];
+            slot_ids.push(slot as i32);
+            positions.push(pos);
+            tokens.push(plan.anchor_tokens[i]);
+            for (j, &tok) in proposals[i].iter().enumerate() {
+                slot_ids.push(slot as i32);
+                positions.push(pos + 1 + j as i32);
+                tokens.push(tok);
+            }
+        }
+        self.scratch
+            .validate_batch(total_rows, total_rows)?;
+        upload_i32_meta(
+            &mut self.scratch.tokens_dev,
+            &mut self.scratch.tokens_pinned,
+            &tokens,
+            &self.stream,
+        )?;
+        upload_i32_meta(
+            &mut self.scratch.slot_ids_dev,
+            &mut self.scratch.slot_ids_pinned,
+            &slot_ids,
+            &self.stream,
+        )?;
+        upload_i32_meta(
+            &mut self.scratch.positions_dev,
+            &mut self.scratch.positions_pinned,
+            &positions,
+            &self.stream,
+        )?;
+
+        // 3. One greedy forward pass over all verify rows (all rows sampled).
+        let fwd_batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            sample_rows: None,
+        };
+        if self.config.cuda_graphs {
+            forward_batch_with_graph_cache(
+                &self.weights,
+                &self.kv_pool,
+                &mut self.scratch,
+                &fwd_batch,
+                GlimmerSampleMode::Greedy,
+                &mut self.graph_cache,
+                &self.stream,
+            )?;
+        } else {
+            forward_batch(
+                &self.weights,
+                &self.kv_pool,
+                &mut self.scratch,
+                &fwd_batch,
+                GlimmerSampleMode::Greedy,
+                &self.stream,
+            )?;
+        }
+
+        // 4. Download every verify row's greedy argmax.
+        let verify_argmax = {
+            let bytes = total_rows * 4;
+            {
+                let pinned = &mut self.scratch.sampled_ids_pinned;
+                let dst = &mut pinned.as_mut_slice()[..bytes];
+                let dev = &self.scratch.sampled_ids_dev;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2h_async(
+                        dst.as_mut_ptr() as *mut std::ffi::c_void,
+                        dev.as_ptr() as *const std::ffi::c_void,
+                        bytes,
+                        self.stream.raw(),
+                    )
+                })?;
+            }
+            self.stream.sync()?;
+            read_pinned_i32(&self.scratch.sampled_ids_pinned, total_rows)?
+        };
+
+        // 5. Verify each slot, applying stop truncation and computing exactly
+        //    how many tap/KV rows stay valid.
+        let mut outputs: Vec<GlimmerSlotOutput> = Vec::new();
+        let mut commits: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(n_slots);
+        let mut accepted_total = 0u64;
+        let max_ctx = self.config.max_ctx;
+        for (i, &slot) in plan.slots.iter().enumerate() {
+            let base = i * row_stride;
+            let window = &verify_argmax[base..base + row_stride];
+            let pos_i = plan.positions[i];
+            let verdict = {
+                let s = self
+                    .pool
+                    .slots
+                    .get_mut(slot)
+                    .ok_or_else(|| anyhow!("glimmer dflash2 speculative: slot {slot} out of range"))?;
+                if s.state != GlimmerSlotState::Decode || s.pos != pos_i {
+                    bail!(
+                        "glimmer dflash2 speculative: slot {slot} state/pos changed (state={:?}, pos={}, expected {pos_i})",
+                        s.state,
+                        s.pos
+                    );
+                }
+                apply_speculative_verdict(
+                    s,
+                    pos_i,
+                    &proposals[i],
+                    window,
+                    &self.stop,
+                    max_ctx,
+                )?
+            };
+            accepted_total += verdict.n_accepted as u64;
+            for (m, &tok) in verdict.emitted.iter().enumerate() {
+                let is_last = m + 1 == verdict.emitted.len();
+                let finished = is_last && verdict.finished;
+                outputs.push(GlimmerSlotOutput {
+                    slot,
+                    token: tok,
+                    pos: pos_i + m as i32,
+                    finished,
+                    stop_reason: if finished { verdict.stop_reason } else { None },
+                });
+            }
+            commits.push((slot, pos_i as usize, verdict.n_commit, base));
+        }
+
+        // 6. Commit the valid tap rows `0..n_commit` for each slot so the
+        //    drafter's committed length equals the target slot's new `pos`.
+        let tap_stride = self.scratch.max_rows;
+        if let Some(tap_out) = self.scratch.tap_out.as_ref() {
+            let df2 = self
+                .dflash2
+                .as_mut()
+                .ok_or_else(|| anyhow!("glimmer dflash2 speculative: drafter not loaded"))?;
+            for (slot, pos_start, n_commit, row0) in commits {
+                if n_commit == 0 {
+                    continue;
+                }
+                let committed = df2.committed_len(slot);
+                if committed != pos_start {
+                    if committed > pos_start {
+                        df2.rollback_slot(slot, pos_start)?;
+                    } else {
+                        tracing::warn!(
+                            slot,
+                            committed,
+                            pos_start,
+                            "glimmer dflash2 speculative tap commit skipped: committed length behind slot position"
+                        );
+                        continue;
+                    }
+                }
+                df2.commit_taps_tap_major(
+                    slot,
+                    pos_start,
+                    n_commit,
+                    tap_out,
+                    tap_stride,
+                    row0,
+                    &self.stream,
+                )?;
+            }
+        }
+
+        // 7. Telemetry + step counter.
+        self.dflash2_proposed += (n_slots * k) as u64;
+        self.dflash2_accepted += accepted_total;
+        self.dflash2_steps += 1;
+        self.steps += 1;
+        Ok(GlimmerStepOutput {
+            rows: total_rows,
+            n_sample: total_rows,
+            sampled_ids: verify_argmax,
             outputs,
         })
     }
@@ -1873,6 +2523,213 @@ mod tests {
         assert!(GlimmerExecutorConfig { prefill_chunk: 4096, ..cfg.clone() }.validate().is_err());
         assert!(GlimmerExecutorConfig { max_rows: 4096, ..cfg.clone() }.validate().is_err());
         assert!(GlimmerExecutorConfig { max_new_tokens_default: 0, ..cfg }.validate().is_err());
+    }
+
+    #[test]
+    fn dflash2_config_defaults_and_slot_ceiling() {
+        let cfg = GlimmerExecutorConfig::default();
+        assert_eq!(cfg.dflash2_path, None);
+        // Environment is expected to be unset in the offline test lane.
+        if std::env::var(GLIMMER_DFLASH2_K_ENV).is_err() {
+            assert_eq!(cfg.dflash2_max_k, GLIMMER_DFLASH2_DEFAULT_K);
+            assert_eq!(cfg.dflash2_max_k, 8);
+        }
+        assert_eq!(GLIMMER_EXECUTOR_MAX_SLOTS, 256);
+        let big = GlimmerExecutorConfig {
+            max_slots: 256,
+            max_rows: 512,
+            prefill_chunk: 512,
+            ..cfg.clone()
+        };
+        big.validate().unwrap();
+        assert!(GlimmerExecutorConfig {
+            max_slots: 257,
+            max_rows: 512,
+            prefill_chunk: 512,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+    }
+
+    fn spec_slots(n: usize, pos: i32, max_new: usize) -> Vec<GlimmerSlotRuntime> {
+        (0..n)
+            .map(|s| decoding(s, pos as usize, 500 + s as i32, max_new))
+            .collect()
+    }
+
+    #[test]
+    fn can_speculate_batch_policy_and_bounds() {
+        let slots = spec_slots(1, 10, 100);
+        let committed = vec![10usize; 1];
+        let plan = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9).unwrap();
+        assert_eq!(plan.slots, vec![0]);
+        assert_eq!(plan.draft_k, 8, "min(adaptive 15, max_k 8)");
+        assert_eq!(plan.rows, 9);
+        assert_eq!(plan.anchor_tokens, vec![500]);
+        assert_eq!(plan.positions, vec![10]);
+
+        // max_k caps adaptive (B=1 high rate adaptive cap is 15).
+        let p15 = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 100, 0.9).unwrap();
+        assert_eq!(p15.draft_k, 15);
+        assert_eq!(p15.rows, 16);
+
+        // Batched adaptive K (B=16 cap 4; B=4 cap 10 with rate 0.5 -> 10/2=5).
+        let b16 = spec_slots(16, 10, 100);
+        let c16 = vec![10usize; 16];
+        let p = can_speculate_batch(true, &b16, &c16, 4096, 512, 16, 8, 0.9).unwrap();
+        assert_eq!(p.draft_k, 4);
+        assert_eq!(p.rows, 16 * 5);
+        let b4 = spec_slots(4, 10, 100);
+        let c4 = vec![10usize; 4];
+        let p = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 8, 0.5).unwrap();
+        assert_eq!(p.draft_k, 5);
+
+        // min_remaining_budget - 1 caps k.
+        let tight = spec_slots(1, 10, 3);
+        let p = can_speculate_batch(true, &tight, &[10], 4096, 64, 16, 8, 0.9).unwrap();
+        assert_eq!(p.draft_k, 2);
+
+        // Rejections.
+        assert!(can_speculate_batch(false, &slots, &committed, 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.1).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 0, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 0, 0.9).is_none());
+        // Prefill present blocks speculation for the whole batch.
+        let mut mixed = spec_slots(1, 10, 100);
+        mixed.push(admitted(1, &[1, 2, 3], 100));
+        assert!(can_speculate_batch(true, &mixed, &[10, 0], 4096, 64, 16, 8, 0.9).is_none());
+        // Committed length must equal pos.
+        assert!(can_speculate_batch(true, &slots, &[9], 4096, 64, 16, 8, 0.9).is_none());
+        // pos >= 1.
+        let at_zero = spec_slots(1, 0, 100);
+        assert!(can_speculate_batch(true, &at_zero, &[0], 4096, 64, 16, 8, 0.9).is_none());
+        // remaining budget >= 2 both at max_new and via generated.len().
+        assert!(can_speculate_batch(true, &spec_slots(1, 10, 1), &[10], 4096, 64, 16, 8, 0.9).is_none());
+        let mut used = spec_slots(1, 10, 5);
+        used[0].generated = vec![1, 2, 3, 4];
+        assert!(can_speculate_batch(true, &used, &[10], 4096, 64, 16, 8, 0.9).is_none());
+        // Non-greedy rejected; top_k == 1 counts as greedy.
+        let mut sampled = spec_slots(1, 10, 100);
+        sampled[0].sampling = GlimmerSamplingParams {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 1,
+        };
+        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9).is_none());
+        sampled[0].sampling.top_k = 1;
+        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9).is_some());
+        // Context bound: pos + k + 1 < max_ctx (strict).
+        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 1, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 2, 64, 16, 8, 0.9).is_some());
+        // Row budget: n * (k + 1) <= max_rows (B=4 @ rate 0.5 -> k=5, 24 rows).
+        let b4c = vec![10usize; 4];
+        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 23, 16, 8, 0.5).is_none());
+        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 24, 16, 8, 0.5).is_some());
+        // Batch cap.
+        let b2 = spec_slots(2, 10, 100);
+        assert!(can_speculate_batch(true, &b2, &[10, 10], 4096, 64, 1, 8, 0.9).is_none());
+    }
+
+    #[test]
+    fn speculative_verdict_preserves_kv_and_tap_position_invariant() {
+        let k = 8usize;
+        for &accepted in &[0usize, 1, k / 2, k] {
+            let mut s = decoding(0, 10, 77, 100);
+            let draft: Vec<i32> = (0..k).map(|j| 1000 + j as i32).collect();
+            let mut verify = vec![99i32; k + 1];
+            for j in 0..accepted {
+                verify[j] = draft[j];
+            }
+            if accepted < k {
+                verify[accepted] = draft[accepted] + 50; // mismatch correction
+            } else {
+                verify[k] = 4242; // bonus token
+            }
+            let committed_before = 10usize;
+            let pos_before = s.pos;
+            let v = apply_speculative_verdict(&mut s, pos_before, &draft, &verify, &stop_cfg(), 4096)
+                .unwrap();
+            assert_eq!(v.n_accepted, accepted);
+            assert_eq!(v.emitted.len(), accepted + 1);
+            // Valid KV/tap rows are rows 0..=accepted (anchor + accepted drafts).
+            assert_eq!(v.n_commit, accepted + 1);
+            assert_eq!(v.new_pos, pos_before + accepted as i32 + 1);
+            assert_eq!(s.pos, v.new_pos);
+            assert_eq!(s.state, GlimmerSlotState::Decode);
+            assert!(!v.finished && v.stop_reason.is_none());
+            assert_eq!(s.next_token, *v.emitted.last().unwrap());
+            assert_eq!(s.generated, v.emitted);
+            let mut expected = draft[..accepted].to_vec();
+            expected.push(verify[accepted]);
+            assert_eq!(v.emitted, expected);
+            let committed_after = committed_before + v.n_commit;
+            assert_eq!(committed_after, s.pos as usize, "drafter committed == slot pos");
+            // Every committed tap row maps to positions pos_i .. new_pos.
+            assert_eq!(v.new_pos as usize - pos_before as usize, v.n_commit);
+        }
+    }
+
+    #[test]
+    fn speculative_verdict_truncates_on_early_stop_token() {
+        let stop = stop_cfg();
+        let k = 8usize;
+        // EOS inside the accepted draft prefix (index 2 of 5 accepted drafts).
+        let mut draft: Vec<i32> = (0..k).map(|j| 1000 + j as i32).collect();
+        draft[2] = stop.eos;
+        let mut verify = vec![7i32; k + 1];
+        for j in 0..5 {
+            verify[j] = draft[j];
+        }
+        verify[5] = 8888;
+        let mut s = decoding(0, 10, 77, 100);
+        let v = apply_speculative_verdict(&mut s, 10, &draft, &verify, &stop, 4096).unwrap();
+        assert_eq!(v.n_accepted, 5, "draft verification still matched 5");
+        assert_eq!(v.emitted, vec![draft[0], draft[1], stop.eos]);
+        assert_eq!(v.n_commit, 3, "only rows 0..=2 are valid");
+        assert_eq!(v.new_pos, 13);
+        assert_eq!(s.pos, 13);
+        assert!(v.finished);
+        assert_eq!(v.stop_reason, Some(GlimmerStopReason::Eos));
+        assert_eq!(s.state, GlimmerSlotState::Finished);
+        assert_eq!(s.generated, v.emitted);
+        assert_eq!(s.next_token, stop.eos);
+        assert_eq!(10 + v.n_commit, s.pos as usize);
+
+        // EOS on the bonus token (all k drafts accepted): all k+1 rows valid.
+        let draft2: Vec<i32> = (0..k).map(|j| 2000 + j as i32).collect();
+        let mut verify2 = vec![7i32; k + 1];
+        verify2[..k].copy_from_slice(&draft2);
+        verify2[k] = stop.eos;
+        let mut s2 = decoding(0, 10, 77, 100);
+        let v2 = apply_speculative_verdict(&mut s2, 10, &draft2, &verify2, &stop, 4096).unwrap();
+        assert_eq!(v2.n_accepted, k);
+        assert_eq!(v2.emitted.len(), k + 1);
+        assert_eq!(v2.n_commit, k + 1);
+        assert_eq!(v2.new_pos, 10 + k as i32 + 1);
+        assert_eq!(s2.pos, v2.new_pos);
+        assert!(v2.finished);
+        assert_eq!(v2.stop_reason, Some(GlimmerStopReason::Eos));
+        assert_eq!(10 + v2.n_commit, s2.pos as usize);
+
+        // max_new_tokens truncation in the middle of emitted tokens.
+        let draft3: Vec<i32> = (0..k).map(|j| 3000 + j as i32).collect();
+        let mut verify3 = vec![7i32; k + 1];
+        verify3[..k].copy_from_slice(&draft3);
+        verify3[k] = 9000;
+        let mut s3 = decoding(0, 10, 77, 5);
+        s3.generated = vec![11, 12]; // remaining budget = 3
+        let v3 = apply_speculative_verdict(&mut s3, 10, &draft3, &verify3, &stop, 4096).unwrap();
+        assert_eq!(v3.emitted.len(), 3);
+        assert_eq!(v3.n_commit, 3);
+        assert_eq!(v3.new_pos, 13);
+        assert_eq!(s3.pos, 13);
+        assert!(v3.finished);
+        assert_eq!(v3.stop_reason, Some(GlimmerStopReason::MaxTokens));
+        assert_eq!(s3.generated.len(), 5);
+        assert_eq!(10 + v3.n_commit, s3.pos as usize);
     }
 
     #[test]
