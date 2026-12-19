@@ -46,6 +46,8 @@
 
 #![allow(dead_code)]
 
+use std::ffi::c_void;
+
 use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
 
@@ -722,6 +724,24 @@ impl GlimmerKvPoolGpu {
     pub fn slot_v_ptrs(&self, layer: usize) -> *const u64 {
         self.v_ptrs_dev_addr(layer)
             .map_or(std::ptr::null(), |a| a as *const u64)
+    }
+
+    /// Direct device base pointer of one slot's K cache at `layer` (zero host sync).
+    #[inline]
+    pub fn slot_k_ptr(&self, layer: usize, slot: usize) -> *const c_void {
+        if layer >= self.layout.n_layers || slot >= self.layout.max_slots {
+            return std::ptr::null();
+        }
+        self.slot_k_ptrs_host[layer * self.layout.max_slots + slot] as *const c_void
+    }
+
+    /// Direct device base pointer of one slot's V cache at `layer` (zero host sync).
+    #[inline]
+    pub fn slot_v_ptr(&self, layer: usize, slot: usize) -> *const c_void {
+        if layer >= self.layout.n_layers || slot >= self.layout.max_slots {
+            return std::ptr::null();
+        }
+        self.slot_v_ptrs_host[layer * self.layout.max_slots + slot] as *const c_void
     }
 
     /// Host mirror of `layer`'s K pointer table.

@@ -493,6 +493,7 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
             | "glimmer_ops"
             | "glimmer_dflash2"
             | "glimmer_cublaslt"
+            | "glimmer_fa2_prefill"
             | "device"
             | "attention"
             | "dual_ops"

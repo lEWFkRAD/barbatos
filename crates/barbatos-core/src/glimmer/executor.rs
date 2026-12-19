@@ -1210,12 +1210,34 @@ impl GlimmerSlotPool {
     /// Find the slot with the longest reusable prefix for `prompt`.
     ///
     /// Only slots that actually have valid KV for their sequence
-    /// (`Decode` / `Finished`) are considered.
+    /// (`Decode` / `Finished`) are considered. Donor tokens are the donor's
+    /// valid KV contents: `prompt` followed by the `generated` tokens already
+    /// committed to KV (`kv_tokens()`), so multi-turn conversations reuse the
+    /// whole assistant turn, not just the first prompt.
     pub fn find_prefix_match(
         &self,
         prompt: &[i32],
         exclude_slot: Option<usize>,
         min_len: usize,
+    ) -> Option<GlimmerPrefixMatch> {
+        self.find_prefix_match_bounded(prompt, exclude_slot, min_len, 0, usize::MAX)
+    }
+
+    /// Like [`find_prefix_match`], but also rejects a donor whose sliding-window
+    /// ring has wrapped past the matched prefix.
+    ///
+    /// A donor that has written positions `0..donor.pos` into a ring of
+    /// capacity `swa_cap` only retains positions `p >= donor.pos - swa_cap`.
+    /// The target's SWA attention at `matched_len` needs positions
+    /// `[matched_len - sliding_window, matched_len)`, so reuse is safe iff
+    /// `donor.pos - swa_cap <= matched_len - sliding_window`.
+    pub fn find_prefix_match_bounded(
+        &self,
+        prompt: &[i32],
+        exclude_slot: Option<usize>,
+        min_len: usize,
+        sliding_window: usize,
+        swa_cap: usize,
     ) -> Option<GlimmerPrefixMatch> {
         let mut best: Option<GlimmerPrefixMatch> = None;
         for s in &self.slots {
@@ -1241,13 +1263,24 @@ impl GlimmerSlotPool {
             // Never reuse the very last prompt token's position: the new slot
             // must feed >= 1 token to produce its first logits.
             let capped = lcp.min(prompt.len().saturating_sub(1));
-            if capped >= min_len {
-                if best.map_or(true, |b| capped > b.matched_len) {
-                    best = Some(GlimmerPrefixMatch {
-                        slot: s.slot_id,
-                        matched_len: capped,
-                    });
+            if capped < min_len {
+                continue;
+            }
+            // Donor SWA ring overwrite guard: the target's live window must
+            // still be intact in the donor's ring.
+            if swa_cap > 0 {
+                let donor_pos = s.pos.max(0) as usize;
+                if donor_pos.saturating_sub(swa_cap)
+                    > capped.saturating_sub(sliding_window)
+                {
+                    continue;
                 }
+            }
+            if best.map_or(true, |b| capped > b.matched_len) {
+                best = Some(GlimmerPrefixMatch {
+                    slot: s.slot_id,
+                    matched_len: capped,
+                });
             }
         }
         best
@@ -1295,6 +1328,98 @@ impl GlimmerSlotPool {
             max_chunk_per_slot,
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Admit prefix-reuse planning (zero-copy self-reuse)
+// ---------------------------------------------------------------------------
+
+/// Decision of which slot admits a new session and how much KV is reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlimmerPrefixDecision {
+    pub slot: usize,
+    pub donor: Option<GlimmerPrefixMatch>,
+    pub start_pos: usize,
+}
+
+impl GlimmerPrefixDecision {
+    /// True when the donor IS the admitted slot: target KV is reused in place
+    /// (zero bytes copied), and a DFlash-2 ring can be reused the same way.
+    #[inline]
+    pub fn zero_copy(&self) -> bool {
+        self.donor.map_or(false, |d| d.slot == self.slot)
+    }
+}
+
+/// Pure admit planner: choose the target slot and the best reusable prefix.
+///
+/// * With a loaded drafter, low concurrency prefers slots inside
+///   `0..ring_slots` so requests stay speculatable.
+/// * When the longest-prefix donor is a `Finished` slot that is also a valid
+///   target (no drafter, or inside its rings), the donor slot itself is
+///   admitted -> zero-copy self-reuse of its KV (and drafter ring).
+/// * Active (`Decode`) donors are copied into a free slot instead.
+/// * Vision prompts never reuse a prefix and vision slots never donate.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_prefix_admit(
+    pool: &GlimmerSlotPool,
+    prompt: &[i32],
+    has_vision: bool,
+    reuse_prefix: bool,
+    dflash2_ring_slots: Option<usize>,
+    sliding_window: usize,
+    swa_cap: usize,
+    min_prefix: usize,
+) -> Result<GlimmerPrefixDecision> {
+    if prompt.is_empty() {
+        bail!("GlimmerSlotPool: cannot admit an empty prompt");
+    }
+    let dflash2_loaded = dflash2_ring_slots.is_some();
+    let ring_slots = dflash2_ring_slots.unwrap_or(0).min(pool.slots.len());
+    let donor = if !has_vision && reuse_prefix && prompt.len() > min_prefix + 1 {
+        pool.find_prefix_match_bounded(prompt, None, min_prefix, sliding_window, swa_cap)
+    } else {
+        None
+    };
+    if let Some(m) = donor {
+        let donor_finished = pool
+            .slots
+            .get(m.slot)
+            .map(|s| s.state == GlimmerSlotState::Finished)
+            .unwrap_or(false);
+        if donor_finished && (!dflash2_loaded || m.slot < ring_slots) {
+            return Ok(GlimmerPrefixDecision {
+                slot: m.slot,
+                donor: Some(m),
+                start_pos: m.matched_len,
+            });
+        }
+    }
+    let slot = if ring_slots > 0 && pool.stats().active < ring_slots {
+        pool.slots[..ring_slots]
+            .iter()
+            .find(|s| s.state == GlimmerSlotState::Free)
+            .or_else(|| {
+                pool.slots[..ring_slots]
+                    .iter()
+                    .find(|s| s.state == GlimmerSlotState::Finished)
+            })
+            .map(|s| s.slot_id)
+            .or_else(|| pool.free_slot())
+    } else {
+        pool.free_slot()
+    }
+    .ok_or_else(|| {
+        anyhow!(
+            "GlimmerExecutor: no free slots (max_slots={})",
+            pool.max_slots
+        )
+    })?;
+    Ok(GlimmerPrefixDecision {
+        slot,
+        donor,
+        start_pos: donor.map_or(0, |d| d.matched_len),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,61 +1740,62 @@ impl GlimmerExecutor {
         }
         // Validate the prompt/embeddings pairing before touching any slot/KV.
         validate_vision_prompt(prompt, vision.as_ref())?;
-        let ring_slots = self
-            .dflash2
-            .as_ref()
-            .map(|d| d.ring_slots())
-            .unwrap_or(0);
-        // When DFlash-2 is loaded and we have low concurrency, prefer a slot
-        // inside `0..ring_slots` (Free first, then Finished) so low-batch
-        // requests never get pushed above `ring_slots` after 16 prior turns.
-        let slot = if ring_slots > 0 && self.pool.stats().active < ring_slots {
-            self.pool.slots[..ring_slots]
-                .iter()
-                .find(|s| s.state == GlimmerSlotState::Free)
-                .or_else(|| {
-                    self.pool.slots[..ring_slots]
-                        .iter()
-                        .find(|s| s.state == GlimmerSlotState::Finished)
-                })
-                .map(|s| s.slot_id)
-                .or_else(|| self.pool.free_slot())
-        } else {
-            self.pool.free_slot()
-        }
-        .ok_or_else(|| {
-            anyhow!(
-                "GlimmerExecutor: no free slots (max_slots={})",
-                self.config.max_slots
-            )
-        })?;
-        let mut start_pos = 0usize;
-        // With a DFlash-2 drafter bound and a small active batch (<=
-        // dflash2_max_b), a copied prefix would desync the drafter's context
-        // ring from target KV, so prefix reuse is disabled there. When the
-        // active batch is already above the speculative cap (or no drafter is
-        // loaded) speculation is disabled for the slot, so prefix reuse is
-        // safe and stays enabled. Vision turns always disable prefix reuse:
-        // distinct images share identical 200092 token ids.
-        let df2_blocks_prefix = self.dflash2.is_some()
-            && self.pool.stats().active <= self.dflash2_max_b;
-        if !has_vision
-            && !df2_blocks_prefix
-            && self.config.reuse_prefix
-            && prompt.len() > GLIMMER_MIN_PREFIX_REUSE + 1
-        {
-            if let Some(m) =
-                self.pool
-                    .find_prefix_match(prompt, Some(slot), GLIMMER_MIN_PREFIX_REUSE)
-            {
-                // Copy the matched KV rows (global rows + the SWA ring window)
-                // from the donor slot into the new slot.
+        let dflash2_ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots());
+        let decision = plan_prefix_admit(
+            &self.pool,
+            prompt,
+            has_vision,
+            self.config.reuse_prefix,
+            dflash2_ring_slots,
+            self.weights.geometry.sliding_window,
+            self.kv_pool.swa_cap,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )?;
+        let slot = decision.slot;
+        let start_pos = decision.start_pos;
+        let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
+
+        // Reuse target KV: zero-copy when the donor IS the target slot
+        // (Finished self-reuse), otherwise D2D-copy the matched prefix. A
+        // loaded DFlash-2 drafter does NOT veto prefix reuse: its SWA ring is
+        // synced alongside (zero-copy for self-reuse) when intact, and the slot
+        // is simply kept out of speculation when the ring wrapped.
+        let mut df2_synced = self.dflash2.is_none();
+        if let Some(m) = decision.donor {
+            if !decision.zero_copy() {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
                 self.stream.sync()?;
-                start_pos = m.matched_len;
+            }
+            if let Some(df2) = self.dflash2.as_mut() {
+                if in_ring {
+                    if m.slot < df2.ring_slots() {
+                        df2_synced = df2.copy_slot_ring_from(
+                            m.slot,
+                            slot,
+                            m.matched_len,
+                            &self.stream,
+                        )?;
+                        if !df2_synced {
+                            // Source ring wrapped past the SWA-2048 window:
+                            // keep instant target-KV prefix reuse, but reset the
+                            // drafter slot so tap commits stay skipped and this
+                            // slot never speculates on stale ring entries.
+                            df2.reset_slot(slot)?;
+                        }
+                    } else {
+                        df2.reset_slot(slot)?;
+                        df2_synced = false;
+                    }
+                }
+            }
+        } else if let Some(df2) = self.dflash2.as_mut() {
+            if in_ring {
+                df2.clear_slot_ring(slot, &self.stream)?;
+                df2_synced = true;
             }
         }
+
         self.pool.admit_at_with_vision(
             slot,
             prompt,
@@ -1678,21 +1804,8 @@ impl GlimmerExecutor {
             start_pos,
             vision,
         )?;
-        let in_ring = self
-            .dflash2
-            .as_ref()
-            .map_or(false, |df2| slot < df2.ring_slots());
-        if in_ring {
-            if let Some(df2) = self.dflash2.as_mut() {
-                df2.clear_slot_ring(slot, &self.stream)?;
-            }
-        }
         if slot < self.slot_df2_synced.len() {
-            // A reused prefix (start_pos > 0) with a loaded drafter starts
-            // unsynced; a fresh position-0 admit has an empty synced ring.
-            // Slots beyond the drafter's rings are always unsynced.
-            self.slot_df2_synced[slot] =
-                self.dflash2.is_none() || (in_ring && start_pos == 0);
+            self.slot_df2_synced[slot] = df2_synced;
         }
         Ok(slot)
     }
@@ -3614,5 +3727,186 @@ mod tests {
         pool.release(0);
         assert!(pool.slots[0].vision_embeddings.is_none());
         assert!(pool.slots[0].vision_row_map.is_empty());
+    }
+
+    /// Mark `slot` Finished with `prompt` + `generated` as its valid KV.
+    /// A finished turn with `G` generated tokens has KV for `G - 1` of them
+    /// (the last sampled token is never fed), so `pos = prompt + G - 1`.
+    fn finish_with_turn(pool: &mut GlimmerSlotPool, slot: usize, prompt: &[i32], generated: &[i32]) {
+        let s = &mut pool.slots[slot];
+        s.prompt = prompt.to_vec();
+        s.generated = generated.to_vec();
+        s.prompt_cursor = prompt.len();
+        s.pos = (prompt.len() + generated.len().saturating_sub(1)) as i32;
+        s.next_token = generated.last().copied().unwrap_or(0);
+        s.prefix_hash = prefix_hash(prompt);
+        s.state = GlimmerSlotState::Finished;
+        s.stop_reason = Some(GlimmerStopReason::Eos);
+    }
+
+    #[test]
+    fn zero_copy_self_reuse_matches_prompt_plus_generated_in_place() {
+        let mut pool = GlimmerSlotPool::new(4, 4096);
+        let turn1_prompt: Vec<i32> = (0..64).collect();
+        let generated = [200, 201, 202];
+        // Slot 0 finished after generating `generated`; KV holds prompt+[200,201].
+        finish_with_turn(&mut pool, 0, &turn1_prompt, &generated);
+        let turn1_kv_len = 66usize;
+        assert_eq!(pool.slots[0].pos, turn1_kv_len as i32);
+        assert_eq!(pool.slots[0].kv_tokens(), [&turn1_prompt[..], &[200, 201]].concat());
+
+        let mut turn2_prompt = turn1_prompt.clone();
+        turn2_prompt.extend_from_slice(&generated);
+        turn2_prompt.extend_from_slice(&[900, 901, 902, 903, 904]);
+        assert_eq!(turn2_prompt.len(), 72);
+
+        // The donor match includes the assistant turn (prompt + generated),
+        // not just Turn 1's prompt (64 tokens).
+        let m = pool.find_prefix_match(&turn2_prompt, None, 16).unwrap();
+        assert_eq!(m.slot, 0);
+        assert_eq!(m.matched_len, turn1_kv_len);
+
+        // With DFlash-2 loaded (slot 0 is inside the 2 rings): self-reuse.
+        let d = plan_prefix_admit(
+            &pool,
+            &turn2_prompt,
+            false,
+            true,
+            Some(2),
+            2048,
+            4096,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d.slot, 0, "Finished in-ring donor is admitted in place");
+        assert_eq!(d.donor, Some(GlimmerPrefixMatch { slot: 0, matched_len: turn1_kv_len }));
+        assert_eq!(d.start_pos, turn1_kv_len);
+        assert!(d.zero_copy(), "no KV bytes copied");
+
+        // Without DFlash-2: same zero-copy self-reuse.
+        let d_plain = plan_prefix_admit(
+            &pool,
+            &turn2_prompt,
+            false,
+            true,
+            None,
+            2048,
+            4096,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d_plain.slot, 0);
+        assert!(d_plain.zero_copy());
+        assert_eq!(d_plain.start_pos, turn1_kv_len);
+
+        // Reuse disabled (config off) admits a fresh slot at position 0.
+        let d_off = plan_prefix_admit(
+            &pool,
+            &turn2_prompt,
+            false,
+            false,
+            Some(2),
+            2048,
+            4096,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d_off.slot, 1, "ring-preference picks the next Free ring slot");
+        assert_eq!(d_off.donor, None);
+        assert_eq!(d_off.start_pos, 0);
+        assert!(!d_off.zero_copy());
+    }
+
+    #[test]
+    fn concurrent_sessions_copy_prefix_from_active_donor_into_free_slot() {
+        let mut pool = GlimmerSlotPool::new(4, 4096);
+        let shared: Vec<i32> = (0..120).collect();
+        let s0 = pool.admit(&shared, GlimmerSamplingParams::greedy(), 16).unwrap();
+        pool.slots[s0].state = GlimmerSlotState::Decode;
+        pool.slots[s0].prompt_cursor = shared.len();
+        pool.slots[s0].pos = shared.len() as i32;
+
+        let mut prompt = shared.clone();
+        prompt.extend_from_slice(&[900; 10]);
+        let d = plan_prefix_admit(
+            &pool,
+            &prompt,
+            false,
+            true,
+            Some(2),
+            2048,
+            4096,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        // Active donor cannot be reused in place; copy into a free ring slot.
+        assert_eq!(d.slot, 1);
+        assert_eq!(d.donor, Some(GlimmerPrefixMatch { slot: 0, matched_len: 120 }));
+        assert_eq!(d.start_pos, 120);
+        assert!(!d.zero_copy());
+
+        // Donor outside the drafter rings cannot self-reuse; copies into ring slot.
+        let mut pool2 = GlimmerSlotPool::new(4, 4096);
+        let s1 = 1usize;
+        finish_with_turn(&mut pool2, s1, &shared, &[]);
+        let mut prompt2 = shared.clone();
+        prompt2.extend_from_slice(&[7; 4]);
+        let d2 = plan_prefix_admit(
+            &pool2,
+            &prompt2,
+            false,
+            true,
+            Some(1),
+            2048,
+            4096,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d2.slot, 0, "outside-ring Finished donor is copied into ring slot 0");
+        assert_eq!(d2.donor.map(|m| m.slot), Some(s1));
+        assert_eq!(d2.start_pos, 120);
+        assert!(!d2.zero_copy());
+    }
+
+    #[test]
+    fn swa_wrapped_donor_and_vision_prompts_disable_prefix_reuse() {
+        let mut pool = GlimmerSlotPool::new(4, 4096);
+        let prompt: Vec<i32> = (0..100).collect();
+        let _ = pool.admit(&prompt, GlimmerSamplingParams::greedy(), 16).unwrap();
+        // Donor advanced far past the shared prefix -> ring clobbered it.
+        pool.slots[0].state = GlimmerSlotState::Finished;
+        pool.slots[0].prompt_cursor = 100;
+        pool.slots[0].pos = 5000;
+        pool.slots[0].generated = vec![5; 4900];
+        let mut prompt2 = prompt.clone();
+        prompt2.extend_from_slice(&[9, 9, 9]);
+        // Default (unbounded) matcher still finds the token prefix ...
+        assert_eq!(pool.find_prefix_match(&prompt2, None, 16).unwrap().matched_len, 100);
+        // ... but the SWA ring guard rejects a donor that wrapped away the
+        // target window (5000 - 2560 = 2440 > 100 - 2048 = 0).
+        assert!(pool
+            .find_prefix_match_bounded(&prompt2, None, 16, 2048, 2560)
+            .is_none());
+        // With enough ring capacity the donor is intact again.
+        assert_eq!(
+            pool.find_prefix_match_bounded(&prompt2, None, 16, 2048, 8192)
+                .unwrap()
+                .matched_len,
+            100
+        );
+        let d_wrapped = plan_prefix_admit(
+            &pool, &prompt2, false, true, Some(2), 2048, 2560, GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d_wrapped.donor, None, "wrapped donor rejected");
+        assert_eq!(d_wrapped.start_pos, 0);
+
+        // Vision prompts never reuse a prefix even with an otherwise perfect donor.
+        let d_vis = plan_prefix_admit(
+            &pool, &prompt2, true, true, Some(2), 2048, 8192, GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d_vis.donor, None);
+        assert_eq!(d_vis.start_pos, 0);
     }
 }

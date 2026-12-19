@@ -8,6 +8,7 @@ pub mod dsv41_dspark;
 pub mod dsv41_nvfp4;
 pub mod glimmer;
 pub mod glimmer_cublaslt;
+pub mod glimmer_fa2;
 #[cfg(feature = "inkling2")]
 pub mod inkling;
 pub mod moe;
@@ -22,6 +23,7 @@ pub use dsv41_dspark::*;
 pub use dsv41_nvfp4::*;
 pub use glimmer::*;
 pub use glimmer_cublaslt::*;
+pub use glimmer_fa2::*;
 #[cfg(feature = "inkling2")]
 pub use inkling::*;
 pub use moe::*;
