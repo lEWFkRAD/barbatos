@@ -82,6 +82,11 @@ extern "C" {
 #define BARBATOS_GLIMMER_KV_NVFP4_SUBBLOCKS 8
 #define BARBATOS_GLIMMER_KV_NVFP4_HEAD_BYTES 72
 
+// FlashDecoding Split-K GQA partial stride (floats per (row, head, split)):
+//   o[0..127] (128 floats), m at 128, l at 129, padded to 136 floats (544 B)
+// so every partial is 16-byte aligned for vectorized float4 writes/reads.
+#define BARBATOS_GLIMMER_GQA_SPLIT_PARTIAL_FLOATS 136
+
 // ---- 1. Embedding gather + weightless RMSNorm ------------------------------------------------
 
 // embd_nvfp4: [n_vocab][n_embd/64][36] NVFP4; embd_gscale: f32 weight_scale_2;
@@ -136,6 +141,23 @@ int32_t barbatos_glimmer_post_ablate_rmsnorm_add_f32(
     void* stream
 );
 
+// Same fused rank-0/1/2 ablation + centered post-RMSNorm + residual add, but
+// reads `sublayer_out_bf16` directly as BF16 (e.g. cublasLt BF16 O_proj / Down
+// output) and widens to FP32 in shared memory during the single load pass.
+// Requires dim % 4 == 0, dim <= 12288, 8-byte aligned sublayer_out_bf16.
+int32_t barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32(
+    const uint16_t* sublayer_out_bf16,
+    const float* post_norm_w,
+    const float* ablate_v,
+    const float* ablate_s,
+    int32_t ablate_rank,
+    float* residual_inout,
+    int32_t rows,
+    int32_t dim,
+    float post_eps,
+    void* stream
+);
+
 // ---- 4. QK RMSNorm + RoPE + KV cache write --------------------------------------------------
 
 // q_inout  : [rows][n_head][head_dim]      weightless RMSNorm, * qk_scale_factor, RoPE (in place)
@@ -172,6 +194,73 @@ int32_t barbatos_glimmer_qk_norm_rope_kv_write_f32(
     void* stream
 );
 
+// Fused single-launch split of a row-major `[rows, 8704]` QKVG projection
+// buffer into Q, K, V and gate, with the full QK-norm + RoPE + KV cache write:
+//   row layout = [q: n_head*head_dim][k: n_head_kv*head_dim]
+//                [v: n_head_kv*head_dim][gate: n_head*head_dim]
+// For n_head=32, n_head_kv=2, head_dim=128 this is
+//   q[0..4096], k[4096..4352], v[4352..4608], gate[4608..8704].
+// Q heads: weightless FP32 RMSNorm * qk_scale_factor then optional NEOX RoPE,
+//          written contiguously to q_out[row][n_head*head_dim].
+// K heads: weightless FP32 RMSNorm * 1.0 then optional NEOX RoPE, written to
+//          slot_k_ptrs[slot] at idx = is_swa ? pos % kv_cap : pos.
+// V heads: copied unmodified from the fused buffer into slot_v_ptrs[slot].
+// Gate   : copied unmodified to gate_out[row][n_head*head_dim].
+// `_f32` reads the fused buffer as FP32; `_bf16` reads it as BF16 and widens to
+// FP32 for all math. Both write FP32 q_out / gate_out.
+int32_t barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32(
+    const float* qkvg_f32,
+    float* q_out,
+    float* gate_out,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    uint64_t const* slot_k_ptrs,
+    uint64_t const* slot_v_ptrs,
+    int32_t rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    float rms_eps,
+    float qk_scale_factor,
+    float rope_theta,
+    int32_t is_swa,
+    int32_t kv_cap,
+    int32_t kv_nvfp4,
+    void* stream
+);
+
+int32_t barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
+    const uint16_t* qkvg_bf16,
+    float* q_out,
+    float* gate_out,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    uint64_t const* slot_k_ptrs,
+    uint64_t const* slot_v_ptrs,
+    int32_t rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    float rms_eps,
+    float qk_scale_factor,
+    float rope_theta,
+    int32_t is_swa,
+    int32_t kv_cap,
+    int32_t kv_nvfp4,
+    void* stream
+);
+
+// ---- 2b. BF16 -> FP32 conversion helper ----------------------------------------------------
+
+// out_f32[i] = bf16_to_f32(in_bf16[i]) for n elements (128-bit vectorized).
+// Requires 16-byte aligned pointers; n < 0 returns -1, n == 0 is a no-op.
+int32_t barbatos_glimmer_bf16_to_f32(
+    const uint16_t* in_bf16,
+    float* out_f32,
+    int64_t n,
+    void* stream
+);
+
 // ---- 5. Causal GQA attention with fused sigmoid output gate ---------------------------------
 
 // q    : [rows][n_head][head_dim] (already qk-normalized, scaled and RoPE'd)
@@ -203,6 +292,40 @@ int32_t barbatos_glimmer_gqa_attn_gate_f32(
     int32_t sliding_window,
     int32_t kv_cap,
     int32_t kv_nvfp4,
+    void* stream
+);
+
+// FlashDecoding Split-K multi-SM GQA attention: same math/arguments as
+// barbatos_glimmer_gqa_attn_gate_f32 plus a caller-provided FP32 split scratch
+// (sized with barbatos_glimmer_gqa_splitk_scratch_bytes) and a split cap.
+// Each CTA owns one (row, kv_head, split) contiguous KV range and computes
+// partial (m, l, o[head_dim]) for ALL Q heads of that KV head group (K/V staged
+// once per CTA), then a fast merge kernel combines partials in strict FP32 and
+// applies fused sigmoid(gate). The split count is a pure function of
+// (rows, n_head_kv, max_splits), so it is 100% CUDA-Graph capture safe; KV range
+// lengths are read from positions[row] only inside the kernels.
+// Falls back to the standard kernel when the computed split count is 1 (e.g.
+// max_splits == 1, rows * n_head_kv >= 376, or gqa > 16); in that case
+// split_scratch may be NULL.
+int32_t barbatos_glimmer_gqa_attn_gate_splitk_f32(
+    const float* q,
+    const float* gate,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    uint64_t const* slot_k_ptrs,
+    uint64_t const* slot_v_ptrs,
+    float* out,
+    int32_t rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    float attn_scale,
+    int32_t is_swa,
+    int32_t sliding_window,
+    int32_t kv_cap,
+    int32_t kv_nvfp4,
+    void* split_scratch,
+    int32_t max_splits,
     void* stream
 );
 
@@ -272,6 +395,15 @@ size_t barbatos_glimmer_kv_row_bytes(
     int32_t n_head_kv,
     int32_t head_dim,
     int32_t kv_nvfp4
+);
+
+// Scratch bytes required by barbatos_glimmer_gqa_attn_gate_splitk_f32:
+//   rows * n_head * max_splits * BARBATOS_GLIMMER_GQA_SPLIT_PARTIAL_FLOATS * 4
+// rounded up to 256 bytes; returns 0 for invalid geometry.
+size_t barbatos_glimmer_gqa_splitk_scratch_bytes(
+    int32_t rows,
+    int32_t n_head,
+    int32_t max_splits
 );
 
 // ---- 9. Host-CPU reference helpers (for GPU-free parity tests) ------------------------------

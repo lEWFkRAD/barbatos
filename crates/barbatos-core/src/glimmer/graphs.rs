@@ -18,7 +18,7 @@
 //!   pool construction and never move.
 //! * Everything the graph captures is a pure function of the key below, so
 //!   `(rows, n_sample, kv_nvfp4, ablation, taps, fused_qkvg, fused_gate_up,
-//!   sample_topkp)` is a sufficient cache key.
+//!   sample_topkp, use_lt_mlp, use_lt_attn, use_splitk)` is a sufficient cache key.
 //!
 //! This module owns the key, eligibility gating, env parsing and the bounded
 //! LRU cache; the capture orchestration lives in [`super::forward`].
@@ -34,7 +34,7 @@ use super::scratch::{GLIMMER_GRAPH_MAX_ROWS, GLIMMER_SAMPLE_PARAMS_BYTES};
 /// Env switch: default ON for pure decode; `0`/`false`/`off`/`no` forces eager.
 pub const GLIMMER_CUDA_GRAPHS_ENV: &str = "BARBATOS_GLIMMER_CUDA_GRAPHS";
 /// Maximum number of captured graphs kept resident (one per (rows, flags)).
-pub const GLIMMER_GRAPH_MAX_CACHE_ENTRIES: usize = 64;
+pub const GLIMMER_GRAPH_MAX_CACHE_ENTRIES: usize = 128;
 
 /// Parse `BARBATOS_GLIMMER_CUDA_GRAPHS`. Unset = enabled; only explicit
 /// false-y spellings disable graphs.
@@ -83,6 +83,14 @@ pub struct GlimmerGraphFlags {
     /// True when the tail samples with `barbatos_sample_topkp_f32` (otherwise
     /// `barbatos_glimmer_argmax_f32`).
     pub sample_topkp: bool,
+    /// True when the MLP sublayer runs through the native Blackwell cublasLt
+    /// NVFP4 W4A4 engine (fused GateUp -> SwiGLU quant -> Down).
+    pub use_lt_mlp: bool,
+    /// True when the attention sublayer runs through the native Blackwell
+    /// cublasLt NVFP4 W4A4 engine (fused QKVG -> split_qkvg BF16, O_proj).
+    pub use_lt_attn: bool,
+    /// True when GQA decodes with the FlashDecoding Split-K kernel.
+    pub use_splitk: bool,
 }
 
 /// Cache key for a captured decode graph.
@@ -119,7 +127,7 @@ pub fn sample_params_bytes(n_sample: usize) -> usize {
 /// Build the cache key for `batch` if it is eligible for graph replay.
 ///
 /// Eligibility (all required):
-/// * `1 <= rows <= GLIMMER_GRAPH_MAX_ROWS` (64),
+/// * `1 <= rows <= GLIMMER_GRAPH_MAX_ROWS` (256),
 /// * every row is sampled in flat order (`sample_rows` is `None` or exactly
 ///   `0..rows`), so the captured LM head + sampling tail needs no host gather,
 /// * `n_layers > 0` and all layers run.
@@ -311,6 +319,9 @@ mod tests {
             fused_qkvg: true,
             fused_gate_up: true,
             sample_topkp: false,
+            use_lt_mlp: false,
+            use_lt_attn: false,
+            use_splitk: false,
         }
     }
 
@@ -342,7 +353,7 @@ mod tests {
         assert!(!graphs_allowed(true, true));
         assert!(!graphs_allowed(false, false));
         assert_eq!(GLIMMER_CUDA_GRAPHS_ENV, "BARBATOS_GLIMMER_CUDA_GRAPHS");
-        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 64);
+        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 256);
     }
 
     #[test]
@@ -382,7 +393,7 @@ mod tests {
 
     #[test]
     fn graph_rows_are_bounded_at_the_decode_limit() {
-        for rows in [1usize, 2, 32, 63, 64] {
+        for rows in [1usize, 2, 32, 63, 64, 128, 256] {
             let slot: Vec<i32> = (0..rows as i32).collect();
             let pos = slot.clone();
             let tok = slot.clone();
@@ -390,7 +401,7 @@ mod tests {
             let k = graph_key_for_batch(&b, flags(), 52).expect("eligible decode");
             assert_eq!(k.rows, rows);
         }
-        let rows = 65usize;
+        let rows = 257usize;
         let slot: Vec<i32> = (0..rows as i32).collect();
         let b = batch_of(&slot, &slot, &slot, None);
         assert_eq!(graph_key_for_batch(&b, flags(), 52), None);
@@ -434,6 +445,18 @@ mod tests {
             },
             GlimmerGraphFlags {
                 sample_topkp: true,
+                ..base
+            },
+            GlimmerGraphFlags {
+                use_lt_mlp: true,
+                ..base
+            },
+            GlimmerGraphFlags {
+                use_lt_attn: true,
+                ..base
+            },
+            GlimmerGraphFlags {
+                use_splitk: true,
                 ..base
             },
         ];

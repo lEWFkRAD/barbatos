@@ -39,8 +39,8 @@ use super::weights::GlimmerGeometry;
 pub const GLIMMER_MAX_ROWS: usize = 2048;
 /// Default maximum concurrent sessions per KV pool / scratch.
 pub const GLIMMER_MAX_SLOTS: usize = 64;
-/// Hard upper bound on sessions (`GlimmerKvLayout` allows up to 128).
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 128;
+/// Hard upper bound on sessions (`GlimmerKvLayout` allows up to 256).
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 256;
 /// Default chunked-prefill chunk size (tokens per step for one prompt).
 pub const GLIMMER_DEFAULT_PREFILL_CHUNK: usize = 512;
 /// Environment override for the prefill chunk (`1..=GLIMMER_MAX_ROWS`).
@@ -49,8 +49,13 @@ pub const GLIMMER_PREFILL_CHUNK_ENV: &str = "BARBATOS_GLIMMER_PREFILL_CHUNK";
 pub const GLIMMER_SAMPLE_CHUNK_ROWS: usize = 32;
 /// Number of DFlash-2 hidden-state taps.
 pub const GLIMMER_TAP_COUNT: usize = 5;
-/// Largest decode batch eligible for CUDA graph replay.
-pub const GLIMMER_GRAPH_MAX_ROWS: usize = 64;
+/// Largest decode batch eligible for CUDA graph replay (covers `B=256` decode
+/// and `B=32 * K=8 = 256` batched DFlash-2 verification).
+pub const GLIMMER_GRAPH_MAX_ROWS: usize = 256;
+/// Widest `in_dim` sharing the cublasLt activation-quantization scratch.
+pub const GLIMMER_LT_MAX_K: usize = 19968;
+/// Max Split-K splits requested from the FlashDecoding GQA kernel.
+pub const GLIMMER_GQA_MAX_SPLITS: usize = 16;
 
 /// Size of one per-row GPU sampling parameter block (matches
 /// `BarbatosTopKpParams` / `GlimmerSampleParamsGpu`).
@@ -100,6 +105,37 @@ pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
     rows * (dim / 32) * 48
 }
 
+/// Round `x` up to the next multiple of `a` (`a == 0` leaves `x` unchanged).
+#[inline]
+pub fn round_up_usize(x: usize, a: usize) -> usize {
+    if a == 0 {
+        x
+    } else {
+        ((x + a - 1) / a) * a
+    }
+}
+
+/// Linear E2M1 code bytes for a `[rows, k]` cublasLt activation quant.
+#[inline]
+pub fn lt_act_codes_bytes(rows: usize, k: usize) -> u64 {
+    (rows * (k / 2)) as u64
+}
+
+/// 128x4 swizzled UE4M3 scale bytes for a `[rows, k]` cublasLt activation quant.
+#[inline]
+pub fn lt_act_scales_bytes(rows: usize, k: usize) -> u64 {
+    (round_up_usize(rows, 128) * round_up_usize(k / 16, 4)) as u64
+}
+
+/// Scratch bytes required by `barbatos_glimmer_gqa_attn_gate_splitk_f32`:
+/// `align256(rows * n_head * max_splits * 136 * 4)`.
+#[inline]
+pub fn gqa_splitk_scratch_bytes(rows: usize, n_head: usize, max_splits: usize) -> u64 {
+    let partial = ffi::BARBATOS_GLIMMER_GQA_SPLIT_PARTIAL_FLOATS as u64;
+    let bytes = (rows as u64) * (n_head as u64) * (max_splits as u64) * partial * 4;
+    (bytes + 255) & !(255u64)
+}
+
 /// Pure byte-size plan for one scratch allocation (no CUDA calls).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlimmerScratchSizes {
@@ -121,6 +157,24 @@ pub struct GlimmerScratchSizes {
     pub sample_ids_bytes: u64,
     pub sample_params_bytes: u64,
     pub tap_bytes: u64,
+    /// `[max_rows, max_k/2]` linear E2M1 activation codes for cublasLt.
+    pub lt_act_codes_bytes: u64,
+    /// `round_up(max_rows,128) * round_up(max_k/16,4)` swizzled UE4M3 scales.
+    pub lt_act_scales_bytes: u64,
+    /// 16 B `[a_gscale, amax_scratch]` device pair.
+    pub lt_gscale_bytes: u64,
+    /// 16 B device alpha scalar slot.
+    pub lt_alpha_bytes: u64,
+    /// `[max_rows, 8704]` BF16 fused QKVG GEMM output.
+    pub lt_qkvg_bf16_bytes: u64,
+    /// `[max_rows, 6656]` BF16 O_proj GEMM output.
+    pub lt_o_bf16_bytes: u64,
+    /// `[max_rows, 39936]` BF16 fused GateUp GEMM output.
+    pub lt_gate_up_bf16_bytes: u64,
+    /// `[max_rows, 6656]` BF16 Down GEMM output.
+    pub lt_down_bf16_bytes: u64,
+    /// FlashDecoding Split-K GQA partials scratch.
+    pub gqa_splitk_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -165,6 +219,22 @@ pub fn scratch_sizes(
         0
     };
 
+    // ---- Native Blackwell cublasLt NVFP4 W4A4 scratch ----
+    let max_k = geom
+        .n_ff
+        .max(geom.n_embd)
+        .max(geom.q_dim())
+        .max(geom.kv_dim());
+    let lt_act_codes = lt_act_codes_bytes(max_rows, max_k);
+    let lt_act_scales = lt_act_scales_bytes(max_rows, max_k);
+    let lt_gscale = 16u64;
+    let lt_alpha = 16u64;
+    let lt_qkvg_bf16 = rows * (geom.qkvg_dim() as u64) * 2;
+    let lt_o_bf16 = rows * h * 2;
+    let lt_gate_up_bf16 = rows * (geom.gate_up_dim() as u64) * 2;
+    let lt_down_bf16 = rows * h * 2;
+    let gqa_splitk = gqa_splitk_scratch_bytes(max_rows, geom.n_head, GLIMMER_GQA_MAX_SPLITS);
+
     let total_bytes = meta_bytes
         + nvfp4_scratch_bytes
         + x_bytes
@@ -180,7 +250,16 @@ pub fn scratch_sizes(
         + logits_bytes
         + sample_ids_bytes
         + sample_params_bytes
-        + tap_bytes;
+        + tap_bytes
+        + lt_act_codes
+        + lt_act_scales
+        + lt_gscale
+        + lt_alpha
+        + lt_qkvg_bf16
+        + lt_o_bf16
+        + lt_gate_up_bf16
+        + lt_down_bf16
+        + gqa_splitk;
 
     GlimmerScratchSizes {
         max_rows,
@@ -201,6 +280,15 @@ pub fn scratch_sizes(
         sample_ids_bytes,
         sample_params_bytes,
         tap_bytes,
+        lt_act_codes_bytes: lt_act_codes,
+        lt_act_scales_bytes: lt_act_scales,
+        lt_gscale_bytes: lt_gscale,
+        lt_alpha_bytes: lt_alpha,
+        lt_qkvg_bf16_bytes: lt_qkvg_bf16,
+        lt_o_bf16_bytes: lt_o_bf16,
+        lt_gate_up_bf16_bytes: lt_gate_up_bf16,
+        lt_down_bf16_bytes: lt_down_bf16,
+        gqa_splitk_bytes: gqa_splitk,
         total_bytes,
     }
 }
@@ -430,6 +518,26 @@ pub struct GlimmerScratch {
     /// Opaque scratch for `barbatos_qwen4_nvfp4_dense_gemm_f32`.
     pub nvfp4_scratch: DeviceBuf,
 
+    // ---- Native Blackwell cublasLt NVFP4 W4A4 workspaces ----
+    /// `[max_rows, max_k/2]` linear E2M1 activation codes.
+    pub lt_act_codes: DeviceBuf,
+    /// 128x4 swizzled UE4M3 activation scales.
+    pub lt_act_scales: DeviceBuf,
+    /// 2 floats `[a_gscale, amax_scratch]` written by `quant_f32`.
+    pub lt_gscale_dev: DeviceBuf,
+    /// Device alpha scalar (`a_gscale * w_gscale`).
+    pub lt_alpha_dev: DeviceBuf,
+    /// `[max_rows, 8704]` BF16 fused QKVG GEMM output.
+    pub lt_qkvg_bf16: DeviceBuf,
+    /// `[max_rows, 6656]` BF16 O_proj GEMM output.
+    pub lt_o_bf16: DeviceBuf,
+    /// `[max_rows, 39936]` BF16 fused GateUp GEMM output.
+    pub lt_gate_up_bf16: DeviceBuf,
+    /// `[max_rows, 6656]` BF16 Down GEMM output.
+    pub lt_down_bf16: DeviceBuf,
+    /// FlashDecoding Split-K GQA partials scratch.
+    pub gqa_splitk_scratch: DeviceBuf,
+
     // ---- LM head + sampling ----
     /// `[max_slots, n_vocab]` f32 logits for the sample rows.
     pub logits: DeviceBuf,
@@ -520,6 +628,15 @@ impl GlimmerScratch {
             ffn_out: alloc_dev(sizes.ffn_out_bytes, "ffn_out")?,
             q8_1: alloc_dev(sizes.q8_1_bytes, "q8_1")?,
             nvfp4_scratch: alloc_dev(sizes.nvfp4_scratch_bytes, "nvfp4_scratch")?,
+            lt_act_codes: alloc_dev(sizes.lt_act_codes_bytes, "lt_act_codes")?,
+            lt_act_scales: alloc_dev(sizes.lt_act_scales_bytes, "lt_act_scales")?,
+            lt_gscale_dev: alloc_dev(sizes.lt_gscale_bytes, "lt_gscale_dev")?,
+            lt_alpha_dev: alloc_dev(sizes.lt_alpha_bytes, "lt_alpha_dev")?,
+            lt_qkvg_bf16: alloc_dev(sizes.lt_qkvg_bf16_bytes, "lt_qkvg_bf16")?,
+            lt_o_bf16: alloc_dev(sizes.lt_o_bf16_bytes, "lt_o_bf16")?,
+            lt_gate_up_bf16: alloc_dev(sizes.lt_gate_up_bf16_bytes, "lt_gate_up_bf16")?,
+            lt_down_bf16: alloc_dev(sizes.lt_down_bf16_bytes, "lt_down_bf16")?,
+            gqa_splitk_scratch: alloc_dev(sizes.gqa_splitk_bytes, "gqa_splitk_scratch")?,
             logits: alloc_dev(sizes.logits_bytes, "logits")?,
             sampled_ids_dev: alloc_dev(sizes.sample_ids_bytes, "sampled_ids_dev")?,
             sampled_ids_pinned: PinnedBuf::alloc(sizes.sample_ids_bytes as usize)
@@ -625,6 +742,20 @@ mod tests {
         assert_eq!(s.sample_params_bytes, 64 * 32);
         assert_eq!(s.tap_bytes, 0);
         assert_eq!(s.meta_bytes, 4 * 2048 * 4);
+        // Native Blackwell cublasLt NVFP4 W4A4 scratch (max_k = 19968).
+        assert_eq!(s.lt_act_codes_bytes, 2048 * 19968 / 2);
+        assert_eq!(s.lt_act_scales_bytes, 2048 * (19968 / 16));
+        assert_eq!(s.lt_gscale_bytes, 16);
+        assert_eq!(s.lt_alpha_bytes, 16);
+        assert_eq!(s.lt_qkvg_bf16_bytes, 2048 * 8704 * 2);
+        assert_eq!(s.lt_o_bf16_bytes, 2048 * 6656 * 2);
+        assert_eq!(s.lt_gate_up_bf16_bytes, 2048 * 39936 * 2);
+        assert_eq!(s.lt_down_bf16_bytes, 2048 * 6656 * 2);
+        assert_eq!(
+            s.gqa_splitk_bytes,
+            gqa_splitk_scratch_bytes(2048, 32, GLIMMER_GQA_MAX_SPLITS)
+        );
+        assert_eq!(s.gqa_splitk_bytes, (2048u64 * 32 * 16 * 136 * 4 + 255) & !255);
         let sum = s.meta_bytes
             + 1_000_000
             + s.x_bytes
@@ -640,11 +771,29 @@ mod tests {
             + s.logits_bytes
             + s.sample_ids_bytes
             + s.sample_params_bytes
-            + s.tap_bytes;
+            + s.tap_bytes
+            + s.lt_act_codes_bytes
+            + s.lt_act_scales_bytes
+            + s.lt_gscale_bytes
+            + s.lt_alpha_bytes
+            + s.lt_qkvg_bf16_bytes
+            + s.lt_o_bf16_bytes
+            + s.lt_gate_up_bf16_bytes
+            + s.lt_down_bf16_bytes
+            + s.gqa_splitk_bytes;
         assert_eq!(s.total_bytes, sum);
-        // ~534 MiB for the 2048-row plan
+        // ~1.31 GiB for the 2048-row plan including cublasLt + Split-K scratch.
         let mib = s.total_bytes as f64 / (1024.0 * 1024.0);
-        assert!((mib - 533.5).abs() < 10.0, "scratch {mib:.1} MiB");
+        assert!((mib - 1341.75).abs() < 15.0, "scratch {mib:.1} MiB");
+        // Alignment/round-up helpers.
+        assert_eq!(round_up_usize(0, 128), 0);
+        assert_eq!(round_up_usize(1, 128), 128);
+        assert_eq!(round_up_usize(128, 128), 128);
+        assert_eq!(round_up_usize(129, 128), 256);
+        assert_eq!(round_up_usize(5, 0), 5);
+        // rows are padded to 128 for swizzled activation scales.
+        assert_eq!(lt_act_scales_bytes(4, 19968), 128 * 1248);
+        assert_eq!(lt_act_codes_bytes(4, 19968), 4 * 9984);
     }
 
     #[test]

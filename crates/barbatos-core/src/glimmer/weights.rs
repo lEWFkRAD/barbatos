@@ -34,9 +34,11 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use anyhow::{anyhow, bail, Context, Result};
-use barbatos_cuda_sys::{check, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
 use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
+
+use super::scratch::check_rc;
 
 // ---------------------------------------------------------------------------
 // Model constants (CONTRACT.md section 1)
@@ -95,6 +97,96 @@ pub fn ablation_disabled_by_env() -> bool {
         }
         Err(_) => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native Blackwell cublasLt NVFP4 W4A4 env switches
+// ---------------------------------------------------------------------------
+
+/// `1` (default) uses the native SM 12.0 cublasLt NVFP4 W4A4 engine; `0`
+/// disables it for an exact Rung 0 (W4A16) A/B control.
+pub const GLIMMER_CUBLASLT_ENV: &str = "BARBATOS_GLIMMER_CUBLASLT";
+/// `1` (default) routes QKVG + O + GateUp + Down + LMHead through cublasLt;
+/// `0` routes only the MLP (GateUp + Down).
+pub const GLIMMER_CUBLASLT_ALL_ENV: &str = "BARBATOS_GLIMMER_CUBLASLT_ALL";
+/// Minimum rows for the cublasLt path (default `4`; `1` tests it on B=1).
+/// Rows below the threshold use the exact 36-byte W4A16 GEMV path.
+pub const GLIMMER_CUBLASLT_MIN_M_ENV: &str = "BARBATOS_GLIMMER_CUBLASLT_MIN_M";
+/// `1` (default) enables FlashDecoding Split-K GQA; `0` disables it.
+pub const GLIMMER_SPLITK_GQA_ENV: &str = "BARBATOS_GLIMMER_SPLITK_GQA";
+/// `1` drops the per-layer 36-byte NVFP4 copies once cublasLt weights are
+/// converted (only when `min_m == 1` and `CUBLASLT_ALL != 0`); default `0`.
+pub const GLIMMER_DROP_36B_ENV: &str = "BARBATOS_GLIMMER_DROP_36B";
+
+/// Parse a boolean env string (unset/invalid -> `default`).
+pub fn parse_bool_env_var(value: Option<&str>, default: bool) -> bool {
+    match value {
+        None => default,
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                return default;
+            }
+            if t == "1"
+                || t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("on")
+                || t.eq_ignore_ascii_case("yes")
+            {
+                true
+            } else if t == "0"
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("no")
+            {
+                false
+            } else {
+                default
+            }
+        }
+    }
+}
+
+/// Parse `BARBATOS_GLIMMER_CUBLASLT_MIN_M` (default `4`, must be `>= 1`).
+pub fn parse_min_m_env_var(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4)
+}
+
+/// True when the native cublasLt NVFP4 W4A4 engine is enabled (default ON).
+pub fn cublaslt_enabled_by_env() -> bool {
+    parse_bool_env_var(
+        std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(),
+        true,
+    )
+}
+
+/// True when cublasLt also covers QKVG / O / LMHead (default ON).
+pub fn cublaslt_all_by_env() -> bool {
+    parse_bool_env_var(
+        std::env::var(GLIMMER_CUBLASLT_ALL_ENV).ok().as_deref(),
+        true,
+    )
+}
+
+/// Minimum rows for the cublasLt W4A4 path (default `4`).
+pub fn cublaslt_min_m_from_env() -> usize {
+    parse_min_m_env_var(std::env::var(GLIMMER_CUBLASLT_MIN_M_ENV).ok().as_deref())
+}
+
+/// True when FlashDecoding Split-K GQA is enabled (default ON).
+pub fn splitk_gqa_by_env() -> bool {
+    parse_bool_env_var(
+        std::env::var(GLIMMER_SPLITK_GQA_ENV).ok().as_deref(),
+        true,
+    )
+}
+
+/// True when the per-layer 36-byte NVFP4 copies should be dropped after
+/// cublasLt conversion (default OFF).
+pub fn drop_36b_by_env() -> bool {
+    parse_bool_env_var(std::env::var(GLIMMER_DROP_36B_ENV).ok().as_deref(), false)
 }
 
 /// Byte length of one NVFP4 weight row of `cols` values.
@@ -595,6 +687,147 @@ pub struct GlimmerAblation {
 }
 
 // ---------------------------------------------------------------------------
+// Native Blackwell cublasLt NVFP4 W4A4 context + converted weights
+// ---------------------------------------------------------------------------
+
+/// Owned cublasLt NVFP4 W4A4 engine context (`barbatos_glimmer_lt_create`).
+///
+/// CUDA-Graph capture safe: every `(rows, out_dim, in_dim, out_bf16)` bucket
+/// must be prewarmed before capture (see `barbatos_glimmer_lt_prewarm`).
+pub struct GlimmerLtCtx {
+    raw: *mut c_void,
+}
+
+// SAFETY: the context owns CUDA handles/workspace; launches are serialized on
+// the caller's CUDA stream and the pointer is never dereferenced on the host.
+unsafe impl Send for GlimmerLtCtx {}
+unsafe impl Sync for GlimmerLtCtx {}
+
+impl GlimmerLtCtx {
+    /// Create the engine context with `workspace_bytes` (0 selects the 64 MiB
+    /// default). Returns an error when the context is NULL.
+    pub fn create(workspace_bytes: usize) -> Result<Self> {
+        let raw = unsafe { ffi::barbatos_glimmer_lt_create(workspace_bytes) };
+        if raw.is_null() {
+            bail!(
+                "barbatos_glimmer_lt_create returned NULL (workspace_bytes={workspace_bytes})"
+            );
+        }
+        Ok(Self {
+            raw: raw as *mut c_void,
+        })
+    }
+
+    /// Create with the canonical 64 MiB workspace.
+    pub fn with_default_workspace() -> Result<Self> {
+        Self::create(ffi::BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES)
+    }
+
+    /// Raw opaque `BarbatosGlimmerLtCtx*`.
+    #[inline]
+    pub fn raw_ctx(&self) -> *mut ffi::BarbatosGlimmerLtCtx {
+        self.raw as *mut ffi::BarbatosGlimmerLtCtx
+    }
+
+    /// Raw `void*` context pointer.
+    #[inline]
+    pub fn raw_void(&self) -> *mut c_void {
+        self.raw
+    }
+
+    /// Prewarm one GEMM bucket (idempotent; call before CUDA graph capture).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm(
+        &self,
+        rows: usize,
+        out_dim: usize,
+        in_dim: usize,
+        out_bf16: bool,
+    ) -> Result<()> {
+        check_rc(
+            "barbatos_glimmer_lt_prewarm",
+            unsafe {
+                ffi::barbatos_glimmer_lt_prewarm(
+                    self.raw_ctx(),
+                    rows as i32,
+                    out_dim as i32,
+                    in_dim as i32,
+                    i32::from(out_bf16),
+                )
+            },
+        )
+    }
+}
+
+impl Drop for GlimmerLtCtx {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::barbatos_glimmer_lt_destroy(self.raw as *mut ffi::BarbatosGlimmerLtCtx) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// One NVFP4 matrix converted to the native cublasLt W4A4 layout: linear E2M1
+/// codes `[out_dim, in_dim/2]` + 128x4 swizzled UE4M3 scales.
+pub struct GlimmerLtWeight {
+    pub codes: DeviceBuf,
+    pub scales: DeviceBuf,
+    pub gscale: f32,
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
+impl GlimmerLtWeight {
+    /// Total device bytes of the converted weight.
+    pub fn bytes_total(&self) -> u64 {
+        (self.codes.bytes() + self.scales.bytes()) as u64
+    }
+}
+
+/// Convert a Barbatos 36-byte NVFP4 `[out_dim, in_dim]` matrix into the native
+/// cublasLt layout (async on `stream`; caller syncs before use).
+fn convert_lt_weight(
+    w_36b: *const c_void,
+    gscale: f32,
+    out_dim: usize,
+    in_dim: usize,
+    stream: &CudaStream,
+) -> Result<GlimmerLtWeight> {
+    let codes_bytes =
+        unsafe { ffi::barbatos_glimmer_lt_weight_codes_bytes(out_dim as i32, in_dim as i32) };
+    let scales_bytes =
+        unsafe { ffi::barbatos_glimmer_lt_weight_scales_bytes(out_dim as i32, in_dim as i32) };
+    if codes_bytes == 0 || scales_bytes == 0 {
+        bail!("glimmer lt convert_weight: invalid shape {out_dim} x {in_dim}");
+    }
+    let mut codes = DeviceBuf::alloc(codes_bytes)
+        .with_context(|| format!("allocating lt weight codes [{out_dim}, {in_dim}]"))?;
+    let mut scales = DeviceBuf::alloc(scales_bytes)
+        .with_context(|| format!("allocating lt weight scales [{out_dim}, {in_dim}]"))?;
+    check_rc(
+        "barbatos_glimmer_lt_convert_weight",
+        unsafe {
+            ffi::barbatos_glimmer_lt_convert_weight(
+                w_36b,
+                codes.as_mut_ptr() as *mut u8,
+                scales.as_mut_ptr() as *mut u8,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw(),
+            )
+        },
+    )?;
+    Ok(GlimmerLtWeight {
+        codes,
+        scales,
+        gscale,
+        out_dim,
+        in_dim,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Layer weights
 // ---------------------------------------------------------------------------
 
@@ -618,6 +851,14 @@ pub struct GlimmerLayerWeights {
     pub down_gscale: f32,
     pub ablate_attn: Option<GlimmerAblation>,
     pub ablate_mlp: Option<GlimmerAblation>,
+    /// Native cublasLt W4A4 copy of the fused QKVG matrix `[8704, 6656]`.
+    pub lt_qkvg: Option<GlimmerLtWeight>,
+    /// Native cublasLt W4A4 copy of `o_proj` `[6656, 4096]`.
+    pub lt_o: Option<GlimmerLtWeight>,
+    /// Native cublasLt W4A4 copy of the fused GateUp matrix `[39936, 6656]`.
+    pub lt_gate_up: Option<GlimmerLtWeight>,
+    /// Native cublasLt W4A4 copy of `ffn_down` `[6656, 19968]`.
+    pub lt_down: Option<GlimmerLtWeight>,
 }
 
 impl GlimmerLayerWeights {
@@ -662,6 +903,18 @@ impl GlimmerLayerWeights {
     /// Ablation rank in effect for the FFN post-norm (0 = none).
     pub fn mlp_ablation_rank(&self) -> usize {
         self.ablate_mlp.as_ref().map_or(0, |a| a.rank)
+    }
+
+    /// True when this layer has both native cublasLt attention weights.
+    #[inline]
+    pub fn has_lt_attn(&self) -> bool {
+        self.lt_qkvg.is_some() && self.lt_o.is_some()
+    }
+
+    /// True when this layer has both native cublasLt MLP weights.
+    #[inline]
+    pub fn has_lt_mlp(&self) -> bool {
+        self.lt_gate_up.is_some() && self.lt_down.is_some()
     }
 }
 
@@ -741,6 +994,12 @@ fn upload_tensor(
             .with_context(|| format!("syncing {what} '{name}'"))?;
     }
     Ok(dev)
+}
+
+/// Replace `buf` with a zero-byte allocation, freeing its VRAM.
+fn free_device_buf(buf: &mut DeviceBuf) -> Result<()> {
+    *buf = DeviceBuf::alloc(0).context("allocating empty glimmer buffer")?;
+    Ok(())
 }
 
 /// Build one [`GlimmerProjection`] from `parts = [(suffix, rows)]`, fusing the
@@ -870,6 +1129,18 @@ pub struct GlimmerWeights {
     pub bytes_total: u64,
     /// Number of projections that were fused into single buffers.
     pub fused_projections: usize,
+    /// Native Blackwell cublasLt NVFP4 W4A4 engine context (None when disabled
+    /// via `BARBATOS_GLIMMER_CUBLASLT=0` or when creation failed).
+    pub lt_ctx: Option<GlimmerLtCtx>,
+    /// True when the cublasLt engine also runs QKVG / O / LMHead (default).
+    /// False routes only the MLP through cublasLt.
+    pub lt_all: bool,
+    /// Minimum flat-batch rows for the cublasLt W4A4 path (default 4).
+    pub lt_min_m: usize,
+    /// True when GQA uses the FlashDecoding Split-K kernel.
+    pub splitk_gqa: bool,
+    /// Native cublasLt W4A4 copy of the untied LM head `[n_vocab, n_embd]`.
+    pub lt_output: Option<GlimmerLtWeight>,
 }
 
 impl GlimmerWeights {
@@ -964,6 +1235,35 @@ impl GlimmerWeights {
             stream,
             "glimmer output_norm",
         )?;
+
+        // ---- Native Blackwell cublasLt NVFP4 W4A4 engine ----
+        let lt_all = cublaslt_all_by_env();
+        let lt_min_m = cublaslt_min_m_from_env();
+        let splitk_gqa = splitk_gqa_by_env();
+        let lt_ctx = if cublaslt_enabled_by_env() {
+            match GlimmerLtCtx::with_default_workspace() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "glimmer cublasLt context creation failed; using NVFP4 fallback"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let lt_output = match lt_ctx.as_ref() {
+            Some(_) => Some(convert_lt_weight(
+                output.as_ptr(),
+                output_gscale,
+                vocab,
+                h,
+                stream,
+            )?),
+            None => None,
+        };
 
         // ---- Per-layer tensors ----
         let ablation_rank = if cfg.ablation_enabled {
@@ -1098,15 +1398,74 @@ impl GlimmerWeights {
                 down_gscale,
                 ablate_attn,
                 ablate_mlp,
+                lt_qkvg: None,
+                lt_o: None,
+                lt_gate_up: None,
+                lt_down: None,
             });
         }
 
+        // ---- Convert every layer matrix to the native cublasLt layout ----
+        if lt_ctx.is_some() {
+            for lw in layers.iter_mut() {
+                if lw.qkvg.fused {
+                    let w_ptr = lw.qkvg.buf.as_ptr();
+                    let gs = lw.qkvg.gscale;
+                    lw.lt_qkvg = Some(convert_lt_weight(w_ptr, gs, qkvg_dim, h, stream)?);
+                }
+                let o_ptr = lw.o_proj.as_ptr();
+                let o_gs = lw.o_gscale;
+                lw.lt_o = Some(convert_lt_weight(o_ptr, o_gs, h, q_dim, stream)?);
+                if lw.gate_up.fused {
+                    let w_ptr = lw.gate_up.buf.as_ptr();
+                    let gs = lw.gate_up.gscale;
+                    lw.lt_gate_up =
+                        Some(convert_lt_weight(w_ptr, gs, gate_up_dim, h, stream)?);
+                }
+                let d_ptr = lw.down.as_ptr();
+                let d_gs = lw.down_gscale;
+                lw.lt_down = Some(convert_lt_weight(d_ptr, d_gs, h, ff, stream)?);
+            }
+            // The conversions read the 36-byte buffers asynchronously on `stream`.
+            stream
+                .sync()
+                .context("syncing glimmer cublasLt weight conversions")?;
+        }
+
+        // Optional VRAM reclaim: drop the per-layer 36-byte copies once the
+        // cublasLt weights exist (only safe when every layer path uses cublasLt).
+        if lt_ctx.is_some() && lt_all && lt_min_m <= 1 && drop_36b_by_env() {
+            for lw in layers.iter_mut() {
+                if lw.lt_qkvg.is_some() {
+                    free_device_buf(&mut lw.qkvg.buf)?;
+                }
+                if lw.lt_gate_up.is_some() {
+                    free_device_buf(&mut lw.gate_up.buf)?;
+                }
+                if lw.lt_o.is_some() {
+                    free_device_buf(&mut lw.o_proj)?;
+                }
+                if lw.lt_down.is_some() {
+                    free_device_buf(&mut lw.down)?;
+                }
+            }
+        }
+
+        let mut lt_bytes = lt_output.as_ref().map_or(0, |w| w.bytes_total());
+        for lw in &layers {
+            for w in [&lw.lt_qkvg, &lw.lt_o, &lw.lt_gate_up, &lw.lt_down]
+                .into_iter()
+                .flatten()
+            {
+                lt_bytes += w.bytes_total();
+            }
+        }
         let bytes_total = Self::compute_loaded_bytes(
             &output_norm,
             &output,
             &token_embd,
             &layers,
-        );
+        ) + lt_bytes;
         Ok(Self {
             geometry: geom,
             token_embd,
@@ -1119,6 +1478,11 @@ impl GlimmerWeights {
             ablation_loaded: ablation_rank > 0,
             bytes_total,
             fused_projections,
+            lt_ctx,
+            lt_all,
+            lt_min_m,
+            splitk_gqa,
+            lt_output,
         })
     }
 
@@ -1160,6 +1524,41 @@ impl GlimmerWeights {
         self.layers
             .iter()
             .all(|l| l.qkvg.fused && l.gate_up.fused)
+    }
+
+    /// True when the cublasLt W4A4 engine is active for a batch of `rows` rows
+    /// (i.e. the context exists and `rows >= lt_min_m`).
+    #[inline]
+    pub fn lt_ready(&self, rows: usize) -> bool {
+        self.lt_ctx.is_some() && rows >= self.lt_min_m
+    }
+
+    /// True when every layer has native cublasLt attention weights.
+    pub fn all_lt_attn_weights(&self) -> bool {
+        self.layers.iter().all(|l| l.has_lt_attn())
+    }
+
+    /// True when every layer has native cublasLt MLP weights.
+    pub fn all_lt_mlp_weights(&self) -> bool {
+        self.layers.iter().all(|l| l.has_lt_mlp())
+    }
+
+    /// True when the attention sublayer may use cublasLt for `rows` rows.
+    #[inline]
+    pub fn lt_attn_ready(&self, rows: usize) -> bool {
+        self.lt_ready(rows) && self.lt_all && self.all_lt_attn_weights()
+    }
+
+    /// True when the MLP sublayer may use cublasLt for `rows` rows.
+    #[inline]
+    pub fn lt_mlp_ready(&self, rows: usize) -> bool {
+        self.lt_ready(rows) && self.all_lt_mlp_weights()
+    }
+
+    /// True when the LM head may use cublasLt for `n_sample` sample rows.
+    #[inline]
+    pub fn lt_head_ready(&self, n_sample: usize) -> bool {
+        self.lt_ready(n_sample) && self.lt_all && self.lt_output.is_some()
     }
 
     /// Suppress the unused-import warning for `check` in purely CPU builds.
@@ -1389,5 +1788,44 @@ mod tests {
         let mut bad = meta_json(0);
         bad["nvfp4_scales"]["blk.0.attn_q.weight"] = json!("nope");
         assert!(glimmer_nvfp4_scales_from_meta(&bad).is_err());
+    }
+
+    #[test]
+    fn cublaslt_env_parsing_defaults_and_overrides() {
+        // Defaults: cublasLt all-shapes ON, min_m 4, Split-K ON, drop 36B OFF.
+        assert!(parse_bool_env_var(None, true));
+        assert!(!parse_bool_env_var(None, false));
+        for v in ["1", "true", "TRUE", "on", "yes", " 1 "] {
+            assert!(parse_bool_env_var(Some(v), false), "{v}");
+        }
+        for v in ["0", "false", "OFF", "no"] {
+            assert!(!parse_bool_env_var(Some(v), true), "{v}");
+        }
+        // Empty / garbage keeps the default.
+        assert!(parse_bool_env_var(Some(""), true));
+        assert!(!parse_bool_env_var(Some("maybe"), false));
+        assert_eq!(parse_min_m_env_var(None), 4);
+        assert_eq!(parse_min_m_env_var(Some("1")), 1);
+        assert_eq!(parse_min_m_env_var(Some(" 4 ")), 4);
+        assert_eq!(parse_min_m_env_var(Some("0")), 4);
+        assert_eq!(parse_min_m_env_var(Some("nope")), 4);
+        assert_eq!(parse_min_m_env_var(Some("-2")), 4);
+        assert_eq!(GLIMMER_CUBLASLT_ENV, "BARBATOS_GLIMMER_CUBLASLT");
+        assert_eq!(GLIMMER_CUBLASLT_ALL_ENV, "BARBATOS_GLIMMER_CUBLASLT_ALL");
+        assert_eq!(GLIMMER_CUBLASLT_MIN_M_ENV, "BARBATOS_GLIMMER_CUBLASLT_MIN_M");
+        assert_eq!(GLIMMER_SPLITK_GQA_ENV, "BARBATOS_GLIMMER_SPLITK_GQA");
+        assert_eq!(GLIMMER_DROP_36B_ENV, "BARBATOS_GLIMMER_DROP_36B");
+        // Env getters agree with the pure parser on the ambient environment.
+        assert_eq!(
+            cublaslt_enabled_by_env(),
+            parse_bool_env_var(
+                std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(),
+                true
+            )
+        );
+        assert_eq!(
+            cublaslt_min_m_from_env(),
+            parse_min_m_env_var(std::env::var(GLIMMER_CUBLASLT_MIN_M_ENV).ok().as_deref())
+        );
     }
 }

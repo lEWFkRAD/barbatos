@@ -2,7 +2,7 @@
 //!
 //! Wires `barbatos_loader::glimmer_tokenizer::{GlimmerTokenizer, GlimmerStreamParser}` and the
 //! `barbatos_core::glimmer::GlimmerExecutor` engine into an OpenAI-compatible `axum`
-//! server supporting up to 64 concurrent sessions with continuous batching, streaming
+//! server supporting up to 256 concurrent sessions with continuous batching, streaming
 //! ATEM recipient-aware deltas (`to=self` -> `reasoning_content`, `to=user` ->
 //! `content`, `to=<tool>` + `<atem:function_calls>` -> OpenAI `tool_calls`), an
 //! OpenAI shape-identical `/v1/telemetry` endpoint for Modesty, and optional native
@@ -53,7 +53,7 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const DEFAULT_MAX_TOKENS: usize = 8192;
 
 /// Concurrent session slot ceiling (`BARBATOS_GLIMMER_MAX_SLOTS`).
-pub const GLIMMER_MAX_SLOTS: usize = 64;
+pub const GLIMMER_MAX_SLOTS: usize = 256;
 /// Default concurrent session slots.
 pub const GLIMMER_DEFAULT_SLOTS: usize = 64;
 /// Default per-session context (`BARBATOS_GLIMMER_MAX_CTX`).
@@ -88,7 +88,7 @@ pub fn built_git_sha() -> &'static str {
 
 #[derive(Clone, Debug)]
 pub struct GlimmerServeConfig {
-    /// Concurrent session slots (`BARBATOS_GLIMMER_MAX_SLOTS`, default 64, clamped 1..=64).
+    /// Concurrent session slots (`BARBATOS_GLIMMER_MAX_SLOTS`, default 64, clamped 1..=256).
     pub max_slots: usize,
     /// Per-session maximum context (`BARBATOS_GLIMMER_MAX_CTX`, default 32768, up to 1048576).
     pub max_ctx: usize,
@@ -272,10 +272,6 @@ impl GlimmerServeConfig {
             "nvfp4"
         }
     }
-
-    pub fn dflash2_enabled(&self) -> bool {
-        self.dflash2_path.is_some()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +371,7 @@ pub fn estimated_weights_bytes(geom: &GlimmerGeometry) -> u64 {
     total
 }
 
-/// VRAM fit table for B = 1, 16, 32, 48, 64 at 4K / 32K / 131K / 1M context.
+/// VRAM fit table for B = 1, 16, 32, 48, 64, 128, 256 at 4K / 32K / 131K / 1M context.
 pub fn glimmer_fit_table(
     geom: &GlimmerGeometry,
     weights_gib: f64,
@@ -392,7 +388,7 @@ pub fn glimmer_fit_table(
     let bpt = kv_bytes_per_token(geom, kv_bf16) as f64;
     let window = geom.sliding_window.max(1) as f64;
     let mut rows = Vec::new();
-    for &sessions in &[1usize, 16, 32, 48, 64] {
+    for &sessions in &[1usize, 16, 32, 48, 64, 128, 256] {
         for &ctx in &[4_096usize, 32_768, 131_072, 1_048_576] {
             let global_tokens = ctx as f64;
             let swa_tokens = (ctx as f64).min(window);
@@ -907,6 +903,7 @@ pub struct GlimmerTirRuntime {
 
 impl GlimmerTirRuntime {
     /// Default: TIR interception OFF (pure OpenAI pass-through).
+    #[allow(dead_code)] // public runtime constructor used by the router helper and tests
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -1062,6 +1059,7 @@ pub struct GlimmerChatRequest {
     #[serde(default)]
     pub tool_choice: Option<Value>,
     #[serde(default)]
+    #[allow(dead_code)] // accepted for OpenAI client compatibility; no Glimmer semantics
     pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
@@ -1096,6 +1094,7 @@ pub struct GlimmerChatRequest {
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
     #[serde(default)]
+    #[allow(dead_code)] // accepted for OpenAI client compatibility; no Glimmer semantics
     pub user: Option<String>,
 }
 
@@ -1119,6 +1118,7 @@ fn effort_token_from_value(v: &Value) -> Option<String> {
 }
 
 /// Template reasoning budget (`reasoning_effort_map` in chat_template.jinja).
+#[allow(dead_code)] // public GLIMMER_REASONING_EFFORTS helper; exercised by unit tests
 pub fn glimmer_reasoning_budget(effort: &str) -> u32 {
     match effort {
         "low" => 8,
@@ -1658,6 +1658,7 @@ struct GlimmerRouterState {
 }
 
 /// Router with TIR interception disabled (GPU-free tests / plain OpenAI proxy).
+#[allow(dead_code)] // public no-TIR router alias used by GPU-free tests
 pub fn build_glimmer_router(engine: Arc<dyn GlimmerSessionEngine>) -> Router {
     build_glimmer_router_with_gate(
         engine,
@@ -1743,12 +1744,52 @@ async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
     }))
 }
 
+/// Local loopback `/v1/telemetry` reads are allowed when no kernel token is configured
+/// (`security_gate` disabled/unconfigured), matching `barbatos :8010/v1/telemetry`.
+/// Browser origins and proxy/forwarding headers are still rejected so a remote page
+/// cannot read loopback telemetry. When a real token IS configured, full token auth is
+/// enforced by `require_control_auth`.
+fn allow_unconfigured_loopback_telemetry(
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(addr) = peer else {
+        return false;
+    };
+    if !barbatos_tir::is_strict_loopback(addr.ip()) {
+        return false;
+    }
+    for (k, v) in headers.iter() {
+        let norm = k.as_str().trim().to_ascii_lowercase().replace('_', "-");
+        if norm == "origin" {
+            return false;
+        }
+        if barbatos_tir::is_forwarding_header(&norm) {
+            return false;
+        }
+        if norm == "sec-fetch-site" {
+            match v.to_str() {
+                Ok(s) if s.trim().eq_ignore_ascii_case("none") => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 async fn handle_telemetry(
     State(state): State<GlimmerRouterState>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<GlimmerTelemetrySnapshot>, (StatusCode, Json<Value>)> {
-    require_control_auth(&state.security_gate, peer.map(|c| c.0), &headers)?;
+    let peer_addr = peer.map(|c| c.0);
+    if !state.security_gate.is_configured()
+        && allow_unconfigured_loopback_telemetry(peer_addr, &headers)
+    {
+        // Local loopback telemetry with no kernel token configured: allow read.
+    } else {
+        require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    }
     let mut t = state.engine.telemetry().finalize();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
@@ -2212,6 +2253,10 @@ struct GlimmerLiveCounters {
     graph_captures: AtomicU64,
     graph_replays: AtomicU64,
     graph_eager_fallbacks: AtomicU64,
+    dflash2_loaded: AtomicBool,
+    dflash2_steps: AtomicU64,
+    dflash2_accepted: AtomicU64,
+    dflash2_proposed: AtomicU64,
     tir_hops: AtomicU64,
     tir_intercepted_calls: AtomicU64,
     shutdown: AtomicBool,
@@ -2223,11 +2268,70 @@ struct LiveTurnJob {
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
 }
 
+/// Incremental UTF-8 decoder for streamed token bytes.
+///
+/// Each decode step appends only the new token's raw bytes (`O(1)` per token instead of
+/// re-decoding the whole generated prefix), emits the longest valid UTF-8 prefix, and
+/// keeps only the incomplete trailing bytes (0..=3) until the next token arrives.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    /// Append raw token bytes and return the newly valid UTF-8 text (possibly empty).
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid])
+                                .expect("valid_up_to prefix is valid UTF-8"),
+                        );
+                        self.pending.drain(..valid);
+                    }
+                    match e.error_len() {
+                        None => break, // incomplete trailing sequence: wait for more bytes
+                        Some(n) => {
+                            // Genuinely invalid bytes: emit replacement chars and move on.
+                            out.push_str(&String::from_utf8_lossy(&self.pending[..n]));
+                            self.pending.drain(..n);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining incomplete bytes lossily (called when the turn finishes).
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
+    }
+}
+
 struct ActiveLiveTurn {
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
     prompt_tokens: usize,
     generated: Vec<i32>,
-    emitted_len: usize,
+    decoder: Utf8StreamDecoder,
     first_token_at: Option<Instant>,
 }
 
@@ -2286,6 +2390,8 @@ impl LiveGlimmerEngine {
             capture_taps: cfg.dflash2_path.is_some(),
             reuse_prefix: true,
             max_new_tokens_default: DEFAULT_MAX_TOKENS,
+            dflash2_path: cfg.dflash2_path.clone(),
+            ..Default::default()
         };
 
         let counters = Arc::new(GlimmerLiveCounters {
@@ -2300,6 +2406,10 @@ impl LiveGlimmerEngine {
             graph_captures: AtomicU64::new(0),
             graph_replays: AtomicU64::new(0),
             graph_eager_fallbacks: AtomicU64::new(0),
+            dflash2_loaded: AtomicBool::new(cfg.dflash2_path.is_some()),
+            dflash2_steps: AtomicU64::new(0),
+            dflash2_accepted: AtomicU64::new(0),
+            dflash2_proposed: AtomicU64::new(0),
             tir_hops: AtomicU64::new(0),
             tir_intercepted_calls: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
@@ -2440,6 +2550,12 @@ fn admit_live_job(
         seed: job.req.sampling.seed,
     };
     let prompt_len = prompt.len();
+    tracing::debug!(
+        effort = %job.req.reasoning_effort,
+        thinking = job.req.thinking,
+        prompt_tokens = prompt_len,
+        "admitting glimmer turn"
+    );
     match exec.admit(&prompt, sampling, job.req.max_tokens.max(1)) {
         Ok(slot) => {
             counters
@@ -2451,7 +2567,7 @@ fn admit_live_job(
                     tx: job.tx,
                     prompt_tokens: prompt_len,
                     generated: Vec::new(),
-                    emitted_len: 0,
+                    decoder: Utf8StreamDecoder::default(),
                     first_token_at: None,
                 },
             );
@@ -2506,22 +2622,29 @@ fn run_live_glimmer_worker(
                 continue;
             };
             turn.generated.push(o.token);
-            // Decode the full generated suffix each step (preserving special framing tokens
-            // <|start|>, <|message|>, <|eom|>, <|eot|> required by GlimmerStreamParser)
-            // and emit only the newly materialised text so multi-byte UTF-8 never splits.
-            let ids: Vec<u32> = turn.generated.iter().map(|&t| t as u32).collect();
-            let full = tokenizer.decode(&ids, false);
-            if full.len() > turn.emitted_len {
-                let delta = full[turn.emitted_len..].to_string();
-                turn.emitted_len = full.len();
+            counters.generated_tokens.fetch_add(1, Ordering::Relaxed);
+            // Incremental O(1) UTF-8 streaming decode: append this token's raw bytes
+            // (special framing tokens <|start|>, <|message|>, <|eom|>, <|eot|> are
+            // preserved verbatim by `token_bytes`) and emit only the newly valid prefix,
+            // keeping at most 1..=3 incomplete trailing UTF-8 bytes for the next token.
+            let delta = turn
+                .decoder
+                .push(tokenizer.token_bytes(o.token as u32));
+            if !delta.is_empty() {
                 if turn.first_token_at.is_none() {
                     turn.first_token_at = Some(Instant::now());
                 }
-                counters.generated_tokens.fetch_add(1, Ordering::Relaxed);
                 let _ = turn.tx.send(GlimmerEngineEvent::Token(delta));
             }
             if o.finished {
-                let turn = active.remove(&o.slot).expect("active turn");
+                let mut turn = active.remove(&o.slot).expect("active turn");
+                let tail = turn.decoder.finish();
+                if !tail.is_empty() {
+                    if turn.first_token_at.is_none() {
+                        turn.first_token_at = Some(Instant::now());
+                    }
+                    let _ = turn.tx.send(GlimmerEngineEvent::Token(tail));
+                }
                 let elapsed = turn
                     .first_token_at
                     .map(|t| t.elapsed().as_secs_f64())
@@ -2560,6 +2683,13 @@ fn run_live_glimmer_worker(
         counters
             .graph_eager_fallbacks
             .store(exec.graph_cache.fallbacks, Ordering::Relaxed);
+        counters
+            .dflash2_loaded
+            .store(exec.dflash2_loaded(), Ordering::Relaxed);
+        let (df_steps, df_acc, df_prop) = exec.dflash2_stats();
+        counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
+        counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
+        counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
     }
 
     for (_, turn) in active.drain() {
@@ -2623,11 +2753,11 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             total_lanes: self.max_slots,
             max_ctx_per_lane: self.max_ctx,
             completed_turns: completed,
-            // DFlash-2 drafter stats land with the Lane-6 sidecar binding.
-            dflash2_loaded: self.dflash2_configured,
-            dflash2_steps: 0,
-            dflash2_accepted_tokens: 0,
-            dflash2_drafted_tokens: 0,
+            dflash2_loaded: self.counters.dflash2_loaded.load(Ordering::Relaxed)
+                || self.dflash2_configured,
+            dflash2_steps: self.counters.dflash2_steps.load(Ordering::Relaxed),
+            dflash2_accepted_tokens: self.counters.dflash2_accepted.load(Ordering::Relaxed),
+            dflash2_drafted_tokens: self.counters.dflash2_proposed.load(Ordering::Relaxed),
             dflash2_accept_rate: 0.0,
             graphs_enabled: self.graphs_enabled,
             graph_captures: self.counters.graph_captures.load(Ordering::Relaxed),
@@ -3069,7 +3199,8 @@ mod tests {
             }
         };
         let cfg = GlimmerServeConfig::from_lookup(0, Some("glimmer-custom"), &env);
-        assert_eq!(cfg.max_slots, GLIMMER_MAX_SLOTS, "slots clamp to 64");
+        assert_eq!(cfg.max_slots, GLIMMER_MAX_SLOTS, "slots clamp to 256");
+        assert_eq!(cfg.max_slots, 256);
         assert_eq!(cfg.max_ctx, GLIMMER_MAX_CTX, "ctx clamp to 1M");
         assert_eq!(cfg.prefill_chunk, 2048);
         assert!(cfg.kv_bf16);
@@ -3368,9 +3499,9 @@ mod tests {
         let geom = sample_geometry();
         let weights_gib = estimated_weights_bytes(&geom) as f64 / GIB;
         let rows = glimmer_fit_table(&geom, weights_gib, 0.0, false);
-        assert_eq!(rows.len(), 20);
+        assert_eq!(rows.len(), 28);
         let batches: Vec<usize> = rows.iter().step_by(4).map(|r| r.sessions).collect();
-        assert_eq!(batches, vec![1, 16, 32, 48, 64]);
+        assert_eq!(batches, vec![1, 16, 32, 48, 64, 128, 256]);
         for r in &rows {
             assert!(matches!(
                 r.context_len,
@@ -3391,6 +3522,9 @@ mod tests {
             .find(|r| r.sessions == 64 && r.context_len == 1_048_576)
             .unwrap();
         assert!(!b64_1m.fits, "B=64 @ 1M must overflow 95.6 GiB: {b64_1m:?}");
+        // 128 and 256 slot rows are present in the inspect fit table.
+        assert!(rows.iter().any(|r| r.sessions == 128 && r.context_len == 4_096 && r.fits));
+        assert!(rows.iter().any(|r| r.sessions == 256 && r.context_len == 4_096 && r.fits));
         // Exactly 39 SWA (l % 4 != 3) and 13 global layers.
         assert_eq!(geom.swa_pattern.iter().filter(|&&s| s).count(), 39);
         // NVFP4 global KV is ~3.55x smaller than BF16 (288 vs 1024 B/token).
@@ -4064,6 +4198,55 @@ mod tests {
              <|start|>tool read_file<|message|><tool_output name=\"read_file\">\nhello\n</tool_output><|eot|>\
              <|start|>assistant"
         );
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_split_multibyte_and_special_tokens() {
+        let mut d = Utf8StreamDecoder::default();
+        assert_eq!(d.push(b"<|start|>"), "<|start|>");
+        assert_eq!(d.push(b"hi"), "hi");
+        assert_eq!(d.push(&[0xC3]), "");
+        assert_eq!(d.push(&[0xA9]), "é");
+        let emoji = "🚀".as_bytes();
+        assert_eq!(d.push(&emoji[..1]), "");
+        assert_eq!(d.push(&emoji[1..3]), "");
+        assert_eq!(d.push(&emoji[3..]), "🚀");
+        assert_eq!(d.push(b"<|eot|>"), "<|eot|>");
+        assert_eq!(d.push(&[0xFF]), "\u{FFFD}");
+        assert_eq!(d.push(b"ok"), "ok");
+        assert_eq!(d.push(&[0xE2, 0x82]), "");
+        assert_eq!(d.finish(), "\u{FFFD}");
+        assert_eq!(d.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn telemetry_unconfigured_allows_local_loopback_read() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![], tok));
+        // build_glimmer_router uses TirSecurityGate::disabled() (no kernel token configured).
+        let app = build_glimmer_router(engine);
+        let (addr, srv) = spawn_server(app);
+        let raw = http_get_raw_with_token(addr, "/v1/telemetry", None).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let t: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(t["arch"], "muse_glimmer");
+        assert_eq!(t["graph_hit_rate"], 0.9884);
+        assert_eq!(t["dflash2_accept_rate"], 0.75);
+        assert_eq!(t["sessions"]["active_turns"], 0);
+        assert_eq!(t["sessions"]["completed_turns"], 0);
+        // Browser Origin header is still rejected on loopback when unconfigured.
+        let raw = http_get_raw_with_token(
+            addr,
+            "/v1/telemetry",
+            Some(("Origin", "http://evil.example")),
+        )
+        .await;
+        let (status, _) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 403, "browser origin must be rejected");
+        srv.abort();
     }
 
     #[test]

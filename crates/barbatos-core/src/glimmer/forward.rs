@@ -50,8 +50,13 @@ use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, Stream
 
 use super::graphs::{graph_key_for_batch, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey};
 use super::kv_pool::GlimmerKvPoolGpu;
-use super::scratch::{check_rc, GlimmerScratch, GLIMMER_SAMPLE_CHUNK_ROWS};
-use super::weights::{GlimmerLayerWeights, GlimmerWeights, GATE_UP_PART_GATE, GATE_UP_PART_UP};
+use super::scratch::{
+    check_rc, gqa_splitk_scratch_bytes, lt_act_codes_bytes, lt_act_scales_bytes, GlimmerScratch,
+    GLIMMER_GQA_MAX_SPLITS, GLIMMER_SAMPLE_CHUNK_ROWS,
+};
+use super::weights::{
+    GlimmerLayerWeights, GlimmerLtWeight, GlimmerWeights, GATE_UP_PART_GATE, GATE_UP_PART_UP,
+};
 
 /// Layers whose post-FFN residual stream is copied for the DFlash-2 drafter
 /// (`target_layer_ids = [1, 13, 25, 37, 49]`).
@@ -320,6 +325,172 @@ fn gemm_nvfp4_q8_1(
 }
 
 // ---------------------------------------------------------------------------
+// Native Blackwell cublasLt NVFP4 W4A4 dispatch
+// ---------------------------------------------------------------------------
+
+/// Quantize `x_f32 [rows, k]` into the shared cublasLt activation scratch
+/// (`lt_act_codes` / `lt_act_scales` / `lt_gscale_dev`). Zero host sync.
+fn lt_quant_f32(
+    scratch: &mut GlimmerScratch,
+    x_f32: *const f32,
+    rows: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let codes_need = lt_act_codes_bytes(rows, k);
+    let scales_need = lt_act_scales_bytes(rows, k);
+    if codes_need > scratch.lt_act_codes.bytes() as u64
+        || scales_need > scratch.lt_act_scales.bytes() as u64
+    {
+        bail!(
+            "glimmer cublasLt activation quant scratch too small for rows={rows}, k={k} \
+             (codes {codes_need}/{}, scales {scales_need}/{})",
+            scratch.lt_act_codes.bytes(),
+            scratch.lt_act_scales.bytes()
+        );
+    }
+    check_rc(
+        "barbatos_glimmer_lt_quant_f32",
+        unsafe {
+            ffi::barbatos_glimmer_lt_quant_f32(
+                x_f32,
+                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                k as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Fused SwiGLU + direct NVFP4 quantize from the BF16 GateUp GEMM output.
+fn lt_swiglu_quant_bf16(
+    scratch: &mut GlimmerScratch,
+    gate_up_bf16: *const c_void,
+    rows: usize,
+    n_ff: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let codes_need = lt_act_codes_bytes(rows, n_ff);
+    let scales_need = lt_act_scales_bytes(rows, n_ff);
+    if codes_need > scratch.lt_act_codes.bytes() as u64
+        || scales_need > scratch.lt_act_scales.bytes() as u64
+    {
+        bail!(
+            "glimmer cublasLt swiglu_quant scratch too small for rows={rows}, n_ff={n_ff}"
+        );
+    }
+    check_rc(
+        "barbatos_glimmer_lt_swiglu_quant_bf16",
+        unsafe {
+            ffi::barbatos_glimmer_lt_swiglu_quant_bf16(
+                gate_up_bf16,
+                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                n_ff as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Pre-quantized NVFP4 GEMM with BF16 output (fused QKVG / O / GateUp / Down).
+#[allow(clippy::too_many_arguments)]
+fn lt_gemm_prequant_bf16(
+    weights: &GlimmerWeights,
+    w: &GlimmerLtWeight,
+    scratch: &GlimmerScratch,
+    out_bf16: *mut c_void,
+    rows: usize,
+    expect_out: usize,
+    expect_in: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let Some(ctx) = weights.lt_ctx.as_ref() else {
+        bail!("glimmer cublasLt gemm_bf16 called without a context");
+    };
+    if w.out_dim != expect_out || w.in_dim != expect_in {
+        bail!(
+            "glimmer cublasLt gemm_bf16 shape mismatch: weight {}x{}, expected {}x{}",
+            w.out_dim,
+            w.in_dim,
+            expect_out,
+            expect_in
+        );
+    }
+    check_rc(
+        "barbatos_glimmer_lt_gemm_prequant_bf16",
+        unsafe {
+            ffi::barbatos_glimmer_lt_gemm_prequant_bf16(
+                ctx.raw_ctx(),
+                w.codes.as_ptr() as *const u8,
+                w.scales.as_ptr() as *const u8,
+                w.gscale,
+                scratch.lt_act_codes.as_ptr() as *const u8,
+                scratch.lt_act_scales.as_ptr() as *const u8,
+                scratch.lt_gscale_dev.as_ptr() as *const f32,
+                out_bf16,
+                scratch.lt_alpha_dev.as_ptr() as *mut f32,
+                rows as i32,
+                w.out_dim as i32,
+                w.in_dim as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Pre-quantized NVFP4 GEMM with FP32 output (LM head).
+#[allow(clippy::too_many_arguments)]
+fn lt_gemm_prequant_f32(
+    weights: &GlimmerWeights,
+    w: &GlimmerLtWeight,
+    scratch: &GlimmerScratch,
+    out_f32: *mut f32,
+    rows: usize,
+    expect_out: usize,
+    expect_in: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let Some(ctx) = weights.lt_ctx.as_ref() else {
+        bail!("glimmer cublasLt gemm_f32 called without a context");
+    };
+    if w.out_dim != expect_out || w.in_dim != expect_in {
+        bail!(
+            "glimmer cublasLt gemm_f32 shape mismatch: weight {}x{}, expected {}x{}",
+            w.out_dim,
+            w.in_dim,
+            expect_out,
+            expect_in
+        );
+    }
+    check_rc(
+        "barbatos_glimmer_lt_gemm_prequant_f32",
+        unsafe {
+            ffi::barbatos_glimmer_lt_gemm_prequant_f32(
+                ctx.raw_ctx(),
+                w.codes.as_ptr() as *const u8,
+                w.scales.as_ptr() as *const u8,
+                w.gscale,
+                scratch.lt_act_codes.as_ptr() as *const u8,
+                scratch.lt_act_scales.as_ptr() as *const u8,
+                scratch.lt_gscale_dev.as_ptr() as *const f32,
+                out_f32,
+                scratch.lt_alpha_dev.as_ptr() as *mut f32,
+                rows as i32,
+                w.out_dim as i32,
+                w.in_dim as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Stage helpers
 // ---------------------------------------------------------------------------
 
@@ -435,6 +606,92 @@ fn qkvg_projection(
     }
 }
 
+/// Gated GQA attention: `scratch.q` / `scratch.attn_gate` -> `scratch.attn_out`.
+///
+/// Uses the FlashDecoding Split-K kernel when `weights.splitk_gqa` is set
+/// (default) and the standard single-CTA kernel otherwise.
+fn gqa_attention(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    lw: &GlimmerLayerWeights,
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let geom = &weights.geometry;
+    let layer = lw.layer;
+    let is_swa = kv_pool.is_swa_layer(layer);
+    let kv_cap = kv_pool.kv_cap_for(layer);
+    let kv_nvfp4 = i32::from(kv_pool.kv_nvfp4);
+    let k_ptrs = kv_pool.slot_k_ptrs(layer);
+    let v_ptrs = kv_pool.slot_v_ptrs(layer);
+    if k_ptrs.is_null() || v_ptrs.is_null() {
+        bail!("glimmer forward: layer {layer} has no KV pointer table");
+    }
+
+    if weights.splitk_gqa {
+        let splits = GLIMMER_GQA_MAX_SPLITS;
+        let need = gqa_splitk_scratch_bytes(rows, geom.n_head, splits);
+        if need > scratch.gqa_splitk_scratch.bytes() as u64 {
+            bail!(
+                "glimmer Split-K GQA scratch {need} B exceeds preallocated {} B (rows={rows})",
+                scratch.gqa_splitk_scratch.bytes()
+            );
+        }
+        check_rc(
+            "barbatos_glimmer_gqa_attn_gate_splitk_f32",
+            unsafe {
+                ffi::barbatos_glimmer_gqa_attn_gate_splitk_f32(
+                    f32p(&scratch.q),
+                    f32p(&scratch.attn_gate),
+                    i32p(&scratch.slot_ids_dev),
+                    i32p(&scratch.positions_dev),
+                    k_ptrs,
+                    v_ptrs,
+                    f32m(&mut scratch.attn_out),
+                    rows as i32,
+                    geom.n_head as i32,
+                    geom.n_head_kv as i32,
+                    geom.head_dim as i32,
+                    geom.attn_scale(),
+                    is_swa,
+                    geom.sliding_window as i32,
+                    kv_cap,
+                    kv_nvfp4,
+                    cvoidm(&mut scratch.gqa_splitk_scratch),
+                    splits as i32,
+                    stream.raw(),
+                )
+            },
+        )
+    } else {
+        check_rc(
+            "barbatos_glimmer_gqa_attn_gate_f32",
+            unsafe {
+                ffi::barbatos_glimmer_gqa_attn_gate_f32(
+                    f32p(&scratch.q),
+                    f32p(&scratch.attn_gate),
+                    i32p(&scratch.slot_ids_dev),
+                    i32p(&scratch.positions_dev),
+                    k_ptrs,
+                    v_ptrs,
+                    f32m(&mut scratch.attn_out),
+                    rows as i32,
+                    geom.n_head as i32,
+                    geom.n_head_kv as i32,
+                    geom.head_dim as i32,
+                    geom.attn_scale(),
+                    is_swa,
+                    geom.sliding_window as i32,
+                    kv_cap,
+                    kv_nvfp4,
+                    stream.raw(),
+                )
+            },
+        )
+    }
+}
+
 /// QK-norm + RoPE + KV cache write, then gated GQA into `scratch.attn_out`.
 fn attention(
     weights: &GlimmerWeights,
@@ -481,31 +738,7 @@ fn attention(
         },
     )?;
 
-    check_rc(
-        "barbatos_glimmer_gqa_attn_gate_f32",
-        unsafe {
-            ffi::barbatos_glimmer_gqa_attn_gate_f32(
-                f32p(&scratch.q),
-                f32p(&scratch.attn_gate),
-                i32p(&scratch.slot_ids_dev),
-                i32p(&scratch.positions_dev),
-                k_ptrs,
-                v_ptrs,
-                f32m(&mut scratch.attn_out),
-                rows as i32,
-                geom.n_head as i32,
-                geom.n_head_kv as i32,
-                geom.head_dim as i32,
-                geom.attn_scale(),
-                is_swa,
-                geom.sliding_window as i32,
-                kv_cap,
-                kv_nvfp4,
-                stream.raw(),
-            )
-        },
-    )?;
-    Ok(())
+    gqa_attention(weights, kv_pool, lw, scratch, rows, stream)
 }
 
 /// Fused `post_ablate_rmsnorm_add`: optional rank-1/2 ablation, post-norm and
@@ -544,6 +777,154 @@ fn post_norm_add(
                 stream.raw(),
             )
         },
+    )
+}
+
+/// Fused `post_ablate_rmsnorm_add` reading the sublayer output as BF16 (from a
+/// cublasLt O_proj / Down GEMM), writing the residual add into `scratch.x`.
+fn post_norm_add_bf16(
+    sublayer_out_bf16: *const u16,
+    post_norm_w: *const f32,
+    ablate_v: Option<*const f32>,
+    ablate_s: Option<*const f32>,
+    ablate_rank: usize,
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    post_eps: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_embd = scratch.n_embd;
+    let v_ptr: *const f32 = ablate_v.unwrap_or(std::ptr::null());
+    let s_ptr: *const f32 = ablate_s.unwrap_or(std::ptr::null());
+    let x = f32m(&mut scratch.x);
+    check_rc(
+        "barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32",
+        unsafe {
+            ffi::barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32(
+                sublayer_out_bf16,
+                post_norm_w,
+                v_ptr,
+                s_ptr,
+                ablate_rank as i32,
+                x,
+                rows as i32,
+                n_embd as i32,
+                post_eps,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Native cublasLt attention sublayer:
+/// fused QKVG GEMM (BF16) -> split_qkvg (QK-norm + RoPE + KV write) ->
+/// gated GQA -> O_proj GEMM (BF16) -> BF16 post-ablate/post-norm/add.
+fn attn_sublayer_lt(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    lw: &GlimmerLayerWeights,
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let geom = &weights.geometry;
+    let layer = lw.layer;
+    let (Some(lt_qkvg), Some(lt_o)) = (lw.lt_qkvg.as_ref(), lw.lt_o.as_ref()) else {
+        bail!("glimmer layer {layer}: cublasLt attention weights missing");
+    };
+    let is_swa = kv_pool.is_swa_layer(layer);
+    let kv_cap = kv_pool.kv_cap_for(layer);
+    let kv_nvfp4 = i32::from(kv_pool.kv_nvfp4);
+    let k_ptrs = kv_pool.slot_k_ptrs(layer);
+    let v_ptrs = kv_pool.slot_v_ptrs(layer);
+    if k_ptrs.is_null() || v_ptrs.is_null() {
+        bail!("glimmer forward: layer {layer} has no KV pointer table");
+    }
+
+    // 1. Quantize x_norm ONCE for the fused QKVG GEMM.
+    let x_norm = f32p(&scratch.x_norm);
+    lt_quant_f32(scratch, x_norm, rows, geom.n_embd, stream)?;
+
+    // 2. ONE GEMM for Q, K, V and attn_gate -> BF16 [rows, 8704].
+    let qkvg_out = scratch.lt_qkvg_bf16.as_mut_ptr();
+    lt_gemm_prequant_bf16(
+        weights,
+        lt_qkvg,
+        scratch,
+        qkvg_out,
+        rows,
+        geom.qkvg_dim(),
+        geom.n_embd,
+        stream,
+    )?;
+
+    // 3. Split + QK-norm + RoPE + KV write from the BF16 QKVG buffer.
+    let qkvg_in = scratch.lt_qkvg_bf16.as_ptr() as *const u16;
+    check_rc(
+        "barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16",
+        unsafe {
+            ffi::barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
+                qkvg_in,
+                f32m(&mut scratch.q),
+                f32m(&mut scratch.attn_gate),
+                i32p(&scratch.slot_ids_dev),
+                i32p(&scratch.positions_dev),
+                k_ptrs,
+                v_ptrs,
+                rows as i32,
+                geom.n_head as i32,
+                geom.n_head_kv as i32,
+                geom.head_dim as i32,
+                geom.rms_norm_eps,
+                geom.qk_scale_factor,
+                lw.rope_theta,
+                is_swa,
+                kv_cap,
+                kv_nvfp4,
+                stream.raw(),
+            )
+        },
+    )?;
+
+    // 4. Gated GQA (Split-K FlashDecoding when enabled).
+    gqa_attention(weights, kv_pool, lw, scratch, rows, stream)?;
+
+    // 5. Quantize attn_out -> ONE BF16 O_proj GEMM.
+    let attn_out = f32p(&scratch.attn_out);
+    lt_quant_f32(scratch, attn_out, rows, geom.q_dim(), stream)?;
+    let o_out = scratch.lt_o_bf16.as_mut_ptr();
+    lt_gemm_prequant_bf16(
+        weights,
+        lt_o,
+        scratch,
+        o_out,
+        rows,
+        geom.n_embd,
+        geom.q_dim(),
+        stream,
+    )?;
+
+    // 6. Fused post-ablate + post-norm + residual add from BF16.
+    let sub = scratch.lt_o_bf16.as_ptr() as *const u16;
+    let norm_w = f32p(&lw.post_attn_norm);
+    let rank = lw.attn_ablation_rank();
+    let (av, as_) = match (&lw.ablate_attn, rank) {
+        (Some(ab), r) if r > 0 => (
+            Some(ab.v.as_ptr() as *const f32),
+            Some(ab.s.as_ptr() as *const f32),
+        ),
+        _ => (None, None),
+    };
+    post_norm_add_bf16(
+        sub,
+        norm_w,
+        av,
+        as_,
+        rank,
+        scratch,
+        rows,
+        geom.post_norm_eps,
+        stream,
     )
 }
 
@@ -718,6 +1099,97 @@ fn ffn_sublayer(
     )
 }
 
+/// Native cublasLt FFN sublayer:
+/// `ffn_norm` -> quant -> ONE fused GateUp GEMM (BF16) -> fused SwiGLU +
+/// NVFP4 quantize -> ONE Down GEMM (BF16) -> BF16 post-ablate/post-norm/add.
+fn ffn_sublayer_lt(
+    weights: &GlimmerWeights,
+    lw: &GlimmerLayerWeights,
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let geom = &weights.geometry;
+    let n_embd = geom.n_embd;
+    let n_ff = geom.n_ff;
+    let layer = lw.layer;
+    let (Some(lt_gate_up), Some(lt_down)) = (lw.lt_gate_up.as_ref(), lw.lt_down.as_ref()) else {
+        bail!("glimmer layer {layer}: cublasLt MLP weights missing");
+    };
+
+    check_rc(
+        "barbatos_glimmer_rmsnorm_f32(ffn_norm)",
+        unsafe {
+            ffi::barbatos_glimmer_rmsnorm_f32(
+                f32p(&scratch.x),
+                f32p(&lw.ffn_norm),
+                f32m(&mut scratch.x_norm),
+                rows as i32,
+                n_embd as i32,
+                geom.rms_norm_eps,
+                stream.raw(),
+            )
+        },
+    )?;
+
+    // 1. Quantize x_norm ONCE for the fused GateUp GEMM.
+    let x_norm = f32p(&scratch.x_norm);
+    lt_quant_f32(scratch, x_norm, rows, n_embd, stream)?;
+
+    // 2. ONE GEMM for both gate and up -> BF16 [rows, 39936].
+    let gu_out = scratch.lt_gate_up_bf16.as_mut_ptr();
+    lt_gemm_prequant_bf16(
+        weights,
+        lt_gate_up,
+        scratch,
+        gu_out,
+        rows,
+        geom.gate_up_dim(),
+        n_embd,
+        stream,
+    )?;
+
+    // 3. Fused SwiGLU + direct NVFP4 quantize (no 19968-wide FP32 buffer).
+    let gu_in = scratch.lt_gate_up_bf16.as_ptr();
+    lt_swiglu_quant_bf16(scratch, gu_in, rows, n_ff, stream)?;
+
+    // 4. ONE Down GEMM with BF16 output.
+    let d_out = scratch.lt_down_bf16.as_mut_ptr();
+    lt_gemm_prequant_bf16(
+        weights,
+        lt_down,
+        scratch,
+        d_out,
+        rows,
+        n_embd,
+        n_ff,
+        stream,
+    )?;
+
+    // 5. Fused post-ablate + post-norm + residual add from BF16.
+    let sub = scratch.lt_down_bf16.as_ptr() as *const u16;
+    let norm_w = f32p(&lw.post_ffn_norm);
+    let rank = lw.mlp_ablation_rank();
+    let (av, as_) = match (&lw.ablate_mlp, rank) {
+        (Some(ab), r) if r > 0 => (
+            Some(ab.v.as_ptr() as *const f32),
+            Some(ab.s.as_ptr() as *const f32),
+        ),
+        _ => (None, None),
+    };
+    post_norm_add_bf16(
+        sub,
+        norm_w,
+        av,
+        as_,
+        rank,
+        scratch,
+        rows,
+        geom.post_norm_eps,
+        stream,
+    )
+}
+
 /// Copy the post-layer residual stream into tap `k` of `scratch.tap_out`.
 fn copy_tap(scratch: &mut GlimmerScratch, k: usize, rows: usize, stream: &CudaStream) -> Result<()> {
     let n_embd = scratch.n_embd;
@@ -774,16 +1246,22 @@ fn layer_forward(
     )?;
 
     // 2. QKVG projection (fused weight matrix, single activation quant).
-    qkvg_projection(lw, scratch, rows, stream)?;
-
     // 3. QK-norm + RoPE/NoPE + KV write, fused gated GQA.
-    attention(weights, kv_pool, lw, scratch, rows, stream)?;
-
     // 4. O projection + fused post-ablate + post-norm + residual add.
-    attn_sublayer(weights, lw, scratch, rows, stream)?;
+    if weights.lt_attn_ready(rows) && lw.has_lt_attn() {
+        attn_sublayer_lt(weights, kv_pool, lw, scratch, rows, stream)?;
+    } else {
+        qkvg_projection(lw, scratch, rows, stream)?;
+        attention(weights, kv_pool, lw, scratch, rows, stream)?;
+        attn_sublayer(weights, lw, scratch, rows, stream)?;
+    }
 
     // 5. FFN norm + fused gate/up/SwiGLU + down + post-ablate/norm/add.
-    ffn_sublayer(weights, lw, scratch, rows, stream)?;
+    if weights.lt_mlp_ready(rows) && lw.has_lt_mlp() {
+        ffn_sublayer_lt(weights, lw, scratch, rows, stream)?;
+    } else {
+        ffn_sublayer(weights, lw, scratch, rows, stream)?;
+    }
 
     // 6. Optional DFlash-2 hidden tap.
     if let Some(k) = tap_index_for_layer(layer) {
@@ -864,21 +1342,40 @@ fn head(
     }
 
     // LM head over the n_sample compacted rows.
-    let w_head = cvoidp(&weights.output);
-    let gs_head = weights.output_gscale;
-    let x_in = f32p(&scratch.x_norm);
-    let logits_out = f32m(&mut scratch.logits);
-    gemm_nvfp4(
-        w_head,
-        gs_head,
-        x_in,
-        logits_out,
-        n_sample,
-        n_vocab,
-        n_embd,
-        scratch,
-        stream,
-    )?;
+    if weights.lt_head_ready(n_sample) {
+        let Some(lt_head) = weights.lt_output.as_ref() else {
+            bail!("glimmer head: cublasLt LM head weights missing");
+        };
+        let x_in = f32p(&scratch.x_norm);
+        lt_quant_f32(scratch, x_in, n_sample, n_embd, stream)?;
+        let logits_out = scratch.logits.as_mut_ptr() as *mut f32;
+        lt_gemm_prequant_f32(
+            weights,
+            lt_head,
+            scratch,
+            logits_out,
+            n_sample,
+            n_vocab,
+            n_embd,
+            stream,
+        )?;
+    } else {
+        let w_head = cvoidp(&weights.output);
+        let gs_head = weights.output_gscale;
+        let x_in = f32p(&scratch.x_norm);
+        let logits_out = f32m(&mut scratch.logits);
+        gemm_nvfp4(
+            w_head,
+            gs_head,
+            x_in,
+            logits_out,
+            n_sample,
+            n_vocab,
+            n_embd,
+            scratch,
+            stream,
+        )?;
+    }
 
     // Softcap: v = softcap * tanh((v * output_multiplier) / softcap).
     check_rc(
@@ -982,6 +1479,7 @@ pub fn graph_flags(
 ) -> GlimmerGraphFlags {
     let all_qkvg_fused = weights.layers.iter().all(|l| l.qkvg.fused);
     let all_gate_up_fused = weights.layers.iter().all(|l| l.gate_up.fused);
+    let lt_ctx_on = weights.lt_ctx.is_some();
     GlimmerGraphFlags {
         kv_nvfp4: kv_pool.kv_nvfp4,
         ablation: weights.ablation_loaded,
@@ -989,6 +1487,9 @@ pub fn graph_flags(
         fused_qkvg: all_qkvg_fused,
         fused_gate_up: all_gate_up_fused,
         sample_topkp: sample_mode.is_topkp(),
+        use_lt_mlp: lt_ctx_on && weights.all_lt_mlp_weights(),
+        use_lt_attn: lt_ctx_on && weights.lt_all && weights.all_lt_attn_weights(),
+        use_splitk: weights.splitk_gqa,
     }
 }
 
@@ -1007,6 +1508,32 @@ pub fn forward_batch(
 ) -> Result<()> {
     batch.validate()?;
     forward_inner(weights, kv_pool, scratch, batch, sample_mode, stream)
+}
+
+/// Prewarm every cublasLt GEMM bucket a decode graph of `rows` rows will run
+/// (QKVG, O, GateUp, Down BF16 outputs; LM head F32 output). MUST be called
+/// BEFORE `StreamCaptureGuard::begin` for every captured bucket.
+fn prewarm_lt_buckets(weights: &GlimmerWeights, rows: usize, n_sample: usize) -> Result<()> {
+    let Some(ctx) = weights.lt_ctx.as_ref() else {
+        return Ok(());
+    };
+    if rows < weights.lt_min_m {
+        return Ok(());
+    }
+    let g = &weights.geometry;
+    let buckets = [
+        (rows, g.qkvg_dim(), g.n_embd, true),
+        (rows, g.n_embd, g.q_dim(), true),
+        (rows, g.gate_up_dim(), g.n_embd, true),
+        (rows, g.n_embd, g.n_ff, true),
+    ];
+    for (r, out_dim, in_dim, out_bf16) in buckets {
+        ctx.prewarm(r, out_dim, in_dim, out_bf16)?;
+    }
+    if n_sample >= weights.lt_min_m {
+        ctx.prewarm(n_sample, g.n_vocab, g.n_embd, false)?;
+    }
+    Ok(())
 }
 
 /// Capture `body` into a `CudaGraphExec`. The caller must have drained
@@ -1042,6 +1569,9 @@ pub fn forward_batch_with_graph_cache(
 
     if let (Some(key), false) = (key, cache.capture_disabled()) {
         if !cache.contains_key(key) {
+            // Every cublasLt bucket executed inside capture must be prewarmed
+            // BEFORE capture begins (host-side plan build / heuristic query).
+            prewarm_lt_buckets(weights, batch.tokens.len(), batch.n_sample())?;
             // The capture stream must be idle before capture begins.
             stream.sync()?;
             match capture_graph_once(stream, || {
@@ -1200,6 +1730,9 @@ mod tests {
             fused_qkvg: true,
             fused_gate_up: true,
             sample_topkp: false,
+            use_lt_mlp: false,
+            use_lt_attn: false,
+            use_splitk: false,
         };
         // Pure flag equality semantics the forward path relies on.
         assert_ne!(
@@ -1213,6 +1746,27 @@ mod tests {
             f,
             GlimmerGraphFlags {
                 sample_topkp: true,
+                ..f
+            }
+        );
+        assert_ne!(
+            f,
+            GlimmerGraphFlags {
+                use_lt_mlp: true,
+                ..f
+            }
+        );
+        assert_ne!(
+            f,
+            GlimmerGraphFlags {
+                use_lt_attn: true,
+                ..f
+            }
+        );
+        assert_ne!(
+            f,
+            GlimmerGraphFlags {
+                use_splitk: true,
                 ..f
             }
         );

@@ -54,7 +54,7 @@ pub const GLIMMER_KV_BF16_BYTES_PER_HEAD: usize = 256;
 /// Minimum SWA ring capacity (covers window 2048 + a 2048-row prefill chunk).
 pub const GLIMMER_SWA_MIN_CAP: usize = 4096;
 /// Hard cap on concurrently resident sessions in one KV pool.
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 128;
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 256;
 /// Env switch: force BF16 global KV (parity / debug) instead of QAD NVFP4.
 pub const GLIMMER_KV_BF16_ENV: &str = "BARBATOS_GLIMMER_KV_BF16";
 
@@ -893,9 +893,9 @@ mod tests {
         let geom = GlimmerGeometry::stock();
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(0, 4096, 64)).is_err());
         assert!(
-            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(129, 4096, 64)).is_err()
+            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(257, 4096, 64)).is_err()
         );
-        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(128, 4096, 64)).is_ok());
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(256, 4096, 64)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 0, 64)).is_err());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 4096, 0)).is_err());
     }

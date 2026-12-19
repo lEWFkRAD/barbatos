@@ -38,6 +38,8 @@ pub const BARBATOS_GLIMMER_KV_NVFP4_SUBBLOCK_ELEMS: i32 = 16;
 pub const BARBATOS_GLIMMER_KV_NVFP4_SUBBLOCKS: i32 = 8;
 /// Bytes per 128-dim QAD unit-scale NVFP4 KV head (8 scale bytes + 64 code bytes).
 pub const BARBATOS_GLIMMER_KV_NVFP4_HEAD_BYTES: i32 = 72;
+/// Floats per FlashDecoding Split-K GQA partial: o[128], m, l, padded to 136.
+pub const BARBATOS_GLIMMER_GQA_SPLIT_PARTIAL_FLOATS: i32 = 136;
 
 // ---- Error codes ----
 pub const BARBATOS_GLIMMER_OK: i32 = 0;
@@ -90,6 +92,33 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    /// Same fused ablation + post-RMSNorm + residual add, reading `sublayer_out` as BF16
+    /// (e.g. directly from a cublasLt BF16 O_proj / Down output). Requires 8-byte aligned
+    /// `sublayer_out_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32(
+        sublayer_out_bf16: *const u16,
+        post_norm_w: *const f32,
+        ablate_v: *const f32,
+        ablate_s: *const f32,
+        ablate_rank: i32,
+        residual_inout: *mut f32,
+        rows: i32,
+        dim: i32,
+        post_eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    // ---- 2b. BF16 -> FP32 conversion helper ----
+    /// `out_f32[i] = bf16_to_f32(in_bf16[i])` for `n` elements (128-bit vectorized).
+    /// Requires 16-byte aligned pointers.
+    pub fn barbatos_glimmer_bf16_to_f32(
+        in_bf16: *const u16,
+        out_f32: *mut f32,
+        n: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- 4. QK RMSNorm + RoPE + KV cache write ----
     /// Per-head weightless RMSNorm on Q (`* qk_scale_factor`) and K (`* 1.0`), then NEOX
     /// half-split RoPE when `rope_theta > 0` (NoPE when `<= 0`), then K and V are written to
@@ -102,6 +131,55 @@ extern "C" {
         q_inout: *mut f32,
         k_inout: *mut f32,
         v_in: *const f32,
+        slot_ids: *const i32,
+        positions: *const i32,
+        slot_k_ptrs: *const u64,
+        slot_v_ptrs: *const u64,
+        rows: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        rms_eps: f32,
+        qk_scale_factor: f32,
+        rope_theta: f32,
+        is_swa: i32,
+        kv_cap: i32,
+        kv_nvfp4: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    /// Single-launch split of a fused row-major `[rows, 8704]` QKVG buffer
+    /// (`[q:4096][k:256][v:256][gate:4096]`) with QK-norm, optional NEOX RoPE,
+    /// KV cache write, and contiguous FP32 `q_out` / `gate_out` output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32(
+        qkvg_f32: *const f32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        slot_ids: *const i32,
+        positions: *const i32,
+        slot_k_ptrs: *const u64,
+        slot_v_ptrs: *const u64,
+        rows: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        rms_eps: f32,
+        qk_scale_factor: f32,
+        rope_theta: f32,
+        is_swa: i32,
+        kv_cap: i32,
+        kv_nvfp4: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    /// Same fused split/QK-norm/RoPE/KV-write kernel, reading the fused QKVG
+    /// buffer as BF16 (widened to FP32 internally); outputs are FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
+        qkvg_bf16: *const u16,
+        q_out: *mut f32,
+        gate_out: *mut f32,
         slot_ids: *const i32,
         positions: *const i32,
         slot_k_ptrs: *const u64,
@@ -142,6 +220,33 @@ extern "C" {
         sliding_window: i32,
         kv_cap: i32,
         kv_nvfp4: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    /// FlashDecoding Split-K multi-SM GQA attention. Same math/arguments as
+    /// [`barbatos_glimmer_gqa_attn_gate_f32`] plus `split_scratch` (sized with
+    /// [`barbatos_glimmer_gqa_splitk_scratch_bytes`]) and `max_splits`. Split count is a
+    /// pure function of `(rows, n_head_kv, max_splits)`, so it is CUDA-Graph capture safe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_gqa_attn_gate_splitk_f32(
+        q: *const f32,
+        gate: *const f32,
+        slot_ids: *const i32,
+        positions: *const i32,
+        slot_k_ptrs: *const u64,
+        slot_v_ptrs: *const u64,
+        out: *mut f32,
+        rows: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        attn_scale: f32,
+        is_swa: i32,
+        sliding_window: i32,
+        kv_cap: i32,
+        kv_nvfp4: i32,
+        split_scratch: *mut c_void,
+        max_splits: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -195,6 +300,13 @@ extern "C" {
     ) -> usize;
 
     pub fn barbatos_glimmer_kv_row_bytes(n_head_kv: i32, head_dim: i32, kv_nvfp4: i32) -> usize;
+
+    /// Scratch bytes required by [`barbatos_glimmer_gqa_attn_gate_splitk_f32`].
+    pub fn barbatos_glimmer_gqa_splitk_scratch_bytes(
+        rows: i32,
+        n_head: i32,
+        max_splits: i32,
+    ) -> usize;
 
     // ---- 9. Host-CPU reference helpers (GPU-free parity tests) ----
     /// Mirrors [`barbatos_glimmer_embed_rmsnorm_f32`] (36-byte NVFP4 gather + weightless RMSNorm).
