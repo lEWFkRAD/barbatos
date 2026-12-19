@@ -1910,9 +1910,10 @@ impl GlimmerDflash2Runtime {
     /// Returns `Ok(true)` when the destination ring is now logically synced at
     /// `matched_len` (and, for `src_slot != dst_slot`, every layer's K and V
     /// ring slice was D2D-copied). Returns `Ok(false)` when the source ring has
-    /// wrapped past the SWA-2048 window at `matched_len` (see
-    /// [`df2_ring_intact`]); callers should still reuse the target KV prefix but
-    /// must leave the destination marked unsynced for this turn.
+    /// wrapped past the SWA-2048 window at `matched_len`, or when the source
+    /// ring's committed length trails `matched_len` (see [`df2_ring_intact`]);
+    /// callers should still reuse the target KV prefix but must leave the
+    /// destination marked unsynced for this turn.
     ///
     /// **Zero-copy self-reuse** (`src_slot == dst_slot`): when the ring entries
     /// are intact, only the logical committed length is updated — no bytes are
@@ -1927,11 +1928,15 @@ impl GlimmerDflash2Runtime {
         self.validate_slot(src_slot)?;
         self.validate_slot(dst_slot)?;
         let src_committed = self.slot_committed[src_slot];
-        if src_committed < matched_len {
-            bail!(
-                "glimmer dflash2 copy_slot_ring_from: src slot {src_slot} committed length {src_committed} < matched_len {matched_len}"
-            );
-        }
+        // A donor whose drafter ring trails the matched KV prefix is a
+        // drafter cache miss, not an error: tap commits are skipped or land
+        // short for real turns (concurrent batches, verify-boundary tails,
+        // chunks outside the ring window), while the target KV prefix stays
+        // fully valid. df2_ring_intact already returns false for
+        // matched_len > src_committed, so fall through and let the caller
+        // take the Ok(false) path: reuse the KV prefix, reset the drafter
+        // slot, and run this turn without speculation. (MOD-735: this bail
+        // hard-failed admission for ordinary multi-turn sessions.)
         if matched_len == 0 {
             self.slot_committed[dst_slot] = 0;
             return Ok(true);
