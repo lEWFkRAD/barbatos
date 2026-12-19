@@ -91,6 +91,9 @@ pub struct GlimmerGraphFlags {
     pub use_lt_attn: bool,
     /// True when GQA decodes with the FlashDecoding Split-K kernel.
     pub use_splitk: bool,
+    /// True when CUDA-graph-capturable device-indirect Tensor Core FA2 verify
+    /// split-K is enabled for uniform contiguous decode/verify runs.
+    pub use_fa2_verify: bool,
 }
 
 /// Cache key for a captured decode graph.
@@ -104,6 +107,10 @@ pub struct GlimmerGraphKey {
     /// Number of transformer layers captured (`52`; part of the key so a
     /// partial-layer capture can never alias a full one).
     pub n_layers: usize,
+    /// Uniform contiguous per-slot run length for device-indirect FA2 verify
+    /// (`0` = disabled/scalar fallback, `1` = pure decode, `K+1` = speculative
+    /// verify where every slot has `K+1` consecutive positions).
+    pub fa2_run_len: usize,
 }
 
 impl GlimmerGraphKey {
@@ -114,8 +121,67 @@ impl GlimmerGraphKey {
             n_sample,
             flags,
             n_layers,
+            fa2_run_len: 0,
         }
     }
+
+    #[inline]
+    pub fn with_fa2_run_len(
+        rows: usize,
+        n_sample: usize,
+        flags: GlimmerGraphFlags,
+        n_layers: usize,
+        fa2_run_len: usize,
+    ) -> Self {
+        Self {
+            rows,
+            n_sample,
+            flags,
+            n_layers,
+            fa2_run_len,
+        }
+    }
+}
+
+/// Detect whether `(slot_ids, positions)` consists of `n_runs = rows / run_len`
+/// uniform contiguous single-slot runs (each run has constant `slot_id >= 0`
+/// and consecutive `positions[r*run_len + k] == positions[r*run_len] + k >= 0`).
+///
+/// Pure decode batches (`B` independent slots of length 1) return `Some(1)`;
+/// DFlash-2 speculative verify batches (`B` slots of `K+1` consecutive tokens)
+/// return `Some(K + 1)`; irregular mixed batches return `None`.
+pub fn detect_uniform_fa2_run_len(slot_ids: &[i32], positions: &[i32]) -> Option<usize> {
+    let rows = slot_ids.len();
+    if rows == 0 || positions.len() != rows {
+        return None;
+    }
+    if slot_ids[0] < 0 || positions[0] < 0 {
+        return None;
+    }
+    let s0 = slot_ids[0];
+    let p0 = positions[0];
+    let mut r0 = 1usize;
+    while r0 < rows && slot_ids[r0] == s0 && positions[r0] == p0 + r0 as i32 {
+        r0 += 1;
+    }
+    if rows % r0 != 0 {
+        return None;
+    }
+    let n_runs = rows / r0;
+    for run in 1..n_runs {
+        let base = run * r0;
+        let sr = slot_ids[base];
+        let pr = positions[base];
+        if sr < 0 || pr < 0 {
+            return None;
+        }
+        for k in 1..r0 {
+            if slot_ids[base + k] != sr || positions[base + k] != pr + k as i32 {
+                return None;
+            }
+        }
+    }
+    Some(r0)
 }
 
 /// Byte size of the per-row sampling params the graph reads.
@@ -157,7 +223,18 @@ pub fn graph_key_for_batch(
             }
         }
     }
-    Some(GlimmerGraphKey::new(rows, rows, flags, n_layers))
+    let fa2_run_len = if flags.use_fa2_verify {
+        detect_uniform_fa2_run_len(batch.slot_ids, batch.positions).unwrap_or(0)
+    } else {
+        0
+    };
+    Some(GlimmerGraphKey::with_fa2_run_len(
+        rows,
+        rows,
+        flags,
+        n_layers,
+        fa2_run_len,
+    ))
 }
 
 struct CacheSlot<V> {
@@ -322,6 +399,7 @@ mod tests {
             use_lt_mlp: false,
             use_lt_attn: false,
             use_splitk: false,
+            use_fa2_verify: false,
         }
     }
 
@@ -483,6 +561,55 @@ mod tests {
         assert_ne!(k0, GlimmerGraphKey::new(4, 2, base, 52));
         assert_ne!(k0, GlimmerGraphKey::new(4, 4, base, 51));
         assert_eq!(sample_params_bytes(4), 128);
+    }
+
+    #[test]
+    fn detect_uniform_fa2_run_len_handles_decode_verify_and_irregular() {
+        assert_eq!(detect_uniform_fa2_run_len(&[0, 1, 2], &[10, 200, 90000]), Some(1));
+        let s13 = vec![2i32; 13];
+        let p13: Vec<i32> = (90000..90013).collect();
+        assert_eq!(detect_uniform_fa2_run_len(&s13, &p13), Some(13));
+        assert_eq!(
+            detect_uniform_fa2_run_len(&[0, 0, 0, 0, 5, 5, 5, 5], &[10, 11, 12, 13, 80, 81, 82, 83]),
+            Some(4)
+        );
+        assert_eq!(
+            detect_uniform_fa2_run_len(&[0, 0, 0, 1, 1], &[10, 11, 12, 20, 21]),
+            None
+        );
+        assert_eq!(
+            detect_uniform_fa2_run_len(&[0, 0, 1, 1], &[10, 11, 20, 25]),
+            None
+        );
+        assert_eq!(detect_uniform_fa2_run_len(&[-1], &[0]), None);
+    }
+
+    #[test]
+    fn graph_key_separates_decode_from_speculative_verify_same_rows() {
+        let mut f = flags();
+        f.use_fa2_verify = true;
+        let toks = vec![1i32; 13];
+        let decode_slots: Vec<i32> = (0..13).collect();
+        let decode_pos = vec![100i32; 13];
+        let verify_slots = vec![0i32; 13];
+        let verify_pos: Vec<i32> = (100..113).collect();
+        let b_dec = ForwardBatch {
+            tokens: &toks,
+            slot_ids: &decode_slots,
+            positions: &decode_pos,
+            sample_rows: None,
+        };
+        let b_ver = ForwardBatch {
+            tokens: &toks,
+            slot_ids: &verify_slots,
+            positions: &verify_pos,
+            sample_rows: None,
+        };
+        let k_dec = graph_key_for_batch(&b_dec, f, 52).unwrap();
+        let k_ver = graph_key_for_batch(&b_ver, f, 52).unwrap();
+        assert_eq!(k_dec.fa2_run_len, 1);
+        assert_eq!(k_ver.fa2_run_len, 13);
+        assert_ne!(k_dec, k_ver);
     }
 
     #[test]

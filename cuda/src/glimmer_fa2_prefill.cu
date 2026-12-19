@@ -36,6 +36,7 @@
 #include <cuda_runtime.h>
 
 #include "barbatos_glimmer_fa2.h"
+#include "barbatos_pdl.cuh"
 
 namespace glimmer_fa2 {
 
@@ -639,13 +640,16 @@ __global__ void __launch_bounds__(kHeadDim) k_glimmer_fa2_merge_gate(
     const int row = (int) blockIdx.x;
     const int head = (int) blockIdx.y;
     const int d = (int) threadIdx.x;
+    barbatos_pdl_wait();
+    const float* p_coh = barbatos_pdl_coherent(partial);
+    const float* g_coh = barbatos_pdl_coherent(gate);
     const size_t base = (((size_t) row * (size_t) n_head + (size_t) head) * (size_t) n_splits) *
                         (size_t) kPartialFloats;
     float m_max = -1e30f;
     for (int s = 0; s < n_splits; ++s) {
-        const float l_s = partial[base + (size_t) s * kPartialFloats + kPartialOffL];
+        const float l_s = p_coh[base + (size_t) s * kPartialFloats + kPartialOffL];
         if (l_s > 0.0f) {
-            const float m_s = partial[base + (size_t) s * kPartialFloats + kPartialOffM];
+            const float m_s = p_coh[base + (size_t) s * kPartialFloats + kPartialOffM];
             if (m_s > m_max) m_max = m_s;
         }
     }
@@ -653,17 +657,356 @@ __global__ void __launch_bounds__(kHeadDim) k_glimmer_fa2_merge_gate(
     float l_tot = 0.0f;
     for (int s = 0; s < n_splits; ++s) {
         const size_t sb = base + (size_t) s * kPartialFloats;
-        const float l_s = partial[sb + kPartialOffL];
+        const float l_s = p_coh[sb + kPartialOffL];
         if (l_s > 0.0f) {
-            const float m_s = partial[sb + kPartialOffM];
+            const float m_s = p_coh[sb + kPartialOffM];
             const float c = __expf(m_s - m_max);
             l_tot += c * l_s;
-            acc += c * partial[sb + d];
+            acc += c * p_coh[sb + d];
         }
     }
     const float res = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
     const size_t goff = ((size_t) row * (size_t) n_head + (size_t) head) * (size_t) kHeadDim + d;
-    out[goff] = res * fa2_sigmoid(gate[goff]);
+    out[goff] = res * fa2_sigmoid(g_coh[goff]);
+    barbatos_pdl_launch_dependents();
+}
+
+// ------------------------------------------------------------------------------------------------
+// CUDA-Graph-capturable device-indirect FA2 split-K verify/decode kernel
+// Grid = (n_runs * q_blocks_per_run, n_head_kv, n_splits), Block = 256 (8 warps).
+// Each run `r` owns `run_len` consecutive tokens starting at positions[r*run_len]
+// for slot slot_ids[r*run_len]. Reading slot/pos/KV-ptrs on device lets a single
+// captured CUDA Graph handle arbitrary positions and slots on every replay.
+// ------------------------------------------------------------------------------------------------
+
+template <bool kNvfp4, bool kSwa, bool kSplit>
+__global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_verify(
+    const float* __restrict__ q_base,
+    const float* __restrict__ gate_base,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    uint64_t const* __restrict__ slot_k_ptrs,
+    uint64_t const* __restrict__ slot_v_ptrs,
+    float* __restrict__ out_base,
+    float* __restrict__ partial,
+    int run_len,
+    int q_blocks_per_run,
+    int n_head,
+    int n_head_kv,
+    float attn_scale,
+    int sliding_window,
+    int kv_cap,
+    int n_splits) {
+    extern __shared__ unsigned char smem_raw[];
+    TileBuf* tiles = reinterpret_cast<TileBuf*>(smem_raw);
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int run_idx = (int) blockIdx.x / q_blocks_per_run;
+    const int q_block = (int) blockIdx.x % q_blocks_per_run;
+    const int row_base = run_idx * run_len;
+    const int kh = (int) blockIdx.y;
+    const int sp = kSplit ? (int) blockIdx.z : 0;
+
+    // Metadata (slot_ids, positions, pointer tables) is settled before the graph
+    // launches; read ahead of pdl_wait so empty splits can compute their bounds
+    // while the producer kernel drains.
+    const int slot_id = barbatos_pdl_load_settled_i32(slot_ids + row_base);
+    const int pos_start = barbatos_pdl_load_settled_i32(positions + row_base);
+
+    const int cta_q0 = q_block * kWarps;
+    const int qb_local = cta_q0 + warp;
+    const bool active = qb_local < run_len;
+    const int global_row = row_base + qb_local;
+
+    if (slot_id < 0 || pos_start < 0) {
+        if (kSplit) {
+            if (active && t4 == 0) {
+                const int h0 = kh * kGqa + g;
+                const int h1 = h0 + 8;
+                const size_t pbase0 =
+                    (((size_t) global_row * (size_t) n_head + (size_t) h0) * (size_t) n_splits +
+                     (size_t) sp) * (size_t) kPartialFloats;
+                const size_t pbase1 =
+                    (((size_t) global_row * (size_t) n_head + (size_t) h1) * (size_t) n_splits +
+                     (size_t) sp) * (size_t) kPartialFloats;
+                partial[pbase0 + kPartialOffM] = -1e30f;
+                partial[pbase0 + kPartialOffL] = 0.0f;
+                partial[pbase1 + kPartialOffM] = -1e30f;
+                partial[pbase1 + kPartialOffL] = 0.0f;
+            }
+        } else if (active) {
+            const size_t row_off = (size_t) global_row * (size_t) n_head * (size_t) kHeadDim;
+            const size_t off0 = row_off + (size_t) (kh * kGqa + g) * kHeadDim;
+            const size_t off1 = row_off + (size_t) (kh * kGqa + g + 8) * kHeadDim;
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int dim = nt * 8 + 2 * t4;
+                *reinterpret_cast<float2*>(out_base + off0 + dim) = make_float2(0.0f, 0.0f);
+                *reinterpret_cast<float2*>(out_base + off1 + dim) = make_float2(0.0f, 0.0f);
+            }
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int cta_q1 = (cta_q0 + kWarps < run_len) ? (cta_q0 + kWarps) : run_len;
+    const int min_q_pos = pos_start + cta_q0;
+    const int max_q_pos = pos_start + cta_q1 - 1;
+    const int cta_kv_start =
+        (kSwa && (min_q_pos - sliding_window + 1 > 0)) ? (min_q_pos - sliding_window + 1) : 0;
+    const int kv_last = max_q_pos;
+    const int cta_tiles = ((kv_last - cta_kv_start + 1) + kBc - 1) / kBc;
+
+    int ts = 0, te = cta_tiles;
+    if (kSplit) {
+        ts = (sp * cta_tiles) / n_splits;
+        te = ((sp + 1) * cta_tiles) / n_splits;
+    }
+    const int ntiles = te - ts;
+
+    // Fast path for empty splits at short context: skip Q loads and shared memory.
+    if (kSplit && ntiles <= 0) {
+        if (active && t4 == 0) {
+            const int h0 = kh * kGqa + g;
+            const int h1 = h0 + 8;
+            const size_t pbase0 =
+                (((size_t) global_row * (size_t) n_head + (size_t) h0) * (size_t) n_splits +
+                 (size_t) sp) * (size_t) kPartialFloats;
+            const size_t pbase1 =
+                (((size_t) global_row * (size_t) n_head + (size_t) h1) * (size_t) n_splits +
+                 (size_t) sp) * (size_t) kPartialFloats;
+            partial[pbase0 + kPartialOffM] = -1e30f;
+            partial[pbase0 + kPartialOffL] = 0.0f;
+            partial[pbase1 + kPartialOffM] = -1e30f;
+            partial[pbase1 + kPartialOffL] = 0.0f;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // Wait for preceding split_qkvg / KV-write grid to finish before reading Q/K/V.
+    barbatos_pdl_wait();
+    const float* q = barbatos_pdl_coherent(q_base);
+    const float* gate = barbatos_pdl_coherent(gate_base);
+    const uint8_t* kptr =
+        barbatos_pdl_coherent(reinterpret_cast<const uint8_t*>(slot_k_ptrs[slot_id]));
+    const uint8_t* vptr =
+        barbatos_pdl_coherent(reinterpret_cast<const uint8_t*>(slot_v_ptrs[slot_id]));
+
+    const int kv_base = cta_kv_start + ts * kBc;
+    const int q_pos = pos_start + (active ? qb_local : cta_q0);
+
+    uint32_t qfrag[8][4];
+    if (active) {
+        const size_t row_off = (size_t) global_row * (size_t) n_head * (size_t) kHeadDim;
+        const float* qrow0 = q + row_off + (size_t) (kh * kGqa + g) * kHeadDim;
+        const float* qrow1 = q + row_off + (size_t) (kh * kGqa + g + 8) * kHeadDim;
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            const float* p0 = qrow0 + kb * 16 + 2 * t4;
+            const float* p1 = qrow1 + kb * 16 + 2 * t4;
+            const float2 v00 = *reinterpret_cast<const float2*>(p0);
+            const float2 v01 = *reinterpret_cast<const float2*>(p0 + 8);
+            const float2 v10 = *reinterpret_cast<const float2*>(p1);
+            const float2 v11 = *reinterpret_cast<const float2*>(p1 + 8);
+            qfrag[kb][0] = fa2_pack_bf16x2(v00.x, v00.y);
+            qfrag[kb][1] = fa2_pack_bf16x2(v10.x, v10.y);
+            qfrag[kb][2] = fa2_pack_bf16x2(v01.x, v01.y);
+            qfrag[kb][3] = fa2_pack_bf16x2(v11.x, v11.y);
+        }
+    } else {
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) qfrag[kb][0] = qfrag[kb][1] = qfrag[kb][2] = qfrag[kb][3] = 0u;
+    }
+
+    float o[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
+    }
+    float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
+
+    if (ntiles > 0) {
+        if (kNvfp4) {
+            NvRaw raw;
+            fa2_prefetch_nvfp4<kSwa>(raw, kptr, vptr, kh, n_head_kv, kv_base, kv_last, kv_cap,
+                                     tid);
+            fa2_store_nvfp4(tiles[0], raw, tid);
+            __syncthreads();
+        } else {
+            fa2_load_tile_bf16<kSwa>(tiles[0], kptr, vptr, kh, n_head_kv, kv_base, kv_last,
+                                     kv_cap, tid);
+            fa2_cp_async_commit();
+            fa2_cp_async_wait_all();
+            __syncthreads();
+        }
+    }
+
+    const float attn_scale_log2 = attn_scale * kLog2E;
+    const int sw_lo = q_pos - sliding_window + 1;
+    int cur = 0;
+    for (int c = 0; c < ntiles; ++c) {
+        const int next = cur ^ 1;
+        const bool has_next = (c + 1 < ntiles);
+        const int cur_base = kv_base + c * kBc;
+        const int next_base = cur_base + kBc;
+        NvRaw raw;
+        if (has_next) {
+            if (kNvfp4) {
+                fa2_prefetch_nvfp4<kSwa>(raw, kptr, vptr, kh, n_head_kv, next_base, kv_last,
+                                         kv_cap, tid);
+            } else {
+                fa2_load_tile_bf16<kSwa>(tiles[next], kptr, vptr, kh, n_head_kv, next_base,
+                                         kv_last, kv_cap, tid);
+                fa2_cp_async_commit();
+            }
+        }
+        if (active) {
+            const bool interior = (cur_base + kBc - 1 <= q_pos) && (!kSwa || cur_base >= sw_lo);
+            if (interior) {
+                fa2_compute_tile<kSwa, false>(tiles[cur], qfrag, o, m0, l0, m1, l1, q_pos,
+                                              cur_base, attn_scale_log2, sliding_window, g, t4);
+            } else {
+                fa2_compute_tile<kSwa, true>(tiles[cur], qfrag, o, m0, l0, m1, l1, q_pos,
+                                             cur_base, attn_scale_log2, sliding_window, g, t4);
+            }
+        }
+        if (has_next) {
+            if (kNvfp4) {
+                fa2_store_nvfp4(tiles[next], raw, tid);
+            } else {
+                fa2_cp_async_wait_all();
+            }
+            __syncthreads();
+            cur = next;
+        }
+    }
+
+    if (!active) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    if (kSplit) {
+        const int h0 = kh * kGqa + g;
+        const int h1 = h0 + 8;
+        const size_t pbase0 =
+            (((size_t) global_row * (size_t) n_head + (size_t) h0) * (size_t) n_splits +
+             (size_t) sp) * (size_t) kPartialFloats;
+        const size_t pbase1 =
+            (((size_t) global_row * (size_t) n_head + (size_t) h1) * (size_t) n_splits +
+             (size_t) sp) * (size_t) kPartialFloats;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            const int dim = nt * 8 + 2 * t4;
+            *reinterpret_cast<float2*>(partial + pbase0 + dim) = make_float2(o[nt][0], o[nt][1]);
+            *reinterpret_cast<float2*>(partial + pbase1 + dim) = make_float2(o[nt][2], o[nt][3]);
+        }
+        if (t4 == 0) {
+            partial[pbase0 + kPartialOffM] = (l0 > 0.0f) ? (m0 * kLn2) : -1e30f;
+            partial[pbase0 + kPartialOffL] = l0;
+            partial[pbase1 + kPartialOffM] = (l1 > 0.0f) ? (m1 * kLn2) : -1e30f;
+            partial[pbase1 + kPartialOffL] = l1;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    const size_t row_off = (size_t) global_row * (size_t) n_head * (size_t) kHeadDim;
+    const size_t off0 = row_off + (size_t) (kh * kGqa + g) * kHeadDim;
+    const size_t off1 = row_off + (size_t) (kh * kGqa + g + 8) * kHeadDim;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int dim = nt * 8 + 2 * t4;
+        const float2 gv0 = *reinterpret_cast<const float2*>(gate + off0 + dim);
+        const float2 gv1 = *reinterpret_cast<const float2*>(gate + off1 + dim);
+        const float2 ov0 = make_float2(o[nt][0] * inv0 * fa2_sigmoid(gv0.x),
+                                       o[nt][1] * inv0 * fa2_sigmoid(gv0.y));
+        const float2 ov1 = make_float2(o[nt][2] * inv1 * fa2_sigmoid(gv1.x),
+                                       o[nt][3] * inv1 * fa2_sigmoid(gv1.y));
+        *reinterpret_cast<float2*>(out_base + off0 + dim) = ov0;
+        *reinterpret_cast<float2*>(out_base + off1 + dim) = ov1;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+static cudaError_t fa2_prewarm_verify_kernels() {
+    static std::once_flag once;
+    static cudaError_t set_err = cudaSuccess;
+    std::call_once(once, []() {
+        auto set_one = [](const void* fn) {
+            cudaError_t e = cudaFuncSetAttribute(
+                fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
+            if (e != cudaSuccess && set_err == cudaSuccess) set_err = e;
+        };
+        set_one((const void*) k_glimmer_fa2_verify<true,  true,  true>);
+        set_one((const void*) k_glimmer_fa2_verify<true,  true,  false>);
+        set_one((const void*) k_glimmer_fa2_verify<true,  false, true>);
+        set_one((const void*) k_glimmer_fa2_verify<true,  false, false>);
+        set_one((const void*) k_glimmer_fa2_verify<false, true,  true>);
+        set_one((const void*) k_glimmer_fa2_verify<false, true,  false>);
+        set_one((const void*) k_glimmer_fa2_verify<false, false, true>);
+        set_one((const void*) k_glimmer_fa2_verify<false, false, false>);
+    });
+    return set_err;
+}
+
+template <bool kNvfp4, bool kSwa, bool kSplit>
+static cudaError_t fa2_verify_launch_one(
+    const float* q_f32, const float* gate_f32, const int32_t* slot_ids,
+    const int32_t* positions, uint64_t const* slot_k_ptrs, uint64_t const* slot_v_ptrs,
+    float* out_f32, float* partial, int n_runs, int run_len, int n_head, int n_head_kv,
+    float attn_scale, int sliding_window, int kv_cap, int n_splits, cudaStream_t stream) {
+    const cudaError_t pe = fa2_prewarm_verify_kernels();
+    if (pe != cudaSuccess) return pe;
+    const int q_blocks_per_run = (run_len + kWarps - 1) / kWarps;
+    const dim3 grid((unsigned) (n_runs * q_blocks_per_run), (unsigned) n_head_kv,
+                    (unsigned) (kSplit ? n_splits : 1));
+    return barbatos_launch_pdl(
+        k_glimmer_fa2_verify<kNvfp4, kSwa, kSplit>,
+        grid, dim3(kThreads), kSmemBytes, stream,
+        q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+        out_f32, partial, run_len, q_blocks_per_run, n_head, n_head_kv,
+        attn_scale, sliding_window, kv_cap, n_splits);
+}
+
+template <bool kSplit>
+static int32_t fa2_verify_dispatch(
+    const float* q_f32, const float* gate_f32, const int32_t* slot_ids,
+    const int32_t* positions, uint64_t const* slot_k_ptrs, uint64_t const* slot_v_ptrs,
+    float* out_f32, float* partial, int n_runs, int run_len, int n_head, int n_head_kv,
+    float attn_scale, bool is_swa, int sliding_window, int kv_cap, bool kv_nvfp4,
+    int n_splits, cudaStream_t stream) {
+    cudaError_t err;
+    if (kv_nvfp4) {
+        err = is_swa
+            ? fa2_verify_launch_one<true, true, kSplit>(
+                  q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+                  out_f32, partial, n_runs, run_len, n_head, n_head_kv, attn_scale,
+                  sliding_window, kv_cap, n_splits, stream)
+            : fa2_verify_launch_one<true, false, kSplit>(
+                  q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+                  out_f32, partial, n_runs, run_len, n_head, n_head_kv, attn_scale,
+                  sliding_window, kv_cap, n_splits, stream);
+    } else {
+        err = is_swa
+            ? fa2_verify_launch_one<false, true, kSplit>(
+                  q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+                  out_f32, partial, n_runs, run_len, n_head, n_head_kv, attn_scale,
+                  sliding_window, kv_cap, n_splits, stream)
+            : fa2_verify_launch_one<false, false, kSplit>(
+                  q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+                  out_f32, partial, n_runs, run_len, n_head, n_head_kv, attn_scale,
+                  sliding_window, kv_cap, n_splits, stream);
+    }
+    return (err == cudaSuccess) ? BARBATOS_GLIMMER_FA2_OK : (int32_t) err;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -923,6 +1266,67 @@ int32_t barbatos_glimmer_fa2_prefill_gate_f32(
         r += run;
     }
     return BARBATOS_GLIMMER_FA2_OK;
+}
+
+int32_t barbatos_glimmer_fa2_prewarm(void) {
+    const cudaError_t err = glimmer_fa2::fa2_prewarm_verify_kernels();
+    return (err == cudaSuccess) ? BARBATOS_GLIMMER_FA2_OK : (int32_t) err;
+}
+
+int32_t barbatos_glimmer_fa2_verify_splitk_gate_f32(
+    const float* q_f32, const float* gate_f32, const int32_t* slot_ids, const int32_t* positions,
+    uint64_t const* slot_k_ptrs, uint64_t const* slot_v_ptrs, float* out_f32,
+    int32_t n_runs, int32_t run_len, int32_t n_head, int32_t n_head_kv, int32_t head_dim,
+    float attn_scale, int32_t is_swa, int32_t sliding_window, int32_t kv_cap, int32_t kv_nvfp4,
+    void* partial_scratch, int32_t max_splits, void* stream) {
+    if (!q_f32 || !gate_f32 || !slot_ids || !positions || !slot_k_ptrs || !slot_v_ptrs || !out_f32)
+        return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (n_runs < 0 || run_len < 0 || max_splits <= 0) return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0)
+        return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (n_head / n_head_kv != glimmer_fa2::kGqa) return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (head_dim != glimmer_fa2::kHeadDim) return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (is_swa != 0 && (sliding_window <= 0 || kv_cap <= 0)) return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if ((reinterpret_cast<uintptr_t>(q_f32) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(gate_f32) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_f32) & 7u) != 0u)
+        return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    if (n_runs == 0 || run_len == 0) return BARBATOS_GLIMMER_FA2_OK;
+
+    const int q_blocks_per_run = (run_len + glimmer_fa2::kWarps - 1) / glimmer_fa2::kWarps;
+    const int base_ctas = n_runs * q_blocks_per_run * n_head_kv;
+    int n_splits = (glimmer_fa2::kSplitTargetCtas + base_ctas - 1) / base_ctas;
+    if (is_swa != 0) {
+        const int max_swa_tiles =
+            ((sliding_window + run_len - 1) + glimmer_fa2::kBc - 1) / glimmer_fa2::kBc;
+        if (n_splits > max_swa_tiles) n_splits = max_swa_tiles;
+        if (n_splits > 32) n_splits = 32;
+    }
+    if (n_splits > max_splits) n_splits = max_splits;
+    if (n_splits > glimmer_fa2::kSplitMaxHardCap) n_splits = glimmer_fa2::kSplitMaxHardCap;
+    if (n_splits < 1) n_splits = 1;
+
+    const cudaStream_t s = glimmer_fa2::fa2_stream(stream);
+    if (n_splits <= 1) {
+        return glimmer_fa2::fa2_verify_dispatch<false>(
+            q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+            out_f32, nullptr, n_runs, run_len, n_head, n_head_kv, attn_scale,
+            is_swa != 0, sliding_window, kv_cap, kv_nvfp4 != 0, 1, s);
+    }
+    if (!partial_scratch || (reinterpret_cast<uintptr_t>(partial_scratch) & 15u) != 0u)
+        return BARBATOS_GLIMMER_FA2_ERR_ARG;
+    float* partial = reinterpret_cast<float*>(partial_scratch);
+    const int32_t rc = glimmer_fa2::fa2_verify_dispatch<true>(
+        q_f32, gate_f32, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+        out_f32, partial, n_runs, run_len, n_head, n_head_kv, attn_scale,
+        is_swa != 0, sliding_window, kv_cap, kv_nvfp4 != 0, n_splits, s);
+    if (rc != BARBATOS_GLIMMER_FA2_OK) return rc;
+    const dim3 mgrid((unsigned) (n_runs * run_len), (unsigned) n_head);
+    const cudaError_t merr = barbatos_launch_pdl(
+        glimmer_fa2::k_glimmer_fa2_merge_gate,
+        mgrid, dim3(glimmer_fa2::kHeadDim), 0, s,
+        partial, gate_f32, out_f32, n_head, n_splits);
+    return (merr == cudaSuccess) ? BARBATOS_GLIMMER_FA2_OK : (int32_t) merr;
 }
 
 size_t barbatos_glimmer_fa2_splitk_scratch_bytes(int32_t q_len, int32_t n_head,
