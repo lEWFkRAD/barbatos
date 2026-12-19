@@ -103,6 +103,60 @@ pub struct GlimmerHiddenProbeSummary {
     pub margin: f32,
 }
 
+/// Host-side bundle of vision-tower output rows destined for the prefill
+/// splice: `row_count * hidden` F32 values in row-major order, one row per
+/// `<|patch|>` (200092) position, in token-stream order.
+#[derive(Clone, Debug)]
+pub struct GlimmerVisionEmbeddings {
+    pub data: Vec<f32>,
+    pub hidden: usize,
+}
+
+impl GlimmerVisionEmbeddings {
+    /// Wrap raw tower output. `data.len()` must be a non-zero multiple of
+    /// `hidden` (the LM embedding width the tower projects to).
+    pub fn new(data: Vec<f32>, hidden: usize) -> Result<Self> {
+        if hidden == 0 {
+            bail!("GlimmerVisionEmbeddings: hidden width must be > 0");
+        }
+        if data.is_empty() || !data.len().is_multiple_of(hidden) {
+            bail!(
+                "GlimmerVisionEmbeddings: data len {} is not a non-zero multiple of hidden {hidden}",
+                data.len()
+            );
+        }
+        Ok(Self { data, hidden })
+    }
+
+    #[inline]
+    pub fn row_count(&self) -> usize {
+        self.data.len() / self.hidden
+    }
+
+    #[inline]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        &self.data
+    }
+
+    /// One row of tower output (`hidden` values), by splice order.
+    #[inline]
+    pub fn row(&self, idx: usize) -> &[f32] {
+        &self.data[idx * self.hidden..(idx + 1) * self.hidden]
+    }
+}
+
+/// One vision row destined to overwrite `scratch.x[batch_row]` during prefill.
+#[derive(Clone, Copy, Debug)]
+pub struct VisionSpliceRow<'a> {
+    pub batch_row: usize,
+    pub embedding: &'a [f32],
+}
+
 /// One flat multi-session batch handed to [`forward_batch`].
 #[derive(Clone, Copy, Debug)]
 pub struct ForwardBatch<'a> {
@@ -1690,12 +1744,92 @@ fn head(
     Ok(())
 }
 
+/// Validate a prefill vision splice without touching any buffer.
+fn validate_vision_rows(
+    rows: usize,
+    n_embd: usize,
+    vision_rows: &[VisionSpliceRow<'_>],
+) -> Result<()> {
+    for (k, r) in vision_rows.iter().enumerate() {
+        if r.batch_row >= rows {
+            bail!(
+                "vision splice: vision_rows[{k}].batch_row {} out of range for {rows} rows",
+                r.batch_row
+            );
+        }
+        if r.embedding.len() != n_embd {
+            bail!(
+                "vision splice: vision_rows[{k}].embedding len {} != n_embd {n_embd}",
+                r.embedding.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Overwrite prefill `scratch.x` rows at the requested batch positions with
+/// vision embeddings. Contiguous `(batch_row, embedding)` runs coalesce into a
+/// single async H2D copy, ordered before any later kernel on `stream`.
+fn splice_vision_rows(
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    vision_rows: &[VisionSpliceRow<'_>],
+    stream: &CudaStream,
+) -> Result<()> {
+    if vision_rows.is_empty() {
+        return Ok(());
+    }
+    let n_embd = scratch.n_embd;
+    validate_vision_rows(rows, n_embd, vision_rows)?;
+    let mut order: Vec<&VisionSpliceRow<'_>> = vision_rows.iter().collect();
+    order.sort_by_key(|r| r.batch_row);
+    for pair in order.windows(2) {
+        if pair[0].batch_row == pair[1].batch_row {
+            bail!(
+                "vision splice: duplicate vision row for batch_row {}",
+                pair[0].batch_row
+            );
+        }
+    }
+    let row_bytes = n_embd * 4;
+    let base = scratch.x.as_mut_ptr() as *mut u8;
+    let mut i = 0usize;
+    while i < order.len() {
+        let mut run = 1usize;
+        while i + run < order.len() {
+            let prev = order[i + run - 1];
+            let next = order[i + run];
+            let contiguous_rows = next.batch_row == prev.batch_row + 1;
+            // Rows are contiguous in host memory only when the next slice
+            // starts exactly one row after the previous one.
+            let contiguous_emb = unsafe { next.embedding.as_ptr() == prev.embedding.as_ptr().add(n_embd) };
+            if contiguous_rows && contiguous_emb {
+                run += 1;
+            } else {
+                break;
+            }
+        }
+        let first = order[i];
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_h2d_async(
+                base.add(first.batch_row * row_bytes) as *mut c_void,
+                first.embedding.as_ptr() as *const c_void,
+                run * row_bytes,
+                stream.raw(),
+            )
+        })?;
+        i += run;
+    }
+    Ok(())
+}
+
 /// Eager execution of one flat batch.
 fn forward_inner(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
     scratch: &mut GlimmerScratch,
     batch: &ForwardBatch<'_>,
+    vision_rows: &[VisionSpliceRow<'_>],
     sample_mode: GlimmerSampleMode,
     stream: &CudaStream,
 ) -> Result<()> {
@@ -1704,6 +1838,7 @@ fn forward_inner(
     scratch.validate_batch(rows, n_sample)?;
 
     embed_and_norm(weights, scratch, rows, stream)?;
+    splice_vision_rows(scratch, rows, vision_rows, stream)?;
     let mut prequantized = false;
     for layer in 0..weights.geometry.n_layers {
         prequantized = layer_forward(
@@ -1987,7 +2122,33 @@ pub fn forward_batch(
     stream: &CudaStream,
 ) -> Result<()> {
     batch.validate()?;
-    forward_inner(weights, kv_pool, scratch, batch, sample_mode, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
+}
+
+/// Eager forward with optional prefill vision rows spliced into `scratch.x`
+/// right after text embedding and before layer 0.
+///
+/// Vestigial/empty `vision_rows` takes the exact text-only path; decode batches
+/// must always pass `&[]`.
+pub fn forward_batch_with_vision(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    batch: &ForwardBatch<'_>,
+    vision_rows: &[VisionSpliceRow<'_>],
+    sample_mode: GlimmerSampleMode,
+    stream: &CudaStream,
+) -> Result<()> {
+    batch.validate()?;
+    forward_inner(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        vision_rows,
+        sample_mode,
+        stream,
+    )
 }
 
 /// Prewarm every cublasLt GEMM bucket a decode graph of `rows` rows will run
@@ -2055,7 +2216,7 @@ pub fn forward_batch_with_graph_cache(
             // The capture stream must be idle before capture begins.
             stream.sync()?;
             match capture_graph_once(stream, || {
-                forward_inner(weights, kv_pool, scratch, batch, sample_mode, stream)
+                forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
             }) {
                 Ok(exec) => {
                     cache.insert(key, exec);
@@ -2078,7 +2239,38 @@ pub fn forward_batch_with_graph_cache(
             return Ok(());
         }
     }
-    forward_inner(weights, kv_pool, scratch, batch, sample_mode, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, stream)
+}
+
+/// Forward with CUDA Graph replay/capture PLUS optional prefill vision rows.
+///
+/// Vision rows only ever appear during prefill (never single-token decode), so
+/// any batch carrying them bypasses graph capture/replay and runs eager; pure
+/// decode batches (`vision_rows` empty) take the exact graph path above.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_with_graph_cache_vision(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    batch: &ForwardBatch<'_>,
+    vision_rows: &[VisionSpliceRow<'_>],
+    sample_mode: GlimmerSampleMode,
+    cache: &mut GlimmerGraphCache,
+    stream: &CudaStream,
+) -> Result<()> {
+    if !vision_rows.is_empty() {
+        batch.validate()?;
+        return forward_inner(
+            weights,
+            kv_pool,
+            scratch,
+            batch,
+            vision_rows,
+            sample_mode,
+            stream,
+        );
+    }
+    forward_batch_with_graph_cache(weights, kv_pool, scratch, batch, sample_mode, cache, stream)
 }
 
 /// The batch a captured decode graph expects: all rows sampled in flat order.
@@ -2302,5 +2494,42 @@ mod tests {
             assert_eq!(covered.len(), n);
             assert!(covered.iter().enumerate().all(|(i, &c)| i == c));
         }
+    }
+
+    #[test]
+    fn vision_embeddings_validate_shape_and_row_access() {
+        let emb = GlimmerVisionEmbeddings::new((0..12).map(|x| x as f32).collect(), 4).unwrap();
+        assert_eq!(emb.row_count(), 3);
+        assert_eq!(emb.hidden(), 4);
+        assert_eq!(emb.row(0), &[0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(emb.row(2), &[8.0, 9.0, 10.0, 11.0]);
+        assert!(GlimmerVisionEmbeddings::new(vec![0.0; 5], 4).is_err());
+        assert!(GlimmerVisionEmbeddings::new(vec![], 4).is_err());
+        assert!(GlimmerVisionEmbeddings::new(vec![0.0; 4], 0).is_err());
+    }
+
+    #[test]
+    fn vision_splice_validation_rejects_bad_rows_and_dimensions() {
+        let ok = [1.0f32; 4];
+        let rows = [VisionSpliceRow {
+            batch_row: 2,
+            embedding: &ok,
+        }];
+        validate_vision_rows(3, 4, &rows).unwrap();
+        // Out-of-range batch row.
+        let bad_row = [VisionSpliceRow {
+            batch_row: 3,
+            embedding: &ok,
+        }];
+        assert!(validate_vision_rows(3, 4, &bad_row).is_err());
+        // Wrong embedding width.
+        let wide = [1.0f32; 5];
+        let bad_w = [VisionSpliceRow {
+            batch_row: 0,
+            embedding: &wide,
+        }];
+        assert!(validate_vision_rows(3, 4, &bad_w).is_err());
+        // Empty is a no-op.
+        validate_vision_rows(0, 4, &[]).unwrap();
     }
 }

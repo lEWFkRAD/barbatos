@@ -40,6 +40,19 @@ pub const GLIMMER_PAD_TOKEN_ID: u32 = 200_018;
 pub const GLIMMER_START_TOKEN_ID: u32 = 200_022;
 pub const GLIMMER_MESSAGE_TOKEN_ID: u32 = 200_023;
 
+/// Verified multimodal special token ids from the shipped `tokenizer.json`.
+pub const GLIMMER_IMAGE_START_TOKEN_ID: u32 = 200_080;
+pub const GLIMMER_IMAGE_END_TOKEN_ID: u32 = 200_081;
+pub const GLIMMER_IMAGE_PLACEHOLDER_ID: u32 = 200_090;
+/// `<|patch|>` (`config.json` `image_token_id`), the per-vision-row placeholder.
+pub const GLIMMER_IMAGE_TOKEN_ID: u32 = 200_092;
+
+/// Private-use sentinel marking the exact position of an extracted inline
+/// image in a rendered chat prompt. The server inserts this into message
+/// content when it extracts a base64 image; [`GlimmerTokenizer::encode_prompt_with_images`]
+/// expands it into `[<|image_start|>, <|patch|> * N, <|image_end|>]`.
+pub const GLIMMER_IMAGE_SENTINEL: &str = "\u{E000}GLIMMER_IMG\u{E001}";
+
 pub const ATEM_FUNCTION_CALLS_OPEN: &str = "<atem:function_calls>";
 pub const ATEM_FUNCTION_CALLS_CLOSE: &str = "</atem:function_calls>";
 pub const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
@@ -636,6 +649,49 @@ impl GlimmerTokenizer {
 
     pub fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
         self.encode(prompt, true)
+    }
+
+    /// Encode a rendered prompt containing [`GLIMMER_IMAGE_SENTINEL`] markers,
+    /// expanding the `i`-th marker into
+    /// `[<|image_start|>, <|patch|> * image_token_counts[i], <|image_end|>]`.
+    ///
+    /// Hard errors (never silent partial behavior): the number of sentinels in
+    /// `rendered` must equal `image_token_counts.len()`. With no sentinels and
+    /// no counts this is exactly `self.encode_prompt(rendered)`.
+    pub fn encode_prompt_with_images(
+        &self,
+        rendered: &str,
+        image_token_counts: &[usize],
+    ) -> Result<Vec<u32>> {
+        if !rendered.contains(GLIMMER_IMAGE_SENTINEL) {
+            if image_token_counts.is_empty() {
+                return Ok(self.encode_prompt(rendered));
+            }
+            bail!(
+                "encode_prompt_with_images: {} image token counts supplied but no image sentinel in prompt",
+                image_token_counts.len()
+            );
+        }
+        let spans: Vec<&str> = rendered.split(GLIMMER_IMAGE_SENTINEL).collect();
+        let n_sentinels = spans.len() - 1;
+        if n_sentinels != image_token_counts.len() {
+            bail!(
+                "encode_prompt_with_images: prompt contains {n_sentinels} image sentinels but {} image token counts were supplied",
+                image_token_counts.len()
+            );
+        }
+        let mut out = Vec::new();
+        for (i, span) in spans.iter().enumerate() {
+            if !span.is_empty() {
+                out.extend(self.encode_prompt(span));
+            }
+            if i < n_sentinels {
+                out.push(GLIMMER_IMAGE_START_TOKEN_ID);
+                out.extend(std::iter::repeat(GLIMMER_IMAGE_TOKEN_ID).take(image_token_counts[i]));
+                out.push(GLIMMER_IMAGE_END_TOKEN_ID);
+            }
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -1921,5 +1977,44 @@ mod tests {
         assert_eq!(v["path"], "/tmp/x.py");
         assert_eq!(v["content"], "line1\nline2\n\"quoted\"");
         assert_eq!(v["flags"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn encode_prompt_with_images_expands_sentinels_exactly() {
+        let Some(tok) = real_tok() else { return };
+        // No sentinel + empty counts is byte-identical to encode_prompt.
+        let plain = "hello <|start|>assistant";
+        assert_eq!(
+            tok.encode_prompt_with_images(plain, &[]).unwrap(),
+            tok.encode_prompt(plain)
+        );
+        // One interleaved image.
+        let one = format!("pre{GLIMMER_IMAGE_SENTINEL}post");
+        let mut expected = tok.encode_prompt("pre");
+        expected.push(200_080);
+        expected.extend(std::iter::repeat(200_092).take(3));
+        expected.push(200_081);
+        expected.extend(tok.encode_prompt("post"));
+        assert_eq!(tok.encode_prompt_with_images(&one, &[3]).unwrap(), expected);
+        assert_eq!(tok.encode_prompt_with_images(&one, &[3]).unwrap().len(), expected.len());
+        // Two interleaved images.
+        let two = format!("a{GLIMMER_IMAGE_SENTINEL}b{GLIMMER_IMAGE_SENTINEL}c");
+        let mut expected2 = tok.encode_prompt("a");
+        expected2.push(200_080);
+        expected2.extend(std::iter::repeat(200_092).take(2));
+        expected2.push(200_081);
+        expected2.extend(tok.encode_prompt("b"));
+        expected2.push(200_080);
+        expected2.extend(std::iter::repeat(200_092).take(4));
+        expected2.push(200_081);
+        expected2.extend(tok.encode_prompt("c"));
+        assert_eq!(
+            tok.encode_prompt_with_images(&two, &[2, 4]).unwrap(),
+            expected2
+        );
+        // Sentinel / count mismatches are hard errors.
+        assert!(tok.encode_prompt_with_images(&two, &[2]).is_err());
+        assert!(tok.encode_prompt_with_images(&one, &[]).is_err());
+        assert!(tok.encode_prompt_with_images(plain, &[1]).is_err());
     }
 }

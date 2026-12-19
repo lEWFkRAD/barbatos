@@ -12,19 +12,20 @@
 //! same `GlimmerSessionEngine` trait seam (mockable for GPU-free CI), same SSE framing.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use barbatos_core::glimmer::forward::GlimmerHiddenProbeSummary;
+use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
@@ -33,7 +34,7 @@ use barbatos_core::glimmer::{
 use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::glimmer_tokenizer::{
     format_tool_response, GlimmerChatMessage, GlimmerParseEvent, GlimmerReasoningEffort,
-    GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer,
+    GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
 };
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
 use barbatos_tir::glimmer_tir::GlimmerTirDetector;
@@ -52,6 +53,18 @@ use crate::server::{
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const DEFAULT_MAX_TOKENS: usize = 8192;
+
+/// Env var selecting the Muse Glimmer vision sidecar base URL.
+/// Unset -> `http://127.0.0.1:8018`; empty/off/0 disables native vision.
+pub const GLIMMER_VISION_URL_ENV: &str = "BARBATOS_GLIMMER_VISION_URL";
+/// Default vision sidecar base URL.
+pub const GLIMMER_DEFAULT_VISION_URL: &str = "http://127.0.0.1:8018";
+/// Maximum decoded bytes accepted for one inline image.
+const GLIMMER_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Default `max_image_tokens` requested from the vision sidecar.
+const GLIMMER_VISION_MAX_IMAGE_TOKENS: usize = 1024;
+/// LM embedding width the vision sidecar projects into.
+const GLIMMER_VISION_HIDDEN: usize = 6656;
 
 /// Concurrent session slot ceiling (`BARBATOS_GLIMMER_MAX_SLOTS`).
 pub const GLIMMER_MAX_SLOTS: usize = 640;
@@ -759,6 +772,8 @@ pub struct GlimmerEngineRequest {
     pub reasoning_effort: String,
     /// True when the chat template rendered the thinking/recipient scaffolding.
     pub thinking: bool,
+    /// Vision-tower embeddings for this prompt's `<|patch|>` positions, if any.
+    pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
 }
 
 #[derive(Clone, Debug)]
@@ -834,6 +849,7 @@ pub struct GlimmerTelemetrySnapshot {
     pub jepa_probe_loaded: bool,
     pub tir_hops: u64,
     pub tir_intercepted_calls: u64,
+    pub vision_enabled: bool,
     pub uptime_secs: u64,
 }
 
@@ -1299,9 +1315,156 @@ fn validate_messages(messages: &[Value]) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Native vision: OpenAI image extraction + vision sidecar client
+// ---------------------------------------------------------------------------
+
+/// Resolve the vision sidecar URL from a raw env value.
+/// `None`/unset -> default `http://127.0.0.1:8018`; empty/off/0/false/null
+/// spellings disable native vision.
+pub fn resolve_vision_url(raw: Option<&str>) -> Option<String> {
+    match raw {
+        None => Some(GLIMMER_DEFAULT_VISION_URL.to_string()),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty()
+                || matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | "none" | "disabled"
+                )
+            {
+                None
+            } else {
+                Some(t.trim_end_matches('/').to_string())
+            }
+        }
+    }
+}
+
+/// Resolve the configured vision sidecar base URL from the environment.
+pub fn vision_url_from_env() -> Option<String> {
+    let raw = std::env::var(GLIMMER_VISION_URL_ENV).ok();
+    resolve_vision_url(raw.as_deref())
+}
+
+fn image_url_field(part: &Value) -> Option<String> {
+    let kind = part.get("type").and_then(Value::as_str);
+    if let Some(v) = part.get("image_url") {
+        if let Some(s) = v.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(s) = v.get("url").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+        if kind == Some("image_url") {
+            return Some(String::new());
+        }
+    }
+    if let Some(s) = part.get("url").and_then(Value::as_str) {
+        if matches!(kind, Some("image_url") | Some("image") | None) {
+            return Some(s.to_string());
+        }
+    }
+    if kind == Some("image_url") {
+        return Some(String::new());
+    }
+    None
+}
+
+/// Validate and extract the raw base64 payload from a `data:image/...;base64,`
+/// URI (or bare base64 string), capped at [`GLIMMER_MAX_IMAGE_BYTES`] decoded.
+fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str> {
+    let u = url.trim();
+    if u.is_empty() {
+        return Err("unparseable image");
+    }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        return Err("unsupported remote url");
+    }
+    let payload = if let Some(rest) = u.strip_prefix("data:") {
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err("unparseable image");
+        };
+        let lower = meta.to_ascii_lowercase();
+        if !lower.starts_with("image/") || !lower.contains(";base64") {
+            return Err("unparseable image");
+        }
+        payload
+    } else {
+        u
+    };
+    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("unparseable image");
+    }
+    let pad = if clean.ends_with("==") {
+        2
+    } else if clean.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err("unparseable image");
+    }
+    let decoded_len = clean.len() / 4 * 3 - pad;
+    if decoded_len == 0 || decoded_len > GLIMMER_MAX_IMAGE_BYTES {
+        return Err("unparseable image");
+    }
+    Ok(clean)
+}
+
+enum ImageOutcome {
+    Inline(String),
+    Placeholder(&'static str),
+}
+
+fn extract_image_part(part: &Value) -> Option<ImageOutcome> {
+    let url = image_url_field(part)?;
+    match parse_inline_image_b64(&url) {
+        Ok(b64) => Some(ImageOutcome::Inline(b64)),
+        Err("unsupported remote url") => Some(ImageOutcome::Placeholder(
+            "[image: unsupported remote url]",
+        )),
+        Err(_) => Some(ImageOutcome::Placeholder("[image: unsupported image]")),
+    }
+}
+
+/// Collect inline base64 images from OpenAI message content-part arrays in
+/// deterministic message/part order (matches the sentinel order produced by
+/// [`glimmer_message_from_value_with_images`]).
+pub fn collect_images_from_messages(messages: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in messages {
+        if let Some(parts) = m.get("content").and_then(Value::as_array) {
+            for p in parts {
+                if let Some(ImageOutcome::Inline(b64)) = extract_image_part(p) {
+                    out.push(b64);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Convert one OpenAI chat message (`Value`) into the faithful Muse Glimmer message
 /// (`GlimmerChatMessage`) consumed by `GlimmerTokenizer::render_chat_prompt_ext`.
 pub fn glimmer_message_from_value(v: &Value, idx: usize) -> Result<GlimmerChatMessage> {
+    let mut discard = Vec::new();
+    glimmer_message_from_value_with_images(v, idx, &mut discard)
+}
+
+/// Same as [`glimmer_message_from_value`], also collecting the base64 payload
+/// of every inline image into `images` and inserting [`GLIMMER_IMAGE_SENTINEL`]
+/// at its exact position in the flattened content.
+pub fn glimmer_message_from_value_with_images(
+    v: &Value,
+    idx: usize,
+    images: &mut Vec<String>,
+) -> Result<GlimmerChatMessage> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("messages[{idx}] must be a JSON object"))?;
@@ -1314,9 +1477,19 @@ pub fn glimmer_message_from_value(v: &Value, idx: usize) -> Result<GlimmerChatMe
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Array(parts)) => {
-            // OpenAI content-part arrays: keep the text parts in order.
+            // OpenAI content-part arrays: keep text/image parts in order.
             let mut joined = String::new();
             for p in parts {
+                if let Some(outcome) = extract_image_part(p) {
+                    match outcome {
+                        ImageOutcome::Inline(b64) => {
+                            images.push(b64);
+                            joined.push_str(GLIMMER_IMAGE_SENTINEL);
+                        }
+                        ImageOutcome::Placeholder(text) => joined.push_str(text),
+                    }
+                    continue;
+                }
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     joined.push_str(t);
                 } else if let Some(t) = p.get("content").and_then(Value::as_str) {
@@ -1361,6 +1534,229 @@ pub fn glimmer_message_from_value(v: &Value, idx: usize) -> Result<GlimmerChatMe
     })
 }
 
+/// Parse an `http://host[:port]/path` URL into `(host, port, path)`.
+fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("vision URL must start with http:// (got {url:?})"))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>()
+                .with_context(|| format!("invalid vision URL port in {url:?}"))?,
+        ),
+        None => (hostport.to_string(), 80u16),
+    };
+    if host.is_empty() {
+        bail!("vision URL has an empty host: {url:?}");
+    }
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    Ok((host, port, path))
+}
+
+fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = body.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&body[..pos])
+            .unwrap_or("")
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("");
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| anyhow!("invalid HTTP chunk size {size_str:?}"))?;
+        body = &body[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if body.len() < size {
+            bail!("truncated chunked HTTP body");
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size..];
+        if body.starts_with(b"\r\n") {
+            body = &body[2..];
+        }
+    }
+    Ok(out)
+}
+
+/// Minimal blocking HTTP/1.1 response reader for the loopback vision sidecar.
+fn read_http_response(
+    stream: &mut TcpStream,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_string();
+                        let val = v.trim().to_string();
+                        if key == "content-length" {
+                            content_len = val.parse::<usize>().ok();
+                        }
+                        if key == "transfer-encoding" && val.contains("chunked") {
+                            chunked = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(he) = header_end {
+            let body_len = buf.len() - he;
+            if let Some(cl) = content_len {
+                if body_len >= cl {
+                    break;
+                }
+            } else if chunked && buf[he..].ends_with(b"0\r\n\r\n") {
+                break;
+            }
+        }
+    }
+    let he = header_end.ok_or_else(|| anyhow!("vision sidecar returned malformed HTTP response"))?;
+    let head = String::from_utf8_lossy(&buf[..he - 4]).to_string();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow!("vision sidecar status line malformed: {status_line:?}"))?;
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let raw_body = buf[he..].to_vec();
+    let mut body = if chunked {
+        decode_chunked_body(&raw_body)?
+    } else {
+        raw_body
+    };
+    if let Some(cl) = content_len {
+        if body.len() >= cl {
+            body.truncate(cl);
+        }
+    }
+    Ok((status, headers, body))
+}
+
+/// POST `{"images_b64": [...], "max_image_tokens": N}` to the vision sidecar's
+/// `/v1/encode` endpoint and decode its `X-Vision-Counts` header + f32 body.
+fn vision_encode_sidecar(
+    vision_url: &str,
+    images_b64: &[String],
+    max_image_tokens: usize,
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    let endpoint = format!("{}/v1/encode", vision_url.trim_end_matches('/'));
+    let (host, port, path) = parse_http_url(&endpoint)?;
+    let body = serde_json::to_vec(&json!({
+        "images_b64": images_b64,
+        "max_image_tokens": max_image_tokens,
+    }))?;
+    let addr = format!("{host}:{port}");
+    let sock_addr = std::net::ToSocketAddrs::to_socket_addrs(&addr)?
+        .next()
+        .ok_or_else(|| anyhow!("vision sidecar address {addr} did not resolve"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, std::time::Duration::from_secs(10))
+        .with_context(|| format!("connecting to vision sidecar at {addr}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(600)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(60)))?;
+    let request_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/octet-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request_head.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    let (status, headers, resp_body) = read_http_response(&mut stream)?;
+    if status != 200 {
+        let snippet = String::from_utf8_lossy(&resp_body);
+        bail!(
+            "vision sidecar /v1/encode returned HTTP {status}: {}",
+            snippet.chars().take(512).collect::<String>()
+        );
+    }
+    let counts_raw = headers
+        .get("x-vision-counts")
+        .ok_or_else(|| anyhow!("vision sidecar response missing X-Vision-Counts header"))?;
+    let mut counts = Vec::new();
+    for part in counts_raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        counts.push(
+            t.parse::<usize>()
+                .with_context(|| format!("invalid X-Vision-Counts entry {t:?}"))?,
+        );
+    }
+    if counts.is_empty() {
+        bail!("vision sidecar returned an empty X-Vision-Counts header");
+    }
+    let hidden = match headers.get("x-vision-hidden") {
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid X-Vision-Hidden header {v:?}"))?,
+        None => GLIMMER_VISION_HIDDEN,
+    };
+    if hidden != GLIMMER_VISION_HIDDEN {
+        bail!(
+            "vision sidecar hidden width {hidden} != Muse Glimmer n_embd {GLIMMER_VISION_HIDDEN}"
+        );
+    }
+    if let Some(dtype) = headers.get("x-vision-dtype") {
+        if !dtype.trim().eq_ignore_ascii_case("f32") {
+            bail!("vision sidecar dtype {dtype:?} is not f32");
+        }
+    }
+    let total_rows: usize = counts
+        .iter()
+        .try_fold(0usize, |acc, &c| acc.checked_add(c))
+        .ok_or_else(|| anyhow!("X-Vision-Counts overflow"))?;
+    let expected_bytes = total_rows
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| anyhow!("vision sidecar body size overflow"))?;
+    if resp_body.len() != expected_bytes {
+        bail!(
+            "vision sidecar body len {} != expected {expected_bytes} ({} rows x {hidden} f32)",
+            resp_body.len(),
+            total_rows
+        );
+    }
+    let floats: Vec<f32> = resp_body
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    Ok((counts, floats))
+}
+
 /// Build the template options for a request. Returns `(options, effort, thinking)`.
 pub fn build_template_options(req: &GlimmerChatRequest) -> (GlimmerTemplateOptions, String, bool) {
     let (effort, thinking) = map_reasoning_effort(req);
@@ -1376,11 +1772,25 @@ pub fn build_template_options(req: &GlimmerChatRequest) -> (GlimmerTemplateOptio
 
 /// Validate and translate an OpenAI chat request into a `GlimmerEngineRequest`.
 ///
-/// Returns `(engine_request, effort, thinking)`.
+/// Returns `(engine_request, effort, thinking)`. Any inline images in the
+/// request are downgraded to `[image]` placeholders (this path is used by the
+/// JEPA decision probe and non-vision callers).
 pub fn translate_chat_request(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
     max_ctx: usize,
+) -> Result<(GlimmerEngineRequest, String, bool)> {
+    translate_chat_request_with_image_counts(req, tokenizer, max_ctx, &[])
+}
+
+/// Validate and translate an OpenAI chat request, expanding each inline image
+/// sentinel in the rendered prompt into `[200080, 200092 * count, 200081]`
+/// using the sidecar-supplied `image_counts`.
+pub fn translate_chat_request_with_image_counts(
+    req: &GlimmerChatRequest,
+    tokenizer: &GlimmerTokenizer,
+    max_ctx: usize,
+    image_counts: &[usize],
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
     validate_messages(&req.messages)?;
     let tool_choice = normalize_tool_choice(req.tool_choice.as_ref())?;
@@ -1413,11 +1823,29 @@ pub fn translate_chat_request(
     }
 
     let mut glimmer_messages: Vec<GlimmerChatMessage> = Vec::with_capacity(req.messages.len());
+    let mut actual_images: Vec<String> = Vec::new();
     for (idx, m) in req.messages.iter().enumerate() {
-        glimmer_messages.push(glimmer_message_from_value(m, idx)?);
+        glimmer_messages.push(glimmer_message_from_value_with_images(
+            m,
+            idx,
+            &mut actual_images,
+        )?);
+    }
+    if !image_counts.is_empty() && actual_images.len() != image_counts.len() {
+        anyhow::bail!(
+            "image count mismatch: request contains {} inline images but {} vision token counts were supplied",
+            actual_images.len(),
+            image_counts.len()
+        );
     }
     let rendered = tokenizer.render_chat_prompt_ext(&glimmer_messages, &opts)?;
-    let prompt_u32 = tokenizer.encode_prompt(&rendered);
+    let prompt_u32 = if image_counts.is_empty() {
+        // Downgrade any sentinel cleanly for non-vision/probe callers.
+        let downgraded = rendered.replace(GLIMMER_IMAGE_SENTINEL, "[image]");
+        tokenizer.encode_prompt(&downgraded)
+    } else {
+        tokenizer.encode_prompt_with_images(&rendered, image_counts)?
+    };
     if prompt_u32.is_empty() {
         anyhow::bail!("rendered prompt tokenized to 0 tokens");
     }
@@ -1484,6 +1912,7 @@ pub fn translate_chat_request(
             stop,
             reasoning_effort: effort.clone(),
             thinking,
+            vision_embeddings: None,
         },
         effort,
         thinking,
@@ -2026,6 +2455,7 @@ fn health_payload(
             "tir_mode": t.tir_mode,
             "tir_worker_connected": worker_connected,
             "jepa_probe_loaded": jepa_probe_loaded,
+            "vision_enabled": t.vision_enabled,
         }),
     )
 }
@@ -2034,6 +2464,7 @@ async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     let mut t = state.engine.telemetry();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
+    t.vision_enabled = vision_url_from_env().is_some();
     Json(health_payload(
         &t,
         state.tir.worker_client.is_some(),
@@ -2117,6 +2548,7 @@ async fn handle_telemetry(
     t.tir_mode = state.tir.mode_str().to_string();
     t.tir_worker_connected = state.tir.worker_client.is_some();
     t.jepa_probe_loaded = load_glimmer_probe_weights().is_some();
+    t.vision_enabled = vision_url_from_env().is_some();
     Ok(Json(t))
 }
 
@@ -2163,19 +2595,24 @@ async fn handle_hidden_probe(
                 add_generation_prompt: true,
                 preserve_thinking: false,
             });
-        let rendered = state
+        state
             .engine
             .tokenizer()
-            .render_chat_prompt_ext(&glimmer_msgs, &opts)
-            .map_err(|e| {
-                openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "render_failed",
-                    format!("failed to render chat messages: {e}"),
-                )
-            })?;
-        state.engine.tokenizer().encode_prompt(&rendered)
+            .encode_prompt(
+                &state
+                    .engine
+                    .tokenizer()
+                    .render_chat_prompt_ext(&glimmer_msgs, &opts)
+                    .map_err(|e| {
+                        openai_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "render_failed",
+                            format!("failed to render chat messages: {e}"),
+                        )
+                    })?
+                    .replace(GLIMMER_IMAGE_SENTINEL, "[image]"),
+            )
     } else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -2323,19 +2760,87 @@ async fn handle_chat_completions(
         }
     }
 
-    let (engine_req, effort, thinking) =
-        match translate_chat_request(&req, state.engine.tokenizer(), state.engine.max_ctx()) {
-            Ok(v) => v,
-            Err(e) => {
+    // ---- Native multimodal vision: extract inline images + call sidecar ----
+    let extracted_images_b64 = collect_images_from_messages(&req.messages);
+    let mut vision_embeddings: Option<GlimmerVisionEmbeddings> = None;
+    let mut image_counts: Vec<usize> = Vec::new();
+    if !extracted_images_b64.is_empty() {
+        let Some(vision_url) = vision_url_from_env() else {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "vision_disabled",
+                "request contains images but native vision is disabled (BARBATOS_GLIMMER_VISION_URL is off)",
+            )
+            .into_response();
+        };
+        let images_for_sidecar = extracted_images_b64.clone();
+        let url_for_sidecar = vision_url.clone();
+        let sidecar = tokio::task::spawn_blocking(move || {
+            vision_encode_sidecar(
+                &url_for_sidecar,
+                &images_for_sidecar,
+                GLIMMER_VISION_MAX_IMAGE_TOKENS,
+            )
+        })
+        .await;
+        let (counts, floats) = match sidecar {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, url = %vision_url, "glimmer vision sidecar failed");
                 return openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "invalid_request_error",
-                    e.to_string(),
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "vision_sidecar_failed",
+                    format!("vision sidecar error: {e}"),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "glimmer vision sidecar task failed");
+                return openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "vision_sidecar_unavailable",
+                    "vision sidecar task failed",
                 )
                 .into_response();
             }
         };
+        let emb = match GlimmerVisionEmbeddings::new(floats, GLIMMER_VISION_HIDDEN) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "vision_sidecar_malformed",
+                    format!("vision sidecar returned malformed embeddings: {e}"),
+                )
+                .into_response();
+            }
+        };
+        image_counts = counts;
+        vision_embeddings = Some(emb);
+    }
+
+    let (mut engine_req, effort, thinking) = match translate_chat_request_with_image_counts(
+        &req,
+        state.engine.tokenizer(),
+        state.engine.max_ctx(),
+        &image_counts,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request_error",
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+    engine_req.vision_embeddings = vision_embeddings;
 
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
@@ -3110,13 +3615,15 @@ fn admit_live_job(
         seed: job.req.sampling.seed,
     };
     let prompt_len = prompt.len();
+    let vision = job.req.vision_embeddings.clone();
     tracing::debug!(
         effort = %job.req.reasoning_effort,
         thinking = job.req.thinking,
         prompt_tokens = prompt_len,
+        has_vision = vision.is_some(),
         "admitting glimmer turn"
     );
-    match exec.admit(&prompt, sampling, job.req.max_tokens.max(1)) {
+    match exec.admit_with_vision(&prompt, sampling, job.req.max_tokens.max(1), vision) {
         Ok(slot) => {
             counters
                 .prompt_tokens
@@ -3345,6 +3852,7 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             jepa_probe_loaded: false,
             tir_hops: self.counters.tir_hops.load(Ordering::Relaxed),
             tir_intercepted_calls: self.counters.tir_intercepted_calls.load(Ordering::Relaxed),
+            vision_enabled: vision_url_from_env().is_some(),
             uptime_secs: self.started_at.elapsed().as_secs(),
         };
         snap.finalize()
@@ -3605,6 +4113,7 @@ mod tests {
                 jepa_probe_loaded: false,
                 tir_hops: 0,
                 tir_intercepted_calls: 0,
+                vision_enabled: false,
                 uptime_secs: 7,
             };
             snap.finalize()
@@ -5052,8 +5561,8 @@ mod tests {
         );
         assert!(!seen[1].thinking, "enforce must force no-thinking");
         assert!(enforce_text.ends_with(
-            "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>"
-        ));
+            "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"
+        ), "enforce_text={enforce_text:?}");
         drop(seen);
         srv.abort();
         let _ = std::fs::remove_file(&probe_path);
@@ -5114,5 +5623,101 @@ mod tests {
         let zero = GlimmerTelemetrySnapshot::default().finalize();
         assert_eq!(zero.dflash2_accept_rate, 0.0);
         assert_eq!(zero.graph_hit_rate, 0.0);
+    }
+
+    #[test]
+    fn vision_url_resolution_matches_env_contract() {
+        assert_eq!(
+            resolve_vision_url(None).as_deref(),
+            Some("http://127.0.0.1:8018")
+        );
+        assert_eq!(resolve_vision_url(Some("")), None);
+        assert_eq!(resolve_vision_url(Some("off")), None);
+        assert_eq!(resolve_vision_url(Some("0")), None);
+        assert_eq!(
+            resolve_vision_url(Some("http://127.0.0.1:9000/")).as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+    }
+
+    #[test]
+    fn openai_image_parts_extract_sentinels_and_placeholders() {
+        let uri = "data:image/png;base64,iVBORw0KGgo=";
+        let v = json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "look " },
+                { "type": "image_url", "image_url": { "url": uri } },
+                { "type": "text", "text": " done" }
+            ]
+        });
+        let mut imgs = Vec::new();
+        let msg = glimmer_message_from_value_with_images(&v, 0, &mut imgs).unwrap();
+        assert_eq!(imgs, vec!["iVBORw0KGgo=".to_string()]);
+        assert_eq!(
+            msg.content.unwrap(),
+            format!("look {GLIMMER_IMAGE_SENTINEL} done")
+        );
+
+        let v2 = json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": "data:image/jpeg;base64,AAAA" },
+                { "type": "image_url", "url": "https://example.com/x.png" },
+                { "type": "image_url", "image_url": { "url": "data:text/plain;base64,AAAA" } }
+            ]
+        });
+        let mut imgs2 = Vec::new();
+        let msg2 = glimmer_message_from_value_with_images(&v2, 0, &mut imgs2).unwrap();
+        assert_eq!(imgs2, vec!["AAAA".to_string()]);
+        assert_eq!(
+            msg2.content.unwrap(),
+            format!("{GLIMMER_IMAGE_SENTINEL}[image: unsupported remote url][image: unsupported image]")
+        );
+        assert_eq!(
+            collect_images_from_messages(&[v.clone(), v2]),
+            vec!["iVBORw0KGgo=".to_string(), "AAAA".to_string()]
+        );
+    }
+
+    #[test]
+    fn vision_translation_expands_image_tokens_and_probe_downgrades() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let req: GlimmerChatRequest = serde_json::from_value(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+                ]
+            }]
+        }))
+        .unwrap();
+        let (ereq, _, _) =
+            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3]).unwrap();
+        let needle = [200_080i32, 200_092, 200_092, 200_092, 200_081];
+        assert!(
+            ereq.prompt_tokens.windows(needle.len()).any(|w| w == needle),
+            "expanded [200080, 200092*3, 200081] sequence missing"
+        );
+        assert!(ereq.vision_embeddings.is_none());
+        // Count mismatch with supplied counts is a hard error.
+        assert!(
+            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3, 3]).is_err()
+        );
+        // Non-vision/probe path downgrades the sentinel to [image].
+        let (probe, _, _) = translate_chat_request(&req, &tok, 32_768).unwrap();
+        let decoded = tok.decode(
+            &probe
+                .prompt_tokens
+                .iter()
+                .map(|&t| t as u32)
+                .collect::<Vec<_>>(),
+            true,
+        );
+        assert!(decoded.contains("[image]"));
+        assert!(!decoded.contains(GLIMMER_IMAGE_SENTINEL));
     }
 }
