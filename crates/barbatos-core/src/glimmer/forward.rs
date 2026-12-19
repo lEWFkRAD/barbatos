@@ -50,7 +50,7 @@ use barbatos_cuda_sys::{
     check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard,
 };
 
-use super::graphs::{graph_key_for_batch, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey};
+use super::graphs::{detect_uniform_fa2_run_len, graph_key_for_batch, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey};
 use super::kv_pool::GlimmerKvPoolGpu;
 use super::scratch::{
     check_rc, gqa_splitk_scratch_bytes, lt_act_codes_bytes, lt_act_scales_bytes, GlimmerScratch,
@@ -614,6 +614,23 @@ fn lt_swiglu_quant_bf16_ex(
     )
 }
 
+/// On Blackwell SM 12.0 NVFP4, cuBLASLt's fastest native Tensor Core N-tile
+/// activates at `M = 64` (23% faster on QKVGate, 12% on GateUp, 22% on Down vs
+/// `M = 13`, while avoiding non-multiple-of-16 pad/unpad copies). Because our
+/// activation quantizers already zero padded scales up to `round_up(rows, 128)`
+/// and scratch outputs hold `cap_rows >= 64` rows, launching with `M = 64`
+/// directly into scratch computes rows `0..rows` bit-identically with zero
+/// extra copies or VRAM. Rows `1..=4` keep exact `M` so the SM 12.0 low-M GEMV
+/// (`M <= 2`) and narrow `OProj` (`M = 4`) stay on their fastest path.
+#[inline]
+fn lt_padded_rows(rows: usize, cap_rows: usize) -> usize {
+    if (5..64).contains(&rows) && cap_rows >= 64 {
+        64
+    } else {
+        rows
+    }
+}
+
 /// Pre-quantized NVFP4 GEMM with BF16 output (fused QKVG / O / GateUp / Down).
 #[allow(clippy::too_many_arguments)]
 fn lt_gemm_prequant_bf16(
@@ -1006,6 +1023,7 @@ fn gqa_attention(
     scratch: &mut GlimmerScratch,
     rows: usize,
     fa2_runs: Option<&[AttnBatchRun]>,
+    fa2_verify_run_len: Option<usize>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1112,6 +1130,56 @@ fn gqa_attention(
         }
     }
 
+    if let Some(run_len) = fa2_verify_run_len {
+        if run_len > 0
+            && rows % run_len == 0
+            && geom.head_dim == 128
+            && geom.n_head == 16 * geom.n_head_kv
+        {
+            let k_ptrs = kv_pool.slot_k_ptrs(layer);
+            let v_ptrs = kv_pool.slot_v_ptrs(layer);
+            if !k_ptrs.is_null() && !v_ptrs.is_null() {
+                const FA2_PARTIAL_FLOATS: usize = 136;
+                let bytes_per_split = rows * geom.n_head * FA2_PARTIAL_FLOATS * 4;
+                let max_splits = if bytes_per_split > 0 {
+                    (scratch.gqa_splitk_scratch.bytes() / bytes_per_split)
+                        .min(128)
+                        .max(1)
+                } else {
+                    1
+                };
+                let n_runs = rows / run_len;
+                return check_rc(
+                    "barbatos_glimmer_fa2_verify_splitk_gate_f32",
+                    unsafe {
+                        ffi::barbatos_glimmer_fa2_verify_splitk_gate_f32(
+                            f32p(&scratch.q),
+                            f32p(&scratch.attn_gate),
+                            i32p(&scratch.slot_ids_dev),
+                            i32p(&scratch.positions_dev),
+                            k_ptrs,
+                            v_ptrs,
+                            f32m(&mut scratch.attn_out),
+                            n_runs as i32,
+                            run_len as i32,
+                            geom.n_head as i32,
+                            geom.n_head_kv as i32,
+                            geom.head_dim as i32,
+                            geom.attn_scale(),
+                            is_swa,
+                            geom.sliding_window as i32,
+                            kv_cap,
+                            kv_nvfp4,
+                            scratch.gqa_splitk_scratch.as_mut_ptr(),
+                            max_splits as i32,
+                            stream.raw(),
+                        )
+                    },
+                );
+            }
+        }
+    }
+
     gqa_attention_scalar_slice(weights, kv_pool, lw, scratch, 0, rows, stream)
 }
 
@@ -1123,6 +1191,7 @@ fn attention(
     scratch: &mut GlimmerScratch,
     rows: usize,
     fa2_runs: Option<&[AttnBatchRun]>,
+    fa2_verify_run_len: Option<usize>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1162,7 +1231,7 @@ fn attention(
         },
     )?;
 
-    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_runs, stream)
+    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_runs, fa2_verify_run_len, stream)
 }
 
 /// Fused `post_ablate_rmsnorm_add`: optional rank-1/2 ablation, post-norm and
@@ -1243,6 +1312,7 @@ fn post_norm_add_bf16(
 /// Native cublasLt attention sublayer:
 /// fused QKVG GEMM (BF16) -> split_qkvg (QK-norm + RoPE + KV write) ->
 /// gated GQA -> O_proj GEMM (BF16) -> BF16 post-ablate/post-norm/add.
+#[allow(clippy::too_many_arguments)]
 fn attn_sublayer_lt(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
@@ -1252,6 +1322,7 @@ fn attn_sublayer_lt(
     prequantized_input: bool,
     fuse_next_ffn_quant: bool,
     fa2_runs: Option<&[AttnBatchRun]>,
+    fa2_verify_run_len: Option<usize>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1284,12 +1355,13 @@ fn attn_sublayer_lt(
 
     // 2. ONE GEMM for Q, K, V and attn_gate -> BF16 [rows, 8704].
     let qkvg_out = scratch.lt_qkvg_bf16.as_mut_ptr();
+    let lt_rows = lt_padded_rows(rows, scratch.max_rows);
     lt_gemm_prequant_bf16(
         weights,
         lt_qkvg,
         scratch,
         qkvg_out,
-        rows,
+        lt_rows,
         geom.qkvg_dim(),
         geom.n_embd,
         stream,
@@ -1323,8 +1395,17 @@ fn attn_sublayer_lt(
         },
     )?;
 
-    // 4. Gated GQA (Tensor Core FA2 for prefill >= 64 rows, Split-K FlashDecoding otherwise).
-    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_runs, stream)?;
+    // 4. Gated GQA (Tensor Core FA2 prefill or device-indirect FA2 verify, Split-K fallback).
+    gqa_attention(
+        weights,
+        kv_pool,
+        lw,
+        scratch,
+        rows,
+        fa2_runs,
+        fa2_verify_run_len,
+        stream,
+    )?;
 
     // 5. Quantize attn_out -> ONE BF16 O_proj GEMM.
     let attn_out = f32p(&scratch.attn_out);
@@ -1335,7 +1416,7 @@ fn attn_sublayer_lt(
         lt_o,
         scratch,
         o_out,
-        rows,
+        lt_rows,
         geom.n_embd,
         geom.q_dim(),
         stream,
@@ -1600,12 +1681,13 @@ fn ffn_sublayer_lt(
 
     // 2. ONE GEMM for both gate and up -> BF16 [rows, 39936].
     let gu_out = scratch.lt_gate_up_bf16.as_mut_ptr();
+    let lt_rows = lt_padded_rows(rows, scratch.max_rows);
     lt_gemm_prequant_bf16(
         weights,
         lt_gate_up,
         scratch,
         gu_out,
-        rows,
+        lt_rows,
         geom.gate_up_dim(),
         n_embd,
         stream,
@@ -1627,7 +1709,7 @@ fn ffn_sublayer_lt(
         lt_down,
         scratch,
         d_out,
-        rows,
+        lt_rows,
         n_embd,
         n_ff,
         stream,
@@ -1705,6 +1787,7 @@ fn copy_tap(scratch: &mut GlimmerScratch, k: usize, rows: usize, stream: &CudaSt
 
 /// One full transformer layer. Returns `true` when `lt_act` already holds the
 /// quantized input for `layer + 1`'s attention sublayer.
+#[allow(clippy::too_many_arguments)]
 fn layer_forward(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
@@ -1713,6 +1796,7 @@ fn layer_forward(
     rows: usize,
     attn_prequantized: bool,
     fa2_runs: Option<&[AttnBatchRun]>,
+    fa2_verify_run_len: Option<usize>,
     stream: &CudaStream,
 ) -> Result<bool> {
     let geom = &weights.geometry;
@@ -1731,6 +1815,7 @@ fn layer_forward(
             attn_prequantized,
             use_lt_mlp,
             fa2_runs,
+            fa2_verify_run_len,
             stream,
         )?;
         use_lt_mlp
@@ -1750,7 +1835,7 @@ fn layer_forward(
             },
         )?;
         qkvg_projection(lw, scratch, rows, stream)?;
-        attention(weights, kv_pool, lw, scratch, rows, fa2_runs, stream)?;
+        attention(weights, kv_pool, lw, scratch, rows, fa2_runs, fa2_verify_run_len, stream)?;
         attn_sublayer(weights, lw, scratch, rows, stream)?;
         false
     };
@@ -1870,12 +1955,14 @@ fn head(
         // BF16 LM head into `scratch.logits` cuts GDDR7 write+read traffic in
         // half (-414 MB/step at B=512) with zero extra VRAM allocation.
         let logits_bf16_out = scratch.logits.as_mut_ptr();
+        let logits_bf16_cap = scratch.logits.bytes() / (n_vocab * 2);
+        let head_rows = lt_padded_rows(n_sample, logits_bf16_cap);
         lt_gemm_prequant_bf16(
             weights,
             lt_head,
             scratch,
             logits_bf16_out,
-            n_sample,
+            head_rows,
             n_vocab,
             n_embd,
             stream,
@@ -2098,6 +2185,7 @@ fn splice_vision_rows(
 }
 
 /// Eager execution of one flat batch.
+#[allow(clippy::too_many_arguments)]
 fn forward_inner(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
@@ -2105,7 +2193,8 @@ fn forward_inner(
     batch: &ForwardBatch<'_>,
     vision_rows: &[VisionSpliceRow<'_>],
     sample_mode: GlimmerSampleMode,
-    allow_fa2: bool,
+    allow_fa2_prefill: bool,
+    fa2_verify_run_len: Option<usize>,
     stream: &CudaStream,
 ) -> Result<()> {
     let rows = batch.tokens.len();
@@ -2114,12 +2203,21 @@ fn forward_inner(
 
     embed_and_norm(weights, scratch, rows, stream)?;
     splice_vision_rows(scratch, rows, vision_rows, stream)?;
-    let fa2_runs_vec = if allow_fa2 {
+    let fa2_runs_vec = if allow_fa2_prefill {
         plan_fa2_runs(batch.slot_ids, batch.positions)
     } else {
         None
     };
     let fa2_runs = fa2_runs_vec.as_deref();
+    let effective_verify_run_len = if fa2_runs.is_some() {
+        None
+    } else if fa2_verify_run_len.is_some() {
+        fa2_verify_run_len
+    } else if allow_fa2_prefill && fa2_prefill_enabled_by_env() {
+        detect_uniform_fa2_run_len(batch.slot_ids, batch.positions)
+    } else {
+        None
+    };
     let mut prequantized = false;
     for layer in 0..weights.geometry.n_layers {
         prequantized = layer_forward(
@@ -2130,6 +2228,7 @@ fn forward_inner(
             rows,
             prequantized,
             fa2_runs,
+            effective_verify_run_len,
             stream,
         )?;
     }
@@ -2295,6 +2394,11 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
         embed_and_norm(weights, scratch, rows, stream)?;
         let fa2_runs_vec = plan_fa2_runs(&slot_ids, &positions);
         let fa2_runs = fa2_runs_vec.as_deref();
+        let probe_verify_run_len = if fa2_runs.is_none() && fa2_prefill_enabled_by_env() {
+            Some(rows)
+        } else {
+            None
+        };
         let mut prequantized = false;
         for layer in 0..weights.geometry.n_layers {
             prequantized = layer_forward(
@@ -2305,6 +2409,7 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
                 rows,
                 prequantized,
                 fa2_runs,
+                probe_verify_run_len,
                 stream,
             )?;
         }
@@ -2405,6 +2510,9 @@ pub fn graph_flags(
         use_lt_mlp: lt_ctx_on && weights.all_lt_mlp_weights(),
         use_lt_attn: lt_ctx_on && weights.lt_all && weights.all_lt_attn_weights(),
         use_splitk: weights.splitk_gqa,
+        use_fa2_verify: fa2_prefill_enabled_by_env()
+            && weights.geometry.head_dim == 128
+            && weights.geometry.n_head == 16 * weights.geometry.n_head_kv,
     }
 }
 
@@ -2422,7 +2530,7 @@ pub fn forward_batch(
     stream: &CudaStream,
 ) -> Result<()> {
     batch.validate()?;
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, None, stream)
 }
 
 /// Eager forward with optional prefill vision rows spliced into `scratch.x`
@@ -2448,6 +2556,7 @@ pub fn forward_batch_with_vision(
         vision_rows,
         sample_mode,
         true,
+        None,
         stream,
     )
 }
@@ -2455,7 +2564,12 @@ pub fn forward_batch_with_vision(
 /// Prewarm every cublasLt GEMM bucket a decode graph of `rows` rows will run
 /// (QKVG, O, GateUp, Down BF16 outputs; LM head F32 output). MUST be called
 /// BEFORE `StreamCaptureGuard::begin` for every captured bucket.
-fn prewarm_lt_buckets(weights: &GlimmerWeights, rows: usize, n_sample: usize) -> Result<()> {
+fn prewarm_lt_buckets(
+    weights: &GlimmerWeights,
+    scratch: &GlimmerScratch,
+    rows: usize,
+    n_sample: usize,
+) -> Result<()> {
     let Some(ctx) = weights.lt_ctx.as_ref() else {
         return Ok(());
     };
@@ -2463,17 +2577,20 @@ fn prewarm_lt_buckets(weights: &GlimmerWeights, rows: usize, n_sample: usize) ->
         return Ok(());
     }
     let g = &weights.geometry;
+    let lt_rows = lt_padded_rows(rows, scratch.max_rows);
     let buckets = [
-        (rows, g.qkvg_dim(), g.n_embd, true),
-        (rows, g.n_embd, g.q_dim(), true),
-        (rows, g.gate_up_dim(), g.n_embd, true),
-        (rows, g.n_embd, g.n_ff, true),
+        (lt_rows, g.qkvg_dim(), g.n_embd, true),
+        (lt_rows, g.n_embd, g.q_dim(), true),
+        (lt_rows, g.gate_up_dim(), g.n_embd, true),
+        (lt_rows, g.n_embd, g.n_ff, true),
     ];
     for (r, out_dim, in_dim, out_bf16) in buckets {
         ctx.prewarm(r, out_dim, in_dim, out_bf16)?;
     }
     if n_sample >= weights.lt_min_m {
-        ctx.prewarm(n_sample, g.n_vocab, g.n_embd, true)?;
+        let logits_bf16_cap = scratch.logits.bytes() / (g.n_vocab * 2);
+        let head_rows = lt_padded_rows(n_sample, logits_bf16_cap);
+        ctx.prewarm(head_rows, g.n_vocab, g.n_embd, true)?;
     }
     Ok(())
 }
@@ -2511,13 +2628,31 @@ pub fn forward_batch_with_graph_cache(
 
     if let (Some(key), false) = (key, cache.capture_disabled()) {
         if !cache.contains_key(key) {
-            // Every cublasLt bucket executed inside capture must be prewarmed
-            // BEFORE capture begins (host-side plan build / heuristic query).
-            prewarm_lt_buckets(weights, batch.tokens.len(), batch.n_sample())?;
+            // Every cublasLt bucket and FA2 verify dynamic-smem attribute
+            // executed inside capture must be prewarmed BEFORE capture begins.
+            prewarm_lt_buckets(weights, scratch, batch.tokens.len(), batch.n_sample())?;
+            let verify_run_len = if key.fa2_run_len > 0 {
+                check_rc("barbatos_glimmer_fa2_prewarm", unsafe {
+                    ffi::barbatos_glimmer_fa2_prewarm()
+                })?;
+                Some(key.fa2_run_len)
+            } else {
+                None
+            };
             // The capture stream must be idle before capture begins.
             stream.sync()?;
             match capture_graph_once(stream, || {
-                forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, false, stream)
+                forward_inner(
+                    weights,
+                    kv_pool,
+                    scratch,
+                    batch,
+                    &[],
+                    sample_mode,
+                    false,
+                    verify_run_len,
+                    stream,
+                )
             }) {
                 Ok(exec) => {
                     cache.insert(key, exec);
@@ -2540,7 +2675,7 @@ pub fn forward_batch_with_graph_cache(
             return Ok(());
         }
     }
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, stream)
+    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, None, stream)
 }
 
 /// Forward with CUDA Graph replay/capture PLUS optional prefill vision rows.
@@ -2568,7 +2703,8 @@ pub fn forward_batch_with_graph_cache_vision(
             batch,
             vision_rows,
             sample_mode,
-        false,
+            true,
+            None,
             stream,
         );
     }
@@ -2707,6 +2843,7 @@ mod tests {
             use_lt_mlp: false,
             use_lt_attn: false,
             use_splitk: false,
+            use_fa2_verify: false,
         };
         // Pure flag equality semantics the forward path relies on.
         assert_ne!(

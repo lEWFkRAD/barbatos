@@ -126,6 +126,42 @@ int32_t barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32(
     void* stream
 );
 
+// Prewarm dynamic shared-memory attributes on all FA2 verify kernels.
+// MUST be called once outside CUDA Graph capture before capturing a graph that
+// invokes barbatos_glimmer_fa2_verify_splitk_gate_f32. Idempotent.
+int32_t barbatos_glimmer_fa2_prewarm(void);
+
+// CUDA-Graph-capturable device-indirect Tensor Core FA2 split-K for uniform
+// contiguous decode/speculative-verify batches: `rows = n_runs * run_len` where
+// run `r` covers `run_len` consecutive positions starting at `positions[r*run_len]`
+// of slot `slot_ids[r*run_len]`. Reads `slot_ids`, `positions`, `slot_k_ptrs`,
+// `slot_v_ptrs` strictly on device so one captured graph handles arbitrary
+// positions and slots on replay (e.g., B=1 decode with run_len=1, or DFlash-2
+// verify with run_len=K+1). Split count is a pure function of
+// (n_runs, run_len, n_head_kv, is_swa, sliding_window, max_splits).
+int32_t barbatos_glimmer_fa2_verify_splitk_gate_f32(
+    const float* q_f32,              // [n_runs * run_len, n_head, head_dim]
+    const float* gate_f32,           // [n_runs * run_len, n_head, head_dim]
+    const int32_t* slot_ids,         // [n_runs * run_len] device
+    const int32_t* positions,        // [n_runs * run_len] device
+    uint64_t const* slot_k_ptrs,     // [max_slots] device array of device ptrs
+    uint64_t const* slot_v_ptrs,     // [max_slots] device array of device ptrs
+    float* out_f32,                  // [n_runs * run_len, n_head, head_dim]
+    int32_t n_runs,
+    int32_t run_len,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    float attn_scale,
+    int32_t is_swa,
+    int32_t sliding_window,
+    int32_t kv_cap,
+    int32_t kv_nvfp4,
+    void* partial_scratch,
+    int32_t max_splits,
+    void* stream
+);
+
 // Scratch bytes required by barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32:
 //   q_len * n_head * max_splits * BARBATOS_GLIMMER_FA2_PARTIAL_FLOATS * 4
 // rounded up to 256 bytes. Returns 0 for invalid geometry.
