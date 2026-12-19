@@ -57,7 +57,7 @@ pub const DF2_MASK_TOKEN_ID: i32 = 201818;
 pub const DF2_SELECTOR_RANK: usize = 256;
 pub const DF2_SELECTOR_TOP_K: usize = 16;
 pub const DF2_SLIDING_WINDOW: usize = 2048;
-pub const DF2_RING_CAP: usize = 2048;
+pub const DF2_RING_CAP: usize = 4096;
 
 /// True when a DFlash-2 context ring of capacity `ring_cap` that has committed
 /// positions `0..src_committed` still holds every entry the sliding window at
@@ -1995,28 +1995,33 @@ mod tests {
         assert_eq!(ring_slots_for(640, 16), 16);
         // Never zero even for degenerate inputs.
         assert_eq!(ring_slots_for(0, 0), 1);
-        // 16 rings = 16 * 5 layers * 2048 * 1024 * 4 B * 2 = 1.25 GiB.
+        // 16 rings = 16 * 5 layers * 4096 * 1024 * 4 B * 2 = 2.5 GiB.
         let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 4 * 2;
-        assert_eq!(ring_bytes_per_slot, 80 * 1024 * 1024);
-        assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 1280 * 1024 * 1024);
+        assert_eq!(ring_bytes_per_slot, 160 * 1024 * 1024);
+        assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 2560 * 1024 * 1024);
     }
 
     #[test]
     fn df2_ring_intact_exact_boundaries() {
-        // Ring of exactly the SWA window (2048): reuse is intact only while
-        // src_committed <= matched_len (no wrap past the live window).
         let cap = DF2_RING_CAP;
         let win = DF2_SLIDING_WINDOW;
-        assert_eq!(cap, 2048);
+        assert_eq!(cap, 4096);
         assert_eq!(win, 2048);
-        assert!(df2_ring_intact(2048, 2048, cap, win));
-        assert!(df2_ring_intact(1000, 900, cap, win));
-        assert!(df2_ring_intact(2048, 2040, cap, win));
-        assert!(!df2_ring_intact(2049, 2048, cap, win));
-        assert!(!df2_ring_intact(2100, 2050, cap, win));
-        assert!(!df2_ring_intact(6000, 5970, cap, win));
-        assert!(df2_ring_intact(6000, 6000, cap, win));
-        assert!(!df2_ring_intact(6000, 5995, cap, win));
+        // 4096 ring = 2048 SWA window + 2048 multi-turn headroom.
+        assert!(df2_ring_intact(4096, 2048, cap, win));
+        assert!(df2_ring_intact(28_486, 28_422, cap, win));
+        assert!(!df2_ring_intact(4097, 2048, cap, win));
+        assert!(!df2_ring_intact(6000, 3951, cap, win));
+        assert!(df2_ring_intact(6000, 3952, cap, win));
+        // Tight ring of exactly the SWA window (2048).
+        assert!(df2_ring_intact(2048, 2048, 2048, win));
+        assert!(df2_ring_intact(1000, 900, 2048, win));
+        assert!(df2_ring_intact(2048, 2040, 2048, win));
+        assert!(!df2_ring_intact(2049, 2048, 2048, win));
+        assert!(!df2_ring_intact(2100, 2050, 2048, win));
+        assert!(!df2_ring_intact(6000, 5970, 2048, win));
+        assert!(df2_ring_intact(6000, 6000, 2048, win));
+        assert!(!df2_ring_intact(6000, 5995, 2048, win));
         // Higher-capacity ring (e.g. 2304 = window + 256 headroom): any turn
         // whose matched prefix trails the committed length by <= 256 is intact.
         assert!(df2_ring_intact(2100, 2050, 2304, win));
