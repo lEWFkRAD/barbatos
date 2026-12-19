@@ -109,6 +109,10 @@ pub struct GlimmerTemplateOptions {
     pub cutoff_date: String,
     pub current_date: Option<String>,
     pub add_generation_prompt: bool,
+    /// When true (with `add_generation_prompt`), pre-open the `final` channel with
+    /// `<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>`
+    /// so token 0 generates directly inside `final` (no thinking tokens).
+    pub no_thinking: bool,
     /// `deferred_render_mode`: `tool_name_and_description` (default) or `tool_name_only`.
     pub deferred_render_mode: String,
     /// Optional structured-output schema object (`response_format`).
@@ -123,6 +127,7 @@ impl Default for GlimmerTemplateOptions {
             cutoff_date: "2026-02-28".to_string(),
             current_date: None,
             add_generation_prompt: false,
+            no_thinking: false,
             deferred_render_mode: "tool_name_and_description".to_string(),
             response_format: None,
         }
@@ -139,10 +144,16 @@ impl GlimmerTemplateOptions {
     }
 
     pub fn from_chat_template_options(o: &ChatTemplateOptions) -> Self {
+        let raw_effort = o.reasoning_effort.trim().to_ascii_lowercase();
+        let no_thinking = matches!(
+            raw_effort.as_str(),
+            "none" | "off" | "disabled" | "false" | "0" | "no"
+        );
         Self {
             reasoning_effort: GlimmerReasoningEffort::parse(&o.reasoning_effort)
                 .unwrap_or_default(),
             add_generation_prompt: o.add_generation_prompt,
+            no_thinking,
             ..Self::default()
         }
     }
@@ -1091,7 +1102,15 @@ impl GlimmerTokenizer {
         }
 
         if opts.add_generation_prompt {
-            s.push_str("<|start|>assistant");
+            if opts.no_thinking {
+                // Direct no-thinking prefix: pre-open the empty thought channel and
+                // land token 0 inside `final` so no thought tokens are wasted.
+                s.push_str(
+                    "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>",
+                );
+            } else {
+                s.push_str("<|start|>assistant");
+            }
         }
         Ok(s)
     }
@@ -1223,6 +1242,9 @@ pub struct GlimmerStreamParser {
     emitted_content: String,
     emitted_commentary: String,
     emitted_tool_calls: usize,
+    /// When true, the prompt already pre-opened `to=final<|message|>`, so raw
+    /// tokens at the head of the stream belong to the `final` (content) channel.
+    in_final: bool,
     header_re: Regex,
     end_re: Regex,
     tail_header_re: Regex,
@@ -1239,12 +1261,23 @@ impl Default for GlimmerStreamParser {
 
 impl GlimmerStreamParser {
     pub fn new() -> Self {
+        Self::new_with_mode(false)
+    }
+
+    /// Parser for prompts that already pre-opened `to=final<|message|>` (direct
+    /// no-thinking generation): plain text streams straight to `content`.
+    pub fn new_in_final() -> Self {
+        Self::new_with_mode(true)
+    }
+
+    fn new_with_mode(in_final: bool) -> Self {
         Self {
             text: String::new(),
             emitted_reasoning: String::new(),
             emitted_content: String::new(),
             emitted_commentary: String::new(),
             emitted_tool_calls: 0,
+            in_final,
             header_re: Regex::new(
                 r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>",
             )
@@ -1374,6 +1407,15 @@ impl GlimmerStreamParser {
         let mut content = String::new();
         let mut commentary = String::new();
         let mut calls = Vec::new();
+        // In `new_in_final`, synthesize the already-emitted channel header so
+        // leading plain text is parsed as the `final` content body.
+        let prefixed;
+        let text = if self.in_final {
+            prefixed = format!("<|start|>assistant to=final<|message|>{text}");
+            prefixed.as_str()
+        } else {
+            text
+        };
         for seg in self.segment(text) {
             let body = if !seg.closed && !allow_untrimmed_open {
                 trim_open_body(seg.body, &self.tail_header_re)
@@ -1383,7 +1425,7 @@ impl GlimmerStreamParser {
             match seg.rcpt.as_deref() {
                 Some("self") => reasoning.push_str(&body),
                 Some("commentary") => commentary.push_str(&body),
-                None | Some("user") => content.push_str(&body),
+                None | Some("user") | Some("final") => content.push_str(&body),
                 Some(_tool) => {
                     // Tool-call channel: only complete <atem:invoke> blocks count.
                     calls.extend(self.parse_invokes(seg.body));
@@ -1799,6 +1841,64 @@ mod tests {
             s,
             "<|start|>tool read_file<|message|><tool_output name=\"read_file\">\nhello\nworld\n</tool_output><|eot|><|start|>assistant"
         );
+    }
+
+    #[test]
+    fn no_thinking_renders_direct_final_prefix() {
+        let Some(tok) = real_tok() else { return };
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: Some("hi".into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            images: vec![],
+        }];
+        let suffix = "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>";
+        for effort in ["none", "off"] {
+            let opts = GlimmerTemplateOptions::from_chat_template_options(&ChatTemplateOptions {
+                reasoning_effort: effort.to_string(),
+                add_generation_prompt: true,
+                preserve_thinking: false,
+            });
+            assert!(opts.no_thinking, "effort {effort} must enable no_thinking");
+            let out = tok.render_chat_prompt(&messages, &opts).unwrap();
+            assert!(out.ends_with(suffix), "effort {effort}: {out:?}");
+        }
+        // Explicit template option used by the OpenAI server when thinking is off.
+        let mut opts = GlimmerTemplateOptions::for_serving();
+        opts.no_thinking = true;
+        let out = tok.render_chat_prompt(&messages, &opts).unwrap();
+        assert!(out.ends_with(suffix));
+        // Default serving prompt keeps the ordinary generation header.
+        let out = tok
+            .render_chat_prompt(&messages, &GlimmerTemplateOptions::for_serving())
+            .unwrap();
+        assert!(out.ends_with("<|start|>assistant"));
+        assert!(!out.ends_with(suffix));
+    }
+
+    #[test]
+    fn stream_parser_in_final_routes_plain_text_to_content() {
+        let mut p = GlimmerStreamParser::new_in_final();
+        let events = p.feed("Hello final world");
+        assert_eq!(
+            events,
+            vec![GlimmerParseEvent::ContentDelta("Hello final world".into())]
+        );
+        // eot ends the channel cleanly.
+        let events = p.feed("<|eot|>");
+        assert!(events.is_empty(), "unexpected {events:?}");
+        // A later tool channel still parses as a tool call.
+        let events = p.feed(
+            "<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            GlimmerParseEvent::ToolCall { name, arguments_json, .. }
+                if name == "read_file" && arguments_json == "{\"path\":\"a.txt\"}"
+        )), "events: {events:?}");
     }
 
     #[test]

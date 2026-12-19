@@ -1114,6 +1114,7 @@ async fn main() -> Result<()> {
                     cfg,
                     &bind,
                     security_gate,
+                    resolved_worker_socket.clone(),
                 )
                 .await;
                 if let Some(mut sup) = worker_supervisor.take() {
