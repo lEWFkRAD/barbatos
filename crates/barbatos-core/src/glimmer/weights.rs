@@ -117,6 +117,21 @@ pub const GLIMMER_SPLITK_GQA_ENV: &str = "BARBATOS_GLIMMER_SPLITK_GQA";
 /// `1` drops the per-layer 36-byte NVFP4 copies once cublasLt weights are
 /// converted (only when `min_m == 1` and `CUBLASLT_ALL != 0`); default `0`.
 pub const GLIMMER_DROP_36B_ENV: &str = "BARBATOS_GLIMMER_DROP_36B";
+/// DFlash-2 sidecar selector; when configured the 36-byte LM head must stay
+/// resident because the drafter binds `output.device_addr()`.
+pub const GLIMMER_DFLASH2_ENV: &str = "BARBATOS_GLIMMER_DFLASH2";
+
+/// True when `BARBATOS_GLIMMER_DFLASH2` enables a drafter sidecar pack
+/// (unset / empty / off / 0 / false / no / none -> false).
+pub fn dflash2_env_configured(value: Option<&str>) -> bool {
+    match value {
+        None => false,
+        Some(v) => {
+            let t = v.trim().to_ascii_lowercase();
+            !(t.is_empty() || matches!(t.as_str(), "0" | "false" | "off" | "no" | "none"))
+        }
+    }
+}
 
 /// Parse a boolean env string (unset/invalid -> `default`).
 pub fn parse_bool_env_var(value: Option<&str>, default: bool) -> bool {
@@ -1229,7 +1244,7 @@ impl GlimmerWeights {
             "glimmer token_embd",
         )?;
         let token_embd_gscale = gs_of("token_embd.weight")?;
-        let output = upload_tensor(
+        let mut output = upload_tensor(
             pack,
             "output.weight",
             expect_nvfp4_bytes("output.weight", vocab, h)?,
@@ -1477,6 +1492,16 @@ impl GlimmerWeights {
                 if lw.lt_down.is_some() {
                     free_device_buf(&mut lw.down)?;
                 }
+            }
+            // Drop the 36-byte LM head too (~0.77 GiB) when DFlash-2 is off.
+            // With a drafter configured, `GlimmerDflash2Runtime::load` binds
+            // `target_weights.output.device_addr()` (and cublasLt shares
+            // `lt_output`), so keep it resident for safety.
+            let dflash2_configured = dflash2_env_configured(
+                std::env::var(GLIMMER_DFLASH2_ENV).ok().as_deref(),
+            );
+            if !dflash2_configured && lt_output.is_some() {
+                free_device_buf(&mut output)?;
             }
         }
 
@@ -1757,6 +1782,18 @@ mod tests {
         // rank-1 ablation adds 2*(6656*4 + 4) bytes per layer
         let b1 = GlimmerWeights::expected_bytes(&g, 1).unwrap();
         assert_eq!(b1 - b, 52 * 2 * (6656 * 4 + 4) as u64);
+    }
+
+    #[test]
+    fn dflash2_env_selector_keeps_output_resident() {
+        assert!(!dflash2_env_configured(None));
+        for v in ["", "  ", "0", "false", "OFF", "no", "none", "NONE"] {
+            assert!(!dflash2_env_configured(Some(v)), "{v:?}");
+        }
+        for v in ["1", "true", "auto", "/data/packs/df2.basalt"] {
+            assert!(dflash2_env_configured(Some(v)), "{v:?}");
+        }
+        assert_eq!(GLIMMER_DFLASH2_ENV, "BARBATOS_GLIMMER_DFLASH2");
     }
 
     #[test]

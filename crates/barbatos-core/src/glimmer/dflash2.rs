@@ -63,6 +63,16 @@ pub const DF2_N_KV_HEADS: usize = 8;
 pub const DF2_HEAD_DIM: usize = 128;
 pub const DF2_TARGET_LAYER_IDS: [usize; DF2_N_LAYERS] = [1, 13, 25, 37, 49];
 pub const DF2_MAX_BATCH: usize = 32;
+pub const DF2_RING_SLOTS_LIMIT: usize = 640;
+
+/// Number of drafter SWA-2048 context rings to allocate for a server with
+/// `max_slots` sessions and speculative batch cap `dflash2_max_b`.
+///
+/// Slots `>= ring_slots` run ordinary non-speculative target decode, so the
+/// drafter only needs rings for the largest batch it can actually speculate.
+pub fn ring_slots_for(max_slots: usize, dflash2_max_b: usize) -> usize {
+    max_slots.min(dflash2_max_b).max(1)
+}
 pub const DF2_MAX_DRAFT_K: usize = 15;
 pub const DF2_MAX_COMMIT_ROWS: usize = 16;
 pub const DF2_MAX_COMMIT_ROWS_BATCHED: usize = 512;
@@ -1185,7 +1195,10 @@ impl GlimmerDflash2Runtime {
     /// Load the sidecar pack and bind the shared target embedding / LM head.
     ///
     /// `max_slots` is the number of drafter context rings (each 5 layers x
-    /// 2048 x 1024 x F32 x 2 = 80 MiB). The batch cap is `min(max_slots, 32)`.
+    /// 2048 x 1024 x F32 x 2 = 80 MiB). Callers pass
+    /// [`ring_slots_for`]`(server_max_slots, dflash2_max_b)` so a unified
+    /// `B=256` server allocates only e.g. 16 rings (1.25 GiB) instead of 256
+    /// (20 GiB). The batch cap is `min(max_slots, 32)`.
     pub fn load(
         dflash2_pack_path: &Path,
         target_weights: &GlimmerWeights,
@@ -1195,8 +1208,10 @@ impl GlimmerDflash2Runtime {
         if max_slots == 0 {
             bail!("GlimmerDflash2Runtime: max_slots must be >= 1");
         }
-        if max_slots > 512 {
-            bail!("GlimmerDflash2Runtime: max_slots {max_slots} exceeds 512");
+        if max_slots > DF2_RING_SLOTS_LIMIT {
+            bail!(
+                "GlimmerDflash2Runtime: max_slots {max_slots} exceeds {DF2_RING_SLOTS_LIMIT}"
+            );
         }
         let pack = BasaltContainer::open(dflash2_pack_path)
             .with_context(|| format!("opening glimmer dflash2 pack {}", dflash2_pack_path.display()))?;
@@ -1395,6 +1410,14 @@ impl GlimmerDflash2Runtime {
     /// Number of loaded context ring slots.
     #[inline]
     pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    /// Number of loaded drafter context rings (`= max_slots` at load time,
+    /// i.e. `ring_slots_for(server_slots, dflash2_max_b)`). Executor slots
+    /// with `slot_id >= ring_slots()` run non-speculative target decode.
+    #[inline]
+    pub fn ring_slots(&self) -> usize {
         self.max_slots
     }
 
@@ -1875,6 +1898,21 @@ impl Drop for GlimmerDflash2Runtime {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn ring_slots_are_capped_at_the_speculative_batch() {
+        assert_eq!(ring_slots_for(256, 16), 16);
+        assert_eq!(ring_slots_for(64, 16), 16);
+        assert_eq!(ring_slots_for(8, 16), 8);
+        assert_eq!(ring_slots_for(640, 32), 32);
+        assert_eq!(ring_slots_for(640, 16), 16);
+        // Never zero even for degenerate inputs.
+        assert_eq!(ring_slots_for(0, 0), 1);
+        // 16 rings = 16 * 5 layers * 2048 * 1024 * 4 B * 2 = 1.25 GiB.
+        let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 4 * 2;
+        assert_eq!(ring_bytes_per_slot, 80 * 1024 * 1024);
+        assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 1280 * 1024 * 1024);
+    }
 
     #[test]
     fn policy() {

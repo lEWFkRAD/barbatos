@@ -59,7 +59,7 @@ pub const GLIMMER_KV_BF16_BYTES_PER_HEAD: usize = 256;
 /// Minimum SWA ring capacity used by the legacy power-of-two [`swa_cap_for`].
 pub const GLIMMER_SWA_MIN_CAP: usize = 4096;
 /// Hard cap on concurrently resident sessions in one KV pool.
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 512;
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 640;
 /// Env switch: force BF16 global KV (parity / debug) instead of QAD NVFP4.
 pub const GLIMMER_KV_BF16_ENV: &str = "BARBATOS_GLIMMER_KV_BF16";
 /// Env override for the SWA ring capacity (`BARBATOS_GLIMMER_SWA_CAP`).
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(swa_cap_compact(2048, 2048), 4096);
         assert_eq!(swa_cap_compact(2048, 0), 2112);
         assert_eq!(GLIMMER_SWA_CAP_ENV, "BARBATOS_GLIMMER_SWA_CAP");
-        assert_eq!(GLIMMER_MAX_SLOTS_LIMIT, 512);
+        assert_eq!(GLIMMER_MAX_SLOTS_LIMIT, 640);
         // A 2560 ring with a 512-row per-slot chunk never clobbers a live
         // window entry, at any starting position.
         for start in [0usize, 1, 17, 2047, 2048, 100_000] {
@@ -979,11 +979,39 @@ mod tests {
         let geom = GlimmerGeometry::stock();
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(0, 4096, 64)).is_err());
         assert!(
-            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(513, 4096, 64)).is_err()
+            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(641, 4096, 64)).is_err()
         );
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(640, 4096, 640)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(512, 4096, 64)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 0, 64)).is_err());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 4096, 0)).is_err());
+    }
+
+    #[test]
+    fn b640_layout_is_exactly_ten_times_b64_and_fits_the_fit_table() {
+        let l64 = layout(64, 4096, 640, GlimmerKvFormat::Nvfp4);
+        let l640 = layout(640, 4096, 640, GlimmerKvFormat::Nvfp4);
+        assert_eq!(l640.max_slots, 640);
+        assert_eq!(l640.swa_cap, 2560, "compact ring unchanged at max_batch_rows=640");
+        assert_eq!(l640.swa_side_bytes, 10 * l64.swa_side_bytes);
+        assert_eq!(l640.global_side_bytes, 10 * l64.global_side_bytes);
+        // 640 slots @ 4K NVFP4 is ~75 GB, comfortably under 96 GiB.
+        assert!(l640.total_bytes < 80_000_000_000);
+        assert!(l640.per_slot_bytes * 640 == l640.total_bytes);
+        // Pointer tables cover every slot for every layer.
+        let t = build_kv_pointer_tables(
+            &l640,
+            &GlimmerKvBaseAddrs {
+                swa_k: 0x1000_0000,
+                swa_v: 0x2000_0000,
+                global_k: 0x3000_0000,
+                global_v: 0x4000_0000,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.slot_k_ptrs.len(), 52 * 640);
+        assert_eq!(t.slot_v_ptrs.len(), 52 * 640);
+        assert!(t.slot_k_ptrs[51 * 640 + 639] >= 0x3000_0000);
     }
 
     #[test]

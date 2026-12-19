@@ -2,10 +2,15 @@
 //! forward engine.
 //!
 //! Every buffer is sized once for a flat batch of at most [`GLIMMER_MAX_ROWS`]
-//! = 2048 rows (tokens) belonging to at most [`GLIMMER_MAX_SLOTS`] = 64
+//! = 2048 rows (tokens) belonging to at most [`GLIMMER_MAX_SLOTS`] = 640
 //! concurrent sessions. The executor sizes the real allocation to
 //! `prefill_chunk.max(max_slots)` rows; the default is 2048 x 6656 f32, which
-//! covers a full 2048-token prompt chunk plus 64 decode rows in one step.
+//! covers a full 2048-token prompt chunk plus the decode batch in one step.
+//!
+//! `max_sample_rows` (stored as `GlimmerScratch::max_slots` so the forward
+//! tail's single capacity check covers it) is at least the session count and
+//! is lifted to 128 when a DFlash-2 drafter is loaded, so a 32-slot server can
+//! run `B=16 * (k=4 + 1) = 80` speculative verification rows.
 //!
 //! All allocations happen once in [`GlimmerScratch::alloc`]; the forward pass
 //! and the executor never allocate on the hot path.
@@ -38,9 +43,9 @@ use super::weights::GlimmerGeometry;
 /// Maximum flat-batch rows (tokens) in one forward step.
 pub const GLIMMER_MAX_ROWS: usize = 2048;
 /// Default maximum concurrent sessions per KV pool / scratch.
-pub const GLIMMER_MAX_SLOTS: usize = 64;
-/// Hard upper bound on sessions (`GlimmerKvLayout` allows up to 512).
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 512;
+pub const GLIMMER_MAX_SLOTS: usize = 640;
+/// Hard upper bound on sessions.
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 640;
 /// Default chunked-prefill chunk size (tokens per step for one prompt).
 pub const GLIMMER_DEFAULT_PREFILL_CHUNK: usize = 512;
 /// Environment override for the prefill chunk (`1..=GLIMMER_MAX_ROWS`).
@@ -49,9 +54,9 @@ pub const GLIMMER_PREFILL_CHUNK_ENV: &str = "BARBATOS_GLIMMER_PREFILL_CHUNK";
 pub const GLIMMER_SAMPLE_CHUNK_ROWS: usize = 32;
 /// Number of DFlash-2 hidden-state taps.
 pub const GLIMMER_TAP_COUNT: usize = 5;
-/// Largest decode batch eligible for CUDA graph replay (covers `B=512` decode
+/// Largest decode batch eligible for CUDA graph replay (covers `B=640` decode
 /// and `B=32 * K=16 = 512` batched DFlash-2 verification).
-pub const GLIMMER_GRAPH_MAX_ROWS: usize = 512;
+pub const GLIMMER_GRAPH_MAX_ROWS: usize = 640;
 /// Widest `in_dim` sharing the cublasLt activation-quantization scratch.
 pub const GLIMMER_LT_MAX_K: usize = 19968;
 /// Max Split-K splits requested from the FlashDecoding GQA kernel.
@@ -141,6 +146,8 @@ pub fn gqa_splitk_scratch_bytes(rows: usize, n_head: usize, max_splits: usize) -
 pub struct GlimmerScratchSizes {
     pub max_rows: usize,
     pub max_slots: usize,
+    /// Maximum sample rows (LM head / logits capacity).
+    pub max_sample_rows: usize,
     pub nvfp4_scratch_bytes: u64,
     pub meta_bytes: u64,
     pub x_bytes: u64,
@@ -154,6 +161,8 @@ pub struct GlimmerScratchSizes {
     pub ffn_out_bytes: u64,
     pub q8_1_bytes: u64,
     pub logits_bytes: u64,
+    /// Lazy `[max_sample_rows, n_vocab]` BF16 LM-head output size.
+    pub logits_bf16_bytes: u64,
     pub sample_ids_bytes: u64,
     pub sample_params_bytes: u64,
     pub tap_bytes: u64,
@@ -190,9 +199,29 @@ pub fn scratch_sizes(
     nvfp4_scratch_bytes: u64,
     with_taps: bool,
 ) -> GlimmerScratchSizes {
+    scratch_sizes_with_samples(
+        geom,
+        max_rows,
+        max_slots,
+        max_slots,
+        nvfp4_scratch_bytes,
+        with_taps,
+    )
+}
+
+/// Compute the exact scratch byte plan with an independent `max_sample_rows`
+/// (LM head / logits capacity, `>= max_slots`).
+pub fn scratch_sizes_with_samples(
+    geom: &GlimmerGeometry,
+    max_rows: usize,
+    max_slots: usize,
+    max_sample_rows: usize,
+    nvfp4_scratch_bytes: u64,
+    with_taps: bool,
+) -> GlimmerScratchSizes {
     let h = geom.n_embd as u64;
     let rows = max_rows as u64;
-    let slots = max_slots as u64;
+    let slots = max_sample_rows.max(max_slots) as u64;
     let q_dim = geom.q_dim() as u64;
     let kv_dim = geom.kv_dim() as u64;
     let n_ff = geom.n_ff as u64;
@@ -208,8 +237,9 @@ pub fn scratch_sizes(
     let ffn_act_bytes = rows * n_ff * f32b;
     let ffn_out_bytes = rows * h * f32b;
     let q8_1 = (rows * (h / 32) * 48) as u64;
-    // logits + sampled ids are per *sample* row (<= max_slots).
+    // logits + sampled ids are per *sample* row (<= max_sample_rows).
     let logits_bytes = slots * geom.n_vocab as u64 * f32b;
+    let logits_bf16_bytes = slots * geom.n_vocab as u64 * 2;
     let sample_ids_bytes = slots * 4;
     let sample_params_bytes = slots * GLIMMER_SAMPLE_PARAMS_BYTES as u64;
     let meta_bytes = 4 * rows * 4; // tokens, slot_ids, positions, spare
@@ -264,6 +294,7 @@ pub fn scratch_sizes(
     GlimmerScratchSizes {
         max_rows,
         max_slots,
+        max_sample_rows: slots as usize,
         nvfp4_scratch_bytes,
         meta_bytes,
         x_bytes,
@@ -277,6 +308,7 @@ pub fn scratch_sizes(
         ffn_out_bytes,
         q8_1_bytes: q8_1,
         logits_bytes,
+        logits_bf16_bytes,
         sample_ids_bytes,
         sample_params_bytes,
         tap_bytes,
@@ -463,7 +495,12 @@ pub fn download_i32_async(
 /// All device / pinned buffers for one Muse Glimmer executor.
 pub struct GlimmerScratch {
     pub max_rows: usize,
+    /// Maximum sample rows (LM head / logits / sampled-id capacity). Kept as
+    /// `max_slots` because the forward tail gates on this field; equals
+    /// `max(session_slots, max_sample_rows)`.
     pub max_slots: usize,
+    /// Configured concurrent session slots (<= `max_slots`).
+    pub session_slots: usize,
     pub n_layers: usize,
     pub n_embd: usize,
     pub n_ff: usize,
@@ -541,6 +578,8 @@ pub struct GlimmerScratch {
     // ---- LM head + sampling ----
     /// `[max_slots, n_vocab]` f32 logits for the sample rows.
     pub logits: DeviceBuf,
+    /// Optional lazy `[max_slots, n_vocab]` BF16 LM-head output buffer.
+    pub logits_bf16: Option<DeviceBuf>,
     /// `[max_slots]` i32 sampled / argmax token ids.
     pub sampled_ids_dev: DeviceBuf,
     pub sampled_ids_pinned: PinnedBuf,
@@ -560,12 +599,14 @@ pub struct GlimmerScratch {
 
 impl GlimmerScratch {
     /// Allocate every buffer once for a flat `max_rows` batch and `max_slots`
-    /// sessions.
+    /// sessions. `max_sample_rows` sizes the LM-head / logits / sampled-id
+    /// buffers and is clamped up to `max_slots`.
     pub fn alloc(
         geom: &GlimmerGeometry,
         kv_max_slots: usize,
         max_rows: usize,
         max_slots: usize,
+        max_sample_rows: usize,
         stream: &CudaStream,
     ) -> Result<Self> {
         if max_rows == 0 || max_rows > GLIMMER_MAX_ROWS {
@@ -583,10 +624,23 @@ impl GlimmerScratch {
                 "GlimmerScratch: max_slots {max_slots} exceeds KV pool max_slots {kv_max_slots}"
             );
         }
+        let sample_rows = max_sample_rows.max(max_slots);
+        if sample_rows > GLIMMER_MAX_ROWS {
+            bail!(
+                "GlimmerScratch: max_sample_rows {sample_rows} exceeds {GLIMMER_MAX_ROWS}"
+            );
+        }
         geom.validate()?;
         let _ = stream;
         let nvfp4_scratch_bytes = nvfp4_scratch_for(geom, max_rows);
-        let sizes = scratch_sizes(geom, max_rows, max_slots, nvfp4_scratch_bytes, false);
+        let sizes = scratch_sizes_with_samples(
+            geom,
+            max_rows,
+            max_slots,
+            sample_rows,
+            nvfp4_scratch_bytes,
+            false,
+        );
 
         let alloc_dev = |bytes: u64, what: &str| -> Result<DeviceBuf> {
             let n = usize::try_from(bytes)
@@ -596,7 +650,8 @@ impl GlimmerScratch {
 
         Ok(Self {
             max_rows,
-            max_slots,
+            max_slots: sample_rows,
+            session_slots: max_slots,
             n_layers: geom.n_layers,
             n_embd: geom.n_embd,
             n_ff: geom.n_ff,
@@ -638,6 +693,7 @@ impl GlimmerScratch {
             lt_down_bf16: alloc_dev(sizes.lt_down_bf16_bytes, "lt_down_bf16")?,
             gqa_splitk_scratch: alloc_dev(sizes.gqa_splitk_bytes, "gqa_splitk_scratch")?,
             logits: alloc_dev(sizes.logits_bytes, "logits")?,
+            logits_bf16: None,
             sampled_ids_dev: alloc_dev(sizes.sample_ids_bytes, "sampled_ids_dev")?,
             sampled_ids_pinned: PinnedBuf::alloc(sizes.sample_ids_bytes as usize)
                 .context("allocating glimmer sampled_ids_pinned")?,
@@ -675,6 +731,26 @@ impl GlimmerScratch {
             self.tap_out = Some(buf);
         }
         Ok(self.tap_out.as_ref().unwrap())
+    }
+
+    /// Lazily allocate the `[max_slots, n_vocab]` BF16 LM-head output buffer
+    /// (`BARBATOS_GLIMMER_BF16_LMHEAD=1` hook; never allocated unless asked).
+    pub fn ensure_logits_bf16(&mut self) -> Result<&DeviceBuf> {
+        if self.logits_bf16.is_none() {
+            let bytes = (self.max_slots as u64) * (self.n_vocab as u64) * 2;
+            let n = usize::try_from(bytes)
+                .map_err(|_| anyhow!("GlimmerScratch: logits_bf16 {bytes} B overflows usize"))?;
+            let buf = DeviceBuf::alloc(n).context("allocating glimmer logits_bf16")?;
+            self.sizes.logits_bf16_bytes = bytes;
+            self.logits_bf16 = Some(buf);
+        }
+        Ok(self.logits_bf16.as_ref().unwrap())
+    }
+
+    /// Byte size of the BF16 LM-head output for `max_sample_rows` rows.
+    #[inline]
+    pub fn logits_bf16_bytes_for(&self, rows: usize) -> usize {
+        rows * self.n_vocab * 2
     }
 
     /// Byte offset of tap `k` (0..5) inside `tap_out`.
@@ -794,6 +870,32 @@ mod tests {
         // rows are padded to 128 for swizzled activation scales.
         assert_eq!(lt_act_scales_bytes(4, 19968), 128 * 1248);
         assert_eq!(lt_act_codes_bytes(4, 19968), 4 * 9984);
+    }
+
+    #[test]
+    fn max_sample_rows_sizes_logits_for_dflash2_and_b640() {
+        let g = GlimmerGeometry::stock();
+        // A 32-slot DFlash-2 server gets 128 sample rows for verification.
+        let s = scratch_sizes_with_samples(&g, 2048, 32, 128, 0, false);
+        assert_eq!(s.max_slots, 32);
+        assert_eq!(s.max_sample_rows, 128);
+        assert_eq!(s.logits_bytes, 128 * 202048 * 4);
+        assert_eq!(s.logits_bf16_bytes, 128 * 202048 * 2);
+        assert_eq!(s.sample_ids_bytes, 128 * 4);
+        assert_eq!(s.sample_params_bytes, 128 * 32);
+        // B=640 layout: logits sized for 640 sample rows.
+        let s640 = scratch_sizes(&g, 2048, 640, 0, false);
+        assert_eq!(s640.max_slots, 640);
+        assert_eq!(s640.max_sample_rows, 640);
+        assert_eq!(s640.logits_bytes, 640 * 202048 * 4);
+        assert_eq!(GLIMMER_MAX_SLOTS, 640);
+        assert_eq!(GLIMMER_MAX_SLOTS_LIMIT, 640);
+        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 640);
+        // max_sample_rows below max_slots clamps up.
+        let s2 = scratch_sizes_with_samples(&g, 2048, 64, 32, 0, false);
+        assert_eq!(s2.max_sample_rows, 64);
+        // BF16 logits row size helper contract (2 B / element).
+        assert_eq!(128 * g.n_vocab * 2, s.logits_bf16_bytes as usize);
     }
 
     #[test]

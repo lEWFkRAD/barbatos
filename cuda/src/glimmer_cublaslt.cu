@@ -486,6 +486,156 @@ __global__ void k_lt_rmsnorm_quant_f32_static(
     }
 }
 
+// Exact replica of the glimmer_ops `block_sum<8>` reduction (xor warp shuffle + sequential
+// sum over 8 warp partials from 0.0f) so the post-RMSNorm inv_rms of the fused kernel is
+// bit-identical to `barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32`.
+__device__ __forceinline__ float lt_gl_block_sum8(float v, float* __restrict__ red, int tid) {
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    if ((tid & 31) == 0) red[tid >> 5] = v;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += red[i];
+    __syncthreads();
+    return total;
+}
+
+// ---- Fused post-ablate-RMSNorm-add (BF16 in) + next-sublayer RMSNorm + NVFP4 quant ------------
+// One block of 256 threads per row (grid = round_up(rows,128)); the entire row lives in dynamic
+// shared memory for both normalization passes, so the next sublayer's RMSNorm+quant reads the
+// updated residual from SMEM with ZERO global re-read.
+// Load/ablation/post-RMSNorm/residual-add math matches glimmer_ops
+// `k_glimmer_post_ablate_rmsnorm_add_bf16` instruction-for-instruction (same float4 loop order,
+// same block_sum<8> reduction, same strict 1/sqrtf); the next RMSNorm + quantize matches
+// `k_lt_rmsnorm_quant_f32_static<true>` / `k_lt_rmsnorm_amax_f32<true>` exactly (same scalar
+// load loop + lt_block_reduce_sum + rsqrtf, same kb quantization loop), giving bit-identical
+// residual_inout, codes and swizzled scales.
+template <bool STATIC_NEXT>
+__global__ void __launch_bounds__(256) k_lt_post_add_rmsnorm_quant_bf16(
+    const uint16_t* __restrict__ sublayer_bf16,
+    const float* __restrict__ post_norm_w,
+    const float* __restrict__ ablate_v,
+    const float* __restrict__ ablate_s,
+    int ablate_rank,
+    float post_eps,
+    float* __restrict__ residual,
+    const float* __restrict__ next_norm_w,
+    float next_eps,
+    float gscale,
+    float* __restrict__ x_norm,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    int32_t rows,
+    int32_t k) {
+    extern __shared__ float s_buf[];
+    __shared__ float s_red[8];
+    const int32_t row = (int32_t)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int32_t nkb = k >> 4;
+    if (row >= rows) {
+        if constexpr (STATIC_NEXT) {
+            for (int32_t kb = tid; kb < nkb; kb += 256) {
+                lt_zero_scale_byte(scales, row, kb, k);
+            }
+        }
+        return;
+    }
+    const int n4 = k >> 2;
+    const uint2* src = reinterpret_cast<const uint2*>(
+        sublayer_bf16 + (int64_t)row * (int64_t)k);
+    float4* sm = reinterpret_cast<float4*>(s_buf);
+    float ss = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        const uint2 raw = src[i];
+        const float4 v = make_float4(
+            __uint_as_float((uint32_t)(raw.x & 0xFFFFu) << 16),
+            __uint_as_float(raw.x & 0xFFFF0000u),
+            __uint_as_float((uint32_t)(raw.y & 0xFFFFu) << 16),
+            __uint_as_float(raw.y & 0xFFFF0000u));
+        sm[i] = v;
+        ss = fmaf(v.x, v.x, ss);
+        ss = fmaf(v.y, v.y, ss);
+        ss = fmaf(v.z, v.z, ss);
+        ss = fmaf(v.w, v.w, ss);
+    }
+    for (int r = 0; r < ablate_rank; ++r) {
+        const float4* v4 = reinterpret_cast<const float4*>(
+            ablate_v + (size_t)r * (size_t)k);
+        float d = 0.0f;
+        for (int i = tid; i < n4; i += 256) {
+            const float4 a = sm[i];
+            const float4 b = v4[i];
+            d = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, d))));
+        }
+        const float dot = lt_gl_block_sum8(d, s_red, tid);
+        const float s = ablate_s[r] * dot;
+        ss = 0.0f;
+        for (int i = tid; i < n4; i += 256) {
+            const float4 a = sm[i];
+            const float4 b = v4[i];
+            const float4 y = make_float4(a.x - s * b.x, a.y - s * b.y,
+                                         a.z - s * b.z, a.w - s * b.w);
+            sm[i] = y;
+            ss = fmaf(y.x, y.x, ss);
+            ss = fmaf(y.y, y.y, ss);
+            ss = fmaf(y.z, y.z, ss);
+            ss = fmaf(y.w, y.w, ss);
+        }
+    }
+    const float total = lt_gl_block_sum8(ss, s_red, tid);
+    const float inv = 1.0f / sqrtf(total / (float)k + post_eps);
+    float4* res = reinterpret_cast<float4*>(
+        residual + (int64_t)row * (int64_t)k);
+    const float4* w4 = reinterpret_cast<const float4*>(post_norm_w);
+    for (int i = tid; i < n4; i += 256) {
+        const float4 a = sm[i];
+        const float4 wv = w4[i];
+        float4 rv = res[i];
+        rv.x += a.x * inv * wv.x;
+        rv.y += a.y * inv * wv.y;
+        rv.z += a.z * inv * wv.z;
+        rv.w += a.w * inv * wv.w;
+        res[i] = rv;
+        sm[i] = rv;  // s_buf now holds the updated residual x_new
+    }
+    // Cross-thread visibility: the next RMSNorm reduction uses the scalar j = tid loop order.
+    __syncthreads();
+    float ss2 = 0.0f;
+    for (int32_t j = tid; j < k; j += 256) {
+        const float v = s_buf[j];
+        ss2 = fmaf(v, v, ss2);
+    }
+    ss2 = lt_block_reduce_sum(ss2);
+    const float inv_next = rsqrtf(ss2 * (1.0f / (float)k) + next_eps);
+
+    if constexpr (STATIC_NEXT) {
+        for (int32_t kb = tid; kb < nkb; kb += 256) {
+            float v[16];
+            const int32_t j0 = kb << 4;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int32_t j = j0 + i;
+                v[i] = (s_buf[j] * inv_next) * next_norm_w[j];
+            }
+            lt_quant_store16_gscale(v, codes, scales, row, kb, k, gscale);
+        }
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            gpair[0] = gscale;
+            gpair[1] = 0.0f;
+        }
+    } else {
+        float* yr = x_norm + (int64_t)row * (int64_t)k;
+        float local_max = 0.0f;
+        for (int32_t j = tid; j < k; j += 256) {
+            const float y = (s_buf[j] * inv_next) * next_norm_w[j];
+            yr[j] = y;
+            local_max = fmaxf(local_max, fabsf(y));
+        }
+        lt_block_reduce_amax(local_max, gpair + 1);
+    }
+}
+
 template <bool USE_SMEM>
 __global__ void k_lt_rmsnorm_amax_f32(
     const float* __restrict__ x,
@@ -1096,6 +1246,74 @@ int32_t barbatos_glimmer_lt_rmsnorm_quant_f32(
     const int64_t qblocks = (total + 255) / 256;
     k_lt_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
         x_norm_scratch_opt, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+int32_t barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+    const void* sublayer_bf16,
+    const float* post_norm_w_f32,
+    const float* ablate_v_f32,
+    const float* ablate_s_f32,
+    int32_t ablate_rank,
+    float post_eps,
+    float* residual_inout_f32,
+    const float* next_norm_w_f32,
+    float next_eps,
+    float static_next_gscale,
+    float* x_norm_scratch_opt,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_a_gscale_dev,
+    int32_t rows,
+    int32_t k,
+    void* stream) {
+    if (!sublayer_bf16 || !post_norm_w_f32 || !residual_inout_f32 || !next_norm_w_f32 ||
+        !dst_codes || !dst_swizzled_scales || !dst_a_gscale_dev) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows < 0 || k <= 0 || (k & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (k > 12288 || rows > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (ablate_rank < 0 || ablate_rank > 2) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (((reinterpret_cast<uintptr_t>(sublayer_bf16) & 7u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(post_norm_w_f32) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(next_norm_w_f32) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(residual_inout_f32) & 15u) != 0)) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    const int rank = (ablate_rank > 0 && ablate_v_f32 && ablate_s_f32) ? ablate_rank : 0;
+    if (rank > 0 && ((reinterpret_cast<uintptr_t>(ablate_v_f32) & 15u) != 0)) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    const bool use_static = (static_next_gscale > 0.0f);
+    if (!use_static && !x_norm_scratch_opt) return BARBATOS_GLIMMER_LT_ERR_ARG;
+
+    cudaStream_t s = (cudaStream_t)stream;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const size_t smem_bytes = (size_t)k * sizeof(float);
+    const uint16_t* sub = reinterpret_cast<const uint16_t*>(sublayer_bf16);
+
+    if (use_static) {
+        // ONE LAUNCH: BF16 sublayer -> ablation -> post-RMSNorm + residual add (in-place) ->
+        // next RMSNorm + NVFP4 quantize directly from SMEM (single global read of sublayer,
+        // zero x re-read, zero x_norm traffic, inline padded-row scale zeroing, no memset).
+        k_lt_post_add_rmsnorm_quant_bf16<true><<<(unsigned)rows_pad, 256, smem_bytes, s>>>(
+            sub, post_norm_w_f32, ablate_v_f32, ablate_s_f32, rank, post_eps,
+            residual_inout_f32, next_norm_w_f32, next_eps, static_next_gscale, nullptr,
+            dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+    } else {
+        // Dynamic tensor amax: reset pair -> fused post+add+next-RMSNorm/amax -> quantize.
+        k_lt_reset_pair<<<1, 1, 0, s>>>(dst_a_gscale_dev);
+        k_lt_post_add_rmsnorm_quant_bf16<false><<<(unsigned)rows_pad, 256, smem_bytes, s>>>(
+            sub, post_norm_w_f32, ablate_v_f32, ablate_s_f32, rank, post_eps,
+            residual_inout_f32, next_norm_w_f32, next_eps, 0.0f, x_norm_scratch_opt,
+            dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+        const int64_t total = (int64_t)rows_pad * (int64_t)(k >> 4);
+        const int64_t qblocks = (total + 255) / 256;
+        k_lt_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
+            x_norm_scratch_opt, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+    }
     cudaError_t e = cudaGetLastError();
     return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
 }

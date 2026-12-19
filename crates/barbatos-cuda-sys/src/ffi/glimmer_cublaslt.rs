@@ -170,6 +170,35 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    /// Fused BF16 sublayer post-processing + next-sublayer RMSNorm + NVFP4 quantize in one
+    /// shared-memory pass: BF16 `[rows, k]` -> rank-0/1/2 ablation -> post-RMSNorm + in-place
+    /// FP32 residual add -> next RMSNorm -> quantize (no global x re-read).
+    /// `static_next_gscale > 0.0`: ONE launch total (single read of sublayer, inline padded-row
+    /// scale zeroing, no memset), writes `dst_a_gscale_dev[0] = static_next_gscale`
+    /// (`[1] = 0`). `static_next_gscale <= 0.0`: dynamic tensor amax; `x_norm_scratch_opt` is
+    /// REQUIRED (`rows * k` floats); writes `[0] = amax / 2688.0`. `dst_a_gscale_dev` MUST point
+    /// to >= 2 device floats. `k % 64 == 0`, `k <= 12288`. Zero host sync; graph capturable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+        sublayer_bf16: *const c_void,
+        post_norm_w_f32: *const f32,
+        ablate_v_f32: *const f32,
+        ablate_s_f32: *const f32,
+        ablate_rank: i32,
+        post_eps: f32,
+        residual_inout_f32: *mut f32,
+        next_norm_w_f32: *const f32,
+        next_eps: f32,
+        static_next_gscale: f32,
+        x_norm_scratch_opt: *mut f32,
+        dst_codes: *mut u8,
+        dst_swizzled_scales: *mut u8,
+        dst_a_gscale_dev: *mut f32,
+        rows: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     /// SwiGLU + NVFP4 quantize from BF16 GateUp `[rows, 2*n_ff]` with calibrated static MLP
     /// input scale (`meta.mlp_input_scales[tensor]`, i.e. Meta `input_scale` =
     /// `calibrated_amax / 2688.0`). `static_a_gscale > 0.0`: ONE launch, reads gate_up once,

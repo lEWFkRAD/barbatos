@@ -1747,6 +1747,375 @@ __global__ void __launch_bounds__(kThreads256) k_glimmer_argmax(
     }
 }
 
+// ================================================================================================
+// 7b. Fused logit softcap + argmax/top-k/top-p sample (read-only logits; BF16 or F32 input)
+// ================================================================================================
+
+// Binary-compatible with BarbatosTopKpParams (32 bytes, 16-byte aligned, one per row when
+// params[0].per_row != 0). A NULL params pointer means greedy argmax.
+struct GlimmerSampleParamsGpu {
+    float inv_temp;
+    float min_p;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint32_t per_row;
+    uint32_t pad;
+};
+
+__device__ __forceinline__ float gl_gumbel_from_u64(uint64_t z) {
+    int lz = __clzll(z);
+    if (lz > 41) lz = 41;
+    const uint32_t m = (uint32_t)((z >> (41 - lz)) & 0x7FFFFFu);
+    const float v = ldexpf((float)m + 0.5f, -(23 + lz));
+    const float e = (v < 0.5f) ? -log1pf(-v) : -logf(1.0f - v);
+    return -logf(e);
+}
+
+__device__ __forceinline__ float gl_softcap_elem(float x, float mult, float cap) {
+    return (cap > 0.0f) ? cap * tanhf((x * mult) / cap) : x * mult;
+}
+
+// Streams one row through `fn(idx, softcapped_value)` in index order (vectorized 128-bit loads
+// when the row pointer is 16-byte aligned). Read-only: never touches global memory.
+template <bool kBF16, typename Fn>
+__device__ __forceinline__ void gl_sampler_pass(
+    const void* row, int32_t vocab, float mult, float cap, int tid, Fn&& fn
+) {
+    auto emit = [&](int idx, float x) { fn(idx, gl_softcap_elem(x, mult, cap)); };
+    if constexpr (kBF16) {
+        const uint16_t* row16 = reinterpret_cast<const uint16_t*>(row);
+        if (aligned16(row)) {
+            const int32_t n8 = vocab >> 3;
+            const uint4* row8 = reinterpret_cast<const uint4*>(row16);
+            for (int32_t i = tid; i < n8; i += kThreads256) {
+                const uint4 r = row8[i];
+                float f[8];
+                unpack_bf16x8(r, f);
+                const int base = i << 3;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) emit(base + t, f[t]);
+            }
+            const int32_t tail = vocab & 7;
+            if (tid < tail) {
+                const int idx = (n8 << 3) + tid;
+                emit(idx, bf16_bits_to_f32((uint32_t) row16[idx]));
+            }
+        } else {
+            for (int32_t i = tid; i < vocab; i += kThreads256) {
+                emit(i, bf16_bits_to_f32((uint32_t) row16[i]));
+            }
+        }
+    } else {
+        const float* row32 = reinterpret_cast<const float*>(row);
+        if (aligned16(row)) {
+            const int32_t n4 = vocab >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row32);
+            for (int32_t i = tid; i < n4; i += kThreads256) {
+                const float4 v = row4[i];
+                const int base = i << 2;
+                emit(base, v.x);
+                emit(base + 1, v.y);
+                emit(base + 2, v.z);
+                emit(base + 3, v.w);
+            }
+            const int32_t tail = vocab & 3;
+            if (tid < tail) {
+                const int idx = (n4 << 2) + tid;
+                emit(idx, row32[idx]);
+            }
+        } else {
+            for (int32_t i = tid; i < vocab; i += kThreads256) emit(i, row32[i]);
+        }
+    }
+}
+
+template <bool kBF16>
+__global__ void __launch_bounds__(kThreads256) k_glimmer_softcap_and_sample(
+    const void* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int32_t rows,
+    int32_t n_vocab,
+    float mult,
+    float cap,
+    const GlimmerSampleParamsGpu* __restrict__ params
+) {
+    barbatos_pdl_wait();
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const void* row = nullptr;
+    if constexpr (kBF16) {
+        row = reinterpret_cast<const uint16_t*>(logits) + (size_t) r * (size_t) n_vocab;
+    } else {
+        row = reinterpret_cast<const float*>(logits) + (size_t) r * (size_t) n_vocab;
+    }
+    const GlimmerSampleParamsGpu* pr =
+        params ? ((params[0].per_row != 0) ? (params + r) : params) : nullptr;
+    const float inv_temp = pr ? pr->inv_temp : 0.0f;
+    const int32_t top_k = pr ? pr->top_k : 0;
+    const bool greedy = (!pr) || (inv_temp <= 0.0f) || (top_k == 1);
+
+    // Pass 1: softcapped row max + greedy argmax (exact tanhf in registers; smallest-index tie).
+    float best = -INFINITY;
+    int32_t best_i = 0;
+    gl_sampler_pass<kBF16>(row, n_vocab, mult, cap, tid, [&](int idx, float s) {
+        if (s > best) { best = s; best_i = idx; }
+    });
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (argmax_better(ov, oi, best, best_i)) { best = ov; best_i = oi; }
+    }
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (argmax_better(sm_v[w], sm_i[w], fv, fi)) { fv = sm_v[w]; fi = sm_i[w]; }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+    }
+    __syncthreads();
+    const float row_max = sm_v[0];
+    const int32_t argmax_id = sm_i[0];
+
+    if (greedy) {
+        if (tid == 0) out_ids[r] = argmax_id;
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float min_p = pr->min_p;
+    const float top_p = pr->top_p;
+    const float min_p_thresh = (min_p >= 1.0f)
+        ? row_max
+        : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+    const uint64_t base_seed = pr->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+    const int32_t eff_k = (top_k > 0)
+        ? min(top_k, 64)
+        : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+
+    if (eff_k == 0) {
+        // Pure temperature + min_p: exact single-pass Gumbel-Max (matches sample_topkp_f32).
+        float s_best_v = -INFINITY;
+        int32_t s_best_i = argmax_id;
+        gl_sampler_pass<kBF16>(row, n_vocab, mult, cap, tid, [&](int idx, float sc) {
+            if (sc >= min_p_thresh) {
+                uint64_t z = base_seed + (uint64_t) idx * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gl_gumbel_from_u64(z);
+                const float v = fmaf(sc - row_max, inv_temp, g);
+                if (v > s_best_v) { s_best_v = v; s_best_i = idx; }
+            }
+        });
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+            if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+                s_best_v = ov;
+                s_best_i = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = s_best_v;
+            sm_i[tid >> 5] = s_best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            out_ids[r] = fi;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // Exact top_k (<=64) + min_p + top_p nucleus filter in SMEM (same candidate window,
+    // selection, __expf softmax and RNG as sample_topkp_f32).
+    __shared__ float s_cv[512];
+    __shared__ int32_t s_ci[512];
+    __shared__ int32_t s_hist[64];
+    __shared__ int32_t s_cnt;
+    __shared__ float s_thresh2;
+    __shared__ float s_topk_v[64];
+    __shared__ int32_t s_topk_i[64];
+
+    if (tid == 0) {
+        s_cv[0] = row_max;
+        s_ci[0] = argmax_id;
+        s_cnt = 1;
+    }
+    if (tid < 64) s_hist[tid] = (tid == 0) ? 1 : 0;
+    __syncthreads();
+
+    const float window_thresh = fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
+    gl_sampler_pass<kBF16>(row, n_vocab, mult, cap, tid, [&](int idx, float sc) {
+        if (idx != argmax_id && sc >= window_thresh) {
+            const int32_t slot = atomicAdd(&s_cnt, 1);
+            if (slot < 512) {
+                s_cv[slot] = sc;
+                s_ci[slot] = idx;
+            }
+            const float diff = fmaxf(0.0f, (row_max - sc) * inv_temp);
+            const int bin = min(63, (int)(diff * 8.0f));
+            atomicAdd(&s_hist[bin], 1);
+        }
+    });
+    __syncthreads();
+
+    int32_t n_cand = s_cnt;
+    if (n_cand > 512) {
+        if (tid == 0) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += s_hist[b];
+                if (acc >= eff_k) { cut_bin = b; break; }
+            }
+            s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            s_cnt = 1;
+        }
+        __syncthreads();
+        const float th2 = s_thresh2;
+        gl_sampler_pass<kBF16>(row, n_vocab, mult, cap, tid, [&](int idx, float sc) {
+            if (idx != argmax_id && sc >= th2) {
+                const int32_t slot = atomicAdd(&s_cnt, 1);
+                if (slot < 512) {
+                    s_cv[slot] = sc;
+                    s_ci[slot] = idx;
+                }
+            }
+        });
+        __syncthreads();
+        n_cand = min(s_cnt, 512);
+    }
+    if (n_cand <= 0) {
+        if (tid == 0) out_ids[r] = argmax_id;
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int32_t k_take = min(eff_k, n_cand);
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = tid; idx < n_cand; idx += kThreads256) {
+            const float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float wv = sm_v[w];
+                const int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float probs[64];
+        float p_sum = 0.0f;
+        for (int j = 0; j < k_take; ++j) {
+            const float pj = (s_topk_v[j] > -1e30f)
+                ? __expf((s_topk_v[j] - row_max) * inv_temp) : 0.0f;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0f) {
+            out_ids[r] = argmax_id;
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        const float inv_sum = 1.0f / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= top_p) break;
+            }
+        }
+        float keep_sum = 0.0f;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        uint64_t z = base_seed + 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        const float u = ((float)((uint32_t)(z >> 41)) + 0.5f) * (1.0f / 8388608.0f);
+        const float target = u * keep_sum;
+        float acc = 0.0f;
+        int32_t chosen = s_topk_i[0];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (acc >= target) {
+                chosen = s_topk_i[j];
+                break;
+            }
+        }
+        out_ids[r] = chosen;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 }  // namespace glimmer
 
 // ================================================================================================
@@ -2111,6 +2480,49 @@ int32_t barbatos_glimmer_argmax_f32(
     const cudaError_t err = barbatos_launch_pdl(
         k_glimmer_argmax, dim3((unsigned) rows), dim3(kThreads256), 0, to_stream(stream),
         logits, out_ids, (int) n_vocab);
+    return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
+}
+
+static inline int32_t gl_softcap_sample_validate(
+    const void* logits, const int32_t* out_ids, int32_t rows, int32_t n_vocab,
+    const void* sample_params_dev
+) {
+    if (!logits || !out_ids) return BARBATOS_GLIMMER_ERR_ARG;
+    if (rows < 0 || n_vocab <= 0) return BARBATOS_GLIMMER_ERR_ARG;
+    if (sample_params_dev &&
+        ((reinterpret_cast<uintptr_t>(sample_params_dev) & 15u) != 0)) {
+        return BARBATOS_GLIMMER_ERR_ARG;
+    }
+    return BARBATOS_GLIMMER_OK;
+}
+
+int32_t barbatos_glimmer_softcap_and_sample_f32(
+    const float* logits, int32_t* out_ids, int32_t rows, int32_t n_vocab,
+    float output_multiplier, float softcap, const void* sample_params_dev, void* stream
+) {
+    const int32_t v = gl_softcap_sample_validate(
+        logits, out_ids, rows, n_vocab, sample_params_dev);
+    if (v != BARBATOS_GLIMMER_OK) return v;
+    if (rows == 0) return BARBATOS_GLIMMER_OK;
+    const cudaError_t err = barbatos_launch_pdl(
+        k_glimmer_softcap_and_sample<false>, dim3((unsigned) rows), dim3(kThreads256), 0,
+        to_stream(stream), logits, out_ids, rows, n_vocab, output_multiplier, softcap,
+        reinterpret_cast<const GlimmerSampleParamsGpu*>(sample_params_dev));
+    return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
+}
+
+int32_t barbatos_glimmer_softcap_and_sample_bf16(
+    const void* logits_bf16, int32_t* out_ids, int32_t rows, int32_t n_vocab,
+    float output_multiplier, float softcap, const void* sample_params_dev, void* stream
+) {
+    const int32_t v = gl_softcap_sample_validate(
+        logits_bf16, out_ids, rows, n_vocab, sample_params_dev);
+    if (v != BARBATOS_GLIMMER_OK) return v;
+    if (rows == 0) return BARBATOS_GLIMMER_OK;
+    const cudaError_t err = barbatos_launch_pdl(
+        k_glimmer_softcap_and_sample<true>, dim3((unsigned) rows), dim3(kThreads256), 0,
+        to_stream(stream), logits_bf16, out_ids, rows, n_vocab, output_multiplier, softcap,
+        reinterpret_cast<const GlimmerSampleParamsGpu*>(sample_params_dev));
     return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
 }
 

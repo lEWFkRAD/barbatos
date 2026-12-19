@@ -262,6 +262,39 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    // ---- 6b. Fused logit softcap + sample (read-only logits; BF16 or F32 input) ----
+    /// Fused final-logit softcap + greedy argmax / temperature+min_p+top_k+top_p sampling.
+    /// `sample_params_dev` is NULL (greedy) or a 16-byte-aligned array of 32-byte structs
+    /// binary-compatible with `BarbatosTopKpParams`:
+    /// `{ f32 inv_temp; f32 min_p; f32 top_p; i32 top_k; u64 seed; u32 per_row; u32 pad; }`.
+    /// Greedy when params is NULL, `inv_temp <= 0`, or `top_k == 1`. Softcap is applied in
+    /// registers with strict `tanhf` (input logits are read-only, never modified in global
+    /// memory), matching `logits_softcap_f32` exactly. `_bf16` reads BF16 logits and cuts
+    /// LM-head read traffic in half. Graph-capturable, zero host sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_softcap_and_sample_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        n_vocab: i32,
+        output_multiplier: f32,
+        softcap: f32,
+        sample_params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_softcap_and_sample_bf16(
+        logits_bf16: *const c_void,
+        out_ids: *mut i32,
+        rows: i32,
+        n_vocab: i32,
+        output_multiplier: f32,
+        softcap: f32,
+        sample_params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- 7. Greedy argmax ----
     /// `out_ids[row] = argmax_j logits[row, j]` (ties -> smallest index).
     pub fn barbatos_glimmer_argmax_f32(

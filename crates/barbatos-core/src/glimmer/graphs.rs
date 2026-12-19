@@ -353,7 +353,23 @@ mod tests {
         assert!(!graphs_allowed(true, true));
         assert!(!graphs_allowed(false, false));
         assert_eq!(GLIMMER_CUDA_GRAPHS_ENV, "BARBATOS_GLIMMER_CUDA_GRAPHS");
-        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 512);
+        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 640);
+    }
+
+    #[test]
+    fn b640_decode_is_graph_eligible_and_641_is_rejected() {
+        let rows = 640usize;
+        let all: Vec<i32> = (0..rows as i32).collect();
+        let b = batch_of(&all, &all, &all, None);
+        let k = graph_key_for_batch(&b, flags(), 52).expect("B=640 decode graph eligible");
+        assert_eq!(k.rows, 640);
+        assert_eq!(k.n_sample, 640);
+        // Sample-params tail is B * 32 B.
+        assert_eq!(sample_params_bytes(640), 20_480);
+        let rows_641 = 641usize;
+        let over: Vec<i32> = (0..rows_641 as i32).collect();
+        let b641 = batch_of(&over, &over, &over, None);
+        assert_eq!(graph_key_for_batch(&b641, flags(), 52), None);
     }
 
     #[test]
@@ -393,7 +409,7 @@ mod tests {
 
     #[test]
     fn graph_rows_are_bounded_at_the_decode_limit() {
-        for rows in [1usize, 2, 32, 63, 64, 128, 256, 384, 512] {
+        for rows in [1usize, 2, 32, 63, 64, 128, 256, 384, 512, 640] {
             let slot: Vec<i32> = (0..rows as i32).collect();
             let pos = slot.clone();
             let tok = slot.clone();
@@ -401,7 +417,7 @@ mod tests {
             let k = graph_key_for_batch(&b, flags(), 52).expect("eligible decode");
             assert_eq!(k.rows, rows);
         }
-        let rows = 513usize;
+        let rows = 641usize;
         let slot: Vec<i32> = (0..rows as i32).collect();
         let b = batch_of(&slot, &slot, &slot, None);
         assert_eq!(graph_key_for_batch(&b, flags(), 52), None);
