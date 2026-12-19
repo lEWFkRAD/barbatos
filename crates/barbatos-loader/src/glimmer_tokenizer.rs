@@ -1103,10 +1103,10 @@ impl GlimmerTokenizer {
 
         if opts.add_generation_prompt {
             if opts.no_thinking {
-                // Direct no-thinking prefix: pre-open the empty thought channel and
-                // land token 0 inside `final` so no thought tokens are wasted.
+                // Direct no-thinking prefix using Glimmer's exact recipients (`self` = private
+                // thought, `user` = final response) so token 0 generates directly in `user`.
                 s.push_str(
-                    "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>",
+                    "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>",
                 );
             } else {
                 s.push_str("<|start|>assistant");
@@ -1855,7 +1855,7 @@ mod tests {
             name: None,
             images: vec![],
         }];
-        let suffix = "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>";
+        let suffix = "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>";
         for effort in ["none", "off"] {
             let opts = GlimmerTemplateOptions::from_chat_template_options(&ChatTemplateOptions {
                 reasoning_effort: effort.to_string(),
