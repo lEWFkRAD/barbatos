@@ -1,4 +1,5 @@
 mod dsv41_server;
+mod glimmer_server;
 mod multimodal;
 mod profile;
 mod server;
@@ -453,7 +454,16 @@ async fn main() -> Result<()> {
             }
 
             let assets = pack.tokenizer_assets()?;
-            if pack.arch() == ModelArch::DeepSeek41 {
+            if pack.arch() == ModelArch::MuseGlimmer {
+                glimmer_server::print_glimmer_inspect(&pack)?;
+                let gtok = barbatos_loader::glimmer_tokenizer::GlimmerTokenizer::from_assets(
+                    &assets,
+                )?;
+                println!(
+                    "Tokenizer (Muse-Glimmer BPE): {} vocab tokens",
+                    gtok.vocab_size()
+                );
+            } else if pack.arch() == ModelArch::DeepSeek41 {
                 dsv41_server::print_dsv41_inspect(&pack)?;
                 let dtok = barbatos_loader::DeepSeek41Tokenizer::from_assets(&assets)?;
                 println!(
@@ -1091,6 +1101,27 @@ async fn main() -> Result<()> {
 
             let primary_pack = BasaltContainer::open(&model)?;
             let primary_arch = primary_pack.arch();
+            if primary_arch == ModelArch::MuseGlimmer {
+                drop(primary_pack);
+                let security_gate = if let Some(ref tf) = tir_kernel_token_file {
+                    std::sync::Arc::new(barbatos_tir::TirSecurityGate::from_token_file(tf)?)
+                } else {
+                    std::sync::Arc::new(barbatos_tir::TirSecurityGate::disabled())
+                };
+                let cfg = glimmer_server::GlimmerServeConfig::from_env_and_cli(max_ctx, None);
+                let serve_res = glimmer_server::serve_glimmer_standalone(
+                    &model,
+                    cfg,
+                    &bind,
+                    security_gate,
+                )
+                .await;
+                if let Some(mut sup) = worker_supervisor.take() {
+                    sup.shutdown_async().await;
+                }
+                serve_res?;
+                return Ok(());
+            }
             if primary_arch == ModelArch::DeepSeek41 {
                 let model_name = primary_pack
                     .deepseek41_geometry()

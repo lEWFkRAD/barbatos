@@ -1,0 +1,996 @@
+//! Hybrid multi-session KV pool for Muse Glimmer 1.5 30B on Barbatos.
+//!
+//! Muse Glimmer is a Gemma2-derived hybrid decoder with two KV classes:
+//!
+//! * **39 SWA layers** (`swa_pattern[l] == true`): sliding-window attention
+//!   with `sliding_window = 2048`, NEOX RoPE (`theta = 500000`), BF16 KV.
+//!   Each slot owns a fixed ring buffer of [`swa_cap`](GlimmerKvLayout::swa_cap)
+//!   rows per layer, written/read at `pos % swa_cap`.
+//! * **13 Global layers** (`swa_pattern[l] == false`, NoPE `theta = 0`):
+//!   full causal context up to `max_ctx`, stored either as QAD unit-scale
+//!   NVFP4 (72 B per 128-dim head = 144 B per token per side, the default)
+//!   or BF16 (512 B per token per side, parity mode via
+//!   `BARBATOS_GLIMMER_KV_BF16=1`).
+//!
+//! ## The SWA ring invariant (the one that silently corrupts prefill if broken)
+//!
+//! A batch may write `C` consecutive positions `p .. p + C - 1` of one slot,
+//! while token `p + C - 1` must still read its window
+//! `[p + C - W, p + C - 1]` (clamped at 0). If `swa_cap < W + C`, the write of
+//! position `p + j` wraps onto ring index `(p + j) % swa_cap`, which still holds
+//! position `p + j - swa_cap >= p + C - W` for some `j < C` — a live entry for
+//! another token of the SAME batch is overwritten mid-kernel.
+//!
+//! [`GlimmerKvLayout::compute`] therefore enforces
+//!
+//! ```text
+//! swa_cap >= sliding_window + max_batch_rows
+//! ```
+//!
+//! and [`swa_cap_for`] rounds that up to the next power of two with a floor of
+//! [`GLIMMER_SWA_MIN_CAP`] = 4096 (so the 2048-token window plus a 2048-row
+//! prefill chunk never collide, and a single-slot decode batch only touches
+//! the newest window).
+//!
+//! ## Pointer tables
+//!
+//! The CUDA kernels take `uint64_t const* slot_k_ptrs` / `slot_v_ptrs` indexed
+//! by slot id, so pre-building a `[n_layers][max_slots]` device table lets a
+//! captured CUDA Graph replay with zero pointer updates and zero per-step
+//! uploads.
+
+#![allow(dead_code)]
+
+use anyhow::{anyhow, bail, Context, Result};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
+
+use super::weights::GlimmerGeometry;
+
+/// Per-head NVFP4 KV bytes: `head_dim/16` UE4M3 subblock scales + `head_dim/2`
+/// E2M1 code bytes = 8 + 64 = 72 for `head_dim = 128`.
+pub const GLIMMER_KV_NVFP4_BYTES_PER_HEAD: usize = 72;
+/// Per-head BF16 KV bytes for `head_dim = 128`.
+pub const GLIMMER_KV_BF16_BYTES_PER_HEAD: usize = 256;
+/// Minimum SWA ring capacity (covers window 2048 + a 2048-row prefill chunk).
+pub const GLIMMER_SWA_MIN_CAP: usize = 4096;
+/// Hard cap on concurrently resident sessions in one KV pool.
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 128;
+/// Env switch: force BF16 global KV (parity / debug) instead of QAD NVFP4.
+pub const GLIMMER_KV_BF16_ENV: &str = "BARBATOS_GLIMMER_KV_BF16";
+
+/// Global-layer KV storage format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlimmerKvFormat {
+    /// QAD unit-scale NVFP4 (`global_scale = 1.0`), 72 B per 128-dim head.
+    Nvfp4,
+    /// BF16 KV (parity / debug), 256 B per 128-dim head.
+    Bf16,
+}
+
+impl Default for GlimmerKvFormat {
+    fn default() -> Self {
+        Self::Nvfp4
+    }
+}
+
+impl GlimmerKvFormat {
+    /// Bytes per KV token of one side (K or V) of one global layer.
+    #[inline]
+    pub fn global_tok_bytes(self, n_head_kv: usize, head_dim: usize) -> Result<u64> {
+        let per_head = match self {
+            Self::Nvfp4 => {
+                if head_dim % 16 != 0 {
+                    bail!("NVFP4 KV requires head_dim % 16 == 0 (got {head_dim})");
+                }
+                head_dim / 16 + head_dim / 2
+            }
+            Self::Bf16 => head_dim * 2,
+        };
+        Ok((n_head_kv * per_head) as u64)
+    }
+
+    /// True when the `kv_nvfp4` kernel flag must be `1`.
+    #[inline]
+    pub fn is_nvfp4(self) -> bool {
+        matches!(self, Self::Nvfp4)
+    }
+
+    /// `BARBATOS_GLIMMER_KV_BF16=1` selects BF16 global KV for parity checks.
+    pub fn from_env() -> Self {
+        match std::env::var(GLIMMER_KV_BF16_ENV) {
+            Ok(v) => {
+                let t = v.trim();
+                if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+                    Self::Bf16
+                } else {
+                    Self::Nvfp4
+                }
+            }
+            Err(_) => Self::Nvfp4,
+        }
+    }
+}
+
+/// SWA ring capacity for a given sliding window and maximum rows per batch.
+///
+/// Guarantees `swa_cap >= sliding_window + max_batch_rows` (see module docs).
+#[inline]
+pub fn swa_cap_for(sliding_window: usize, max_batch_rows: usize) -> usize {
+    let need = sliding_window.saturating_add(max_batch_rows);
+    need.max(GLIMMER_SWA_MIN_CAP).next_power_of_two()
+}
+
+/// Enforce the SWA ring write/read collision invariant.
+pub fn validate_swa_ring_invariant(
+    swa_cap: usize,
+    sliding_window: usize,
+    max_batch_rows: usize,
+) -> Result<()> {
+    if sliding_window == 0 {
+        bail!("KV pool: sliding_window must be > 0");
+    }
+    if swa_cap == 0 || max_batch_rows == 0 {
+        bail!("KV pool: swa_cap and max_batch_rows must be > 0");
+    }
+    let need = sliding_window
+        .checked_add(max_batch_rows)
+        .ok_or_else(|| anyhow!("KV pool: sliding_window + max_batch_rows overflow"))?;
+    if swa_cap < need {
+        bail!(
+            "KV pool: swa_cap {swa_cap} < sliding_window {sliding_window} + max_batch_rows \
+             {max_batch_rows} = {need}; a batch write would overwrite a live SWA entry"
+        );
+    }
+    Ok(())
+}
+
+/// Ring index of absolute position `pos` for a ring of capacity `cap`.
+#[inline]
+pub fn ring_slot(pos: i64, cap: usize) -> usize {
+    debug_assert!(cap > 0);
+    pos.rem_euclid(cap as i64) as usize
+}
+
+/// Maximum number of rows one batch holds when writing the SWA ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlimmerKvPoolConfig {
+    pub max_slots: usize,
+    pub max_ctx: usize,
+    /// Largest flat batch (rows) a single forward step may submit.
+    pub max_batch_rows: usize,
+    pub format: GlimmerKvFormat,
+}
+
+impl GlimmerKvPoolConfig {
+    pub fn new(max_slots: usize, max_ctx: usize, max_batch_rows: usize) -> Self {
+        Self {
+            max_slots,
+            max_ctx,
+            max_batch_rows,
+            format: GlimmerKvFormat::default(),
+        }
+    }
+
+    pub fn with_format(mut self, format: GlimmerKvFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    pub fn with_max_ctx(mut self, max_ctx: usize) -> Self {
+        self.max_ctx = max_ctx;
+        self
+    }
+}
+
+/// Complete byte layout of the hybrid KV pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlimmerKvLayout {
+    pub format: GlimmerKvFormat,
+    pub max_slots: usize,
+    pub max_ctx: usize,
+    pub swa_cap: usize,
+    pub n_layers: usize,
+    pub n_swa: usize,
+    pub n_global: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub sliding_window: usize,
+    /// `true` for SWA layers (len `n_layers`).
+    pub swa_pattern: Vec<bool>,
+    /// Per-slot per-layer per-token SWA bytes for one side (BF16, `n_head_kv*head_dim*2`).
+    pub swa_tok_bytes: u64,
+    /// Per-slot per-layer per-token global bytes for one side.
+    pub global_tok_bytes: u64,
+    /// `swa_cap * swa_tok_bytes`.
+    pub swa_slot_layer_bytes: u64,
+    /// `max_slots * swa_slot_layer_bytes`.
+    pub swa_layer_bytes: u64,
+    /// Total bytes of the `swa_k` (or `swa_v`) buffer.
+    pub swa_side_bytes: u64,
+    /// `max_ctx * global_tok_bytes`.
+    pub global_slot_layer_bytes: u64,
+    /// `max_slots * global_slot_layer_bytes`.
+    pub global_layer_bytes: u64,
+    /// Total bytes of the `global_k` (or `global_v`) buffer.
+    pub global_side_bytes: u64,
+    /// Bytes of one pointer table (`n_layers * max_slots * 8`).
+    pub ptr_table_bytes: u64,
+    pub per_slot_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[inline]
+fn mul_u64(a: u64, b: u64, what: &str) -> Result<u64> {
+    a.checked_mul(b)
+        .ok_or_else(|| anyhow!("KV layout overflow: {what} ({a} * {b})"))
+}
+
+#[inline]
+fn add_u64(a: u64, b: u64, what: &str) -> Result<u64> {
+    a.checked_add(b)
+        .ok_or_else(|| anyhow!("KV layout overflow: {what} ({a} + {b})"))
+}
+
+impl GlimmerKvLayout {
+    /// Compute the layout for `geom` with `max_slots` sessions, `max_ctx`
+    /// context positions per session, `max_batch_rows` rows per forward step,
+    /// and the requested global KV format.
+    pub fn compute(
+        geom: &GlimmerGeometry,
+        config: &GlimmerKvPoolConfig,
+    ) -> Result<Self> {
+        geom.validate()?;
+        let max_slots = config.max_slots;
+        let max_ctx = config.max_ctx;
+        let max_batch_rows = config.max_batch_rows;
+        if max_slots == 0 || max_slots > GLIMMER_MAX_SLOTS_LIMIT {
+            bail!(
+                "KV pool max_slots {max_slots} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}"
+            );
+        }
+        if max_ctx == 0 {
+            bail!("KV pool max_ctx must be > 0");
+        }
+        let swa_cap = swa_cap_for(geom.sliding_window, max_batch_rows);
+        validate_swa_ring_invariant(swa_cap, geom.sliding_window, max_batch_rows)?;
+
+        let n_swa = geom.n_swa();
+        let n_global = geom.n_global();
+        let swa_tok_bytes = (geom.n_head_kv * geom.head_dim * 2) as u64;
+        let global_tok_bytes = config.format.global_tok_bytes(geom.n_head_kv, geom.head_dim)?;
+
+        let slots = max_slots as u64;
+        let ctx = max_ctx as u64;
+        let cap = swa_cap as u64;
+
+        let swa_slot_layer_bytes = mul_u64(cap, swa_tok_bytes, "SWA slot layer bytes")?;
+        let swa_layer_bytes = mul_u64(swa_slot_layer_bytes, slots, "SWA layer bytes")?;
+        let swa_side_bytes = mul_u64(swa_layer_bytes, n_swa as u64, "SWA side bytes")?;
+
+        let global_slot_layer_bytes =
+            mul_u64(ctx, global_tok_bytes, "global slot layer bytes")?;
+        let global_layer_bytes =
+            mul_u64(global_slot_layer_bytes, slots, "global layer bytes")?;
+        let global_side_bytes =
+            mul_u64(global_layer_bytes, n_global as u64, "global side bytes")?;
+
+        let ptr_table_bytes = mul_u64(
+            mul_u64(geom.n_layers as u64, slots, "ptr table layers x slots")?,
+            8,
+            "ptr table bytes",
+        )?;
+
+        let per_slot_bytes = add_u64(
+            mul_u64(
+                add_u64(
+                    mul_u64(n_swa as u64, swa_slot_layer_bytes, "per-slot SWA")?,
+                    mul_u64(n_global as u64, global_slot_layer_bytes, "per-slot global")?,
+                    "per-slot KV",
+                )?,
+                2,
+                "per-slot K+V",
+            )?,
+            mul_u64(geom.n_layers as u64, 16, "per-slot ptr table")?,
+            "per-slot bytes",
+        )?;
+
+        let total_bytes = add_u64(
+            mul_u64(
+                add_u64(swa_side_bytes, global_side_bytes, "KV side bytes")?,
+                2,
+                "KV K+V bytes",
+            )?,
+            mul_u64(ptr_table_bytes, 2, "KV ptr tables")?,
+            "KV total bytes",
+        )?;
+
+        Ok(Self {
+            format: config.format,
+            max_slots,
+            max_ctx,
+            swa_cap,
+            n_layers: geom.n_layers,
+            n_swa,
+            n_global,
+            n_head_kv: geom.n_head_kv,
+            head_dim: geom.head_dim,
+            sliding_window: geom.sliding_window,
+            swa_pattern: geom.swa_pattern.clone(),
+            swa_tok_bytes,
+            global_tok_bytes,
+            swa_slot_layer_bytes,
+            swa_layer_bytes,
+            swa_side_bytes,
+            global_slot_layer_bytes,
+            global_layer_bytes,
+            global_side_bytes,
+            ptr_table_bytes,
+            per_slot_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Index of `layer` inside the SWA layer block, or `None` for global layers.
+    pub fn swa_index(&self, layer: usize) -> Option<usize> {
+        if layer >= self.n_layers || !self.swa_pattern[layer] {
+            return None;
+        }
+        Some(self.swa_pattern[..layer].iter().filter(|&&b| b).count())
+    }
+
+    /// Index of `layer` inside the global layer block, or `None` for SWA layers.
+    pub fn global_index(&self, layer: usize) -> Option<usize> {
+        if layer >= self.n_layers || self.swa_pattern[layer] {
+            return None;
+        }
+        Some(self.swa_pattern[..layer].iter().filter(|&&b| !b).count())
+    }
+
+    #[inline]
+    pub fn swa_cap_bytes(&self) -> usize {
+        self.swa_cap
+    }
+
+    /// Per-slot byte offset of `layer`'s K ring inside the `swa_k` / `global_k`
+    /// buffer family (slot 0 base for that layer).
+    fn layer_slot_base(&self, layer: usize, slot: usize) -> Result<(u8, u64)> {
+        if slot >= self.max_slots {
+            bail!("KV layout: slot {slot} out of range 0..{}", self.max_slots);
+        }
+        if let Some(s) = self.swa_index(layer) {
+            let off = (s as u64)
+                .checked_mul(self.swa_layer_bytes)
+                .and_then(|b| b.checked_add(slot as u64 * self.swa_slot_layer_bytes))
+                .ok_or_else(|| anyhow!("KV layout: SWA offset overflow"))?;
+            Ok((0, off))
+        } else if let Some(g) = self.global_index(layer) {
+            let off = (g as u64)
+                .checked_mul(self.global_layer_bytes)
+                .and_then(|b| b.checked_add(slot as u64 * self.global_slot_layer_bytes))
+                .ok_or_else(|| anyhow!("KV layout: global offset overflow"))?;
+            Ok((1, off))
+        } else {
+            bail!("KV layout: layer {layer} out of range 0..{}", self.n_layers);
+        }
+    }
+
+    /// Ring index ranges `(ring_start, count)` covering absolute positions
+    /// `[start_pos, start_pos + count)` inside a ring of capacity `swa_cap`.
+    pub fn ring_ranges(&self, start_pos: usize, count: usize) -> Vec<(usize, usize)> {
+        ring_ranges_for(start_pos, count, self.swa_cap)
+    }
+
+    /// D2D copy plan for reusing `prefix_len` tokens of KV from `src_slot` into
+    /// `dst_slot` (prefix caching for multi-turn sessions).
+    ///
+    /// Returns `(buffer_id, src_off, dst_off, bytes)` where buffer ids are
+    /// `0 = swa_k, 1 = swa_v, 2 = global_k, 3 = global_v`.
+    pub fn prefix_copy_plan(
+        &self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+    ) -> Result<Vec<(u8, u64, u64, u64)>> {
+        if src_slot >= self.max_slots || dst_slot >= self.max_slots {
+            bail!(
+                "KV prefix copy: slot out of range (src {src_slot}, dst {dst_slot}, max_slots {})",
+                self.max_slots
+            );
+        }
+        if prefix_len > self.max_ctx {
+            bail!(
+                "KV prefix copy: prefix_len {prefix_len} exceeds max_ctx {}",
+                self.max_ctx
+            );
+        }
+        let mut plan = Vec::new();
+        if prefix_len == 0 || src_slot == dst_slot {
+            return Ok(plan);
+        }
+        // Global layers: one contiguous copy of `prefix_len` tokens per side.
+        if prefix_len > 0 {
+            let bytes = (prefix_len as u64)
+                .checked_mul(self.global_tok_bytes)
+                .ok_or_else(|| anyhow!("KV prefix copy: global byte overflow"))?;
+            for layer in 0..self.n_layers {
+                let Some(g) = self.global_index(layer) else {
+                    continue;
+                };
+                let layer_base = g as u64 * self.global_layer_bytes;
+                let src = layer_base + src_slot as u64 * self.global_slot_layer_bytes;
+                let dst = layer_base + dst_slot as u64 * self.global_slot_layer_bytes;
+                plan.push((2, src, dst, bytes));
+                plan.push((3, src, dst, bytes));
+            }
+        }
+        // SWA layers: copy only the newest `min(prefix_len, window)` ring rows.
+        let n = prefix_len.min(self.sliding_window);
+        if n > 0 {
+            let start = prefix_len - n;
+            let ranges = ring_ranges_for(start, n, self.swa_cap);
+            for layer in 0..self.n_layers {
+                let Some(s) = self.swa_index(layer) else {
+                    continue;
+                };
+                let layer_base = s as u64 * self.swa_layer_bytes;
+                let src_slot_base = layer_base + src_slot as u64 * self.swa_slot_layer_bytes;
+                let dst_slot_base = layer_base + dst_slot as u64 * self.swa_slot_layer_bytes;
+                for &(ring_start, count) in &ranges {
+                    let off = ring_start as u64 * self.swa_tok_bytes;
+                    let bytes = count as u64 * self.swa_tok_bytes;
+                    plan.push((0, src_slot_base + off, dst_slot_base + off, bytes));
+                    plan.push((1, src_slot_base + off, dst_slot_base + off, bytes));
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// Ring index ranges `(ring_start, count)` covering `[start_pos, start_pos + count)`.
+pub fn ring_ranges_for(start_pos: usize, count: usize, cap: usize) -> Vec<(usize, usize)> {
+    if count == 0 || cap == 0 {
+        return Vec::new();
+    }
+    if count >= cap {
+        // The whole ring is live; report it as one full range.
+        return vec![(0, cap)];
+    }
+    let start = start_pos % cap;
+    if start + count <= cap {
+        vec![(start, count)]
+    } else {
+        let first = cap - start;
+        vec![(start, first), (0, count - first)]
+    }
+}
+
+/// Device base addresses of the four KV buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlimmerKvBaseAddrs {
+    pub swa_k: u64,
+    pub swa_v: u64,
+    pub global_k: u64,
+    pub global_v: u64,
+}
+
+/// Host-side `[n_layers][max_slots]` pointer tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlimmerKvPointerTables {
+    pub slot_k_ptrs: Vec<u64>,
+    pub slot_v_ptrs: Vec<u64>,
+}
+
+/// Build the per-layer per-slot device pointer tables from the buffer bases.
+pub fn build_kv_pointer_tables(
+    layout: &GlimmerKvLayout,
+    bases: &GlimmerKvBaseAddrs,
+) -> Result<GlimmerKvPointerTables> {
+    let n = layout.n_layers * layout.max_slots;
+    let mut slot_k_ptrs = vec![0u64; n];
+    let mut slot_v_ptrs = vec![0u64; n];
+    for layer in 0..layout.n_layers {
+        let swa = layout.swa_index(layer);
+        for slot in 0..layout.max_slots {
+            let idx = layer * layout.max_slots + slot;
+            let (which, off) = layout.layer_slot_base(layer, slot)?;
+            let kbuf = match which {
+                0 => bases.swa_k,
+                _ => bases.global_k,
+            };
+            let vbuf = match swa {
+                Some(_) => bases.swa_v,
+                None => bases.global_v,
+            };
+            slot_k_ptrs[idx] = kbuf
+                .checked_add(off)
+                .ok_or_else(|| anyhow!("KV pointer table: K address overflow"))?;
+            slot_v_ptrs[idx] = vbuf
+                .checked_add(off)
+                .ok_or_else(|| anyhow!("KV pointer table: V address overflow"))?;
+        }
+    }
+    Ok(GlimmerKvPointerTables {
+        slot_k_ptrs,
+        slot_v_ptrs,
+    })
+}
+
+/// Multi-session hybrid KV pool resident in VRAM.
+pub struct GlimmerKvPoolGpu {
+    pub layout: GlimmerKvLayout,
+    pub max_slots: usize,
+    pub max_ctx: usize,
+    pub swa_cap: usize,
+    /// True when global KV is QAD unit-scale NVFP4 (`kv_nvfp4 = 1` in kernels).
+    pub kv_nvfp4: bool,
+    /// `[n_swa][max_slots][swa_cap][n_head_kv][head_dim]` BF16 K rings.
+    pub swa_k: DeviceBuf,
+    /// `[n_swa][max_slots][swa_cap][n_head_kv][head_dim]` BF16 V rings.
+    pub swa_v: DeviceBuf,
+    /// `[n_global][max_slots][max_ctx][side bytes]` global K.
+    pub global_k: DeviceBuf,
+    /// `[n_global][max_slots][max_ctx][side bytes]` global V.
+    pub global_v: DeviceBuf,
+    /// `[n_layers][max_slots]` u64 K pointer table.
+    pub slot_k_ptrs: DeviceBuf,
+    /// `[n_layers][max_slots]` u64 V pointer table.
+    pub slot_v_ptrs: DeviceBuf,
+    pub slot_k_ptrs_host: Vec<u64>,
+    pub slot_v_ptrs_host: Vec<u64>,
+}
+
+fn alloc_zeroed_device(bytes: u64, stream: &CudaStream, what: &str) -> Result<DeviceBuf> {
+    let n = usize::try_from(bytes).map_err(|_| anyhow!("{what}: {bytes} B overflows usize"))?;
+    let mut buf = DeviceBuf::alloc(n).with_context(|| format!("allocating {what} ({n} B)"))?;
+    if n > 0 {
+        buf.zero_async(stream)
+            .with_context(|| format!("zeroing {what}"))?;
+        stream.sync().with_context(|| format!("syncing {what}"))?;
+    }
+    Ok(buf)
+}
+
+fn upload_u64_table(values: &[u64], stream: &CudaStream, what: &str) -> Result<DeviceBuf> {
+    let bytes = values.len() * std::mem::size_of::<u64>();
+    let mut buf = DeviceBuf::alloc(bytes).with_context(|| format!("allocating {what}"))?;
+    if !values.is_empty() {
+        // SAFETY: u64 is plain-old-data with no padding.
+        let raw = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, bytes)
+        };
+        buf.copy_from_host_async(raw, stream)
+            .with_context(|| format!("uploading {what}"))?;
+        stream.sync().with_context(|| format!("syncing {what}"))?;
+    }
+    Ok(buf)
+}
+
+impl GlimmerKvPoolGpu {
+    /// Allocate and zero the full KV pool + pointer tables.
+    pub fn new(layout: GlimmerKvLayout, stream: &CudaStream) -> Result<Self> {
+        if layout.swa_pattern.len() != layout.n_layers {
+            bail!("KV pool: swa_pattern length mismatch");
+        }
+        if layout.swa_cap < layout.sliding_window + 1 {
+            bail!(
+                "KV pool: swa_cap {} < sliding_window {}",
+                layout.swa_cap,
+                layout.sliding_window
+            );
+        }
+
+        let swa_k = alloc_zeroed_device(layout.swa_side_bytes, stream, "glimmer KV swa_k")?;
+        let swa_v = alloc_zeroed_device(layout.swa_side_bytes, stream, "glimmer KV swa_v")?;
+        let global_k =
+            alloc_zeroed_device(layout.global_side_bytes, stream, "glimmer KV global_k")?;
+        let global_v =
+            alloc_zeroed_device(layout.global_side_bytes, stream, "glimmer KV global_v")?;
+
+        let bases = GlimmerKvBaseAddrs {
+            swa_k: swa_k.device_addr(),
+            swa_v: swa_v.device_addr(),
+            global_k: global_k.device_addr(),
+            global_v: global_v.device_addr(),
+        };
+        let tables = build_kv_pointer_tables(&layout, &bases)?;
+        let slot_k_ptrs = upload_u64_table(&tables.slot_k_ptrs, stream, "glimmer KV k ptr table")?;
+        let slot_v_ptrs = upload_u64_table(&tables.slot_v_ptrs, stream, "glimmer KV v ptr table")?;
+
+        Ok(Self {
+            kv_nvfp4: layout.format.is_nvfp4(),
+            max_slots: layout.max_slots,
+            max_ctx: layout.max_ctx,
+            swa_cap: layout.swa_cap,
+            layout,
+            swa_k,
+            swa_v,
+            global_k,
+            global_v,
+            slot_k_ptrs,
+            slot_v_ptrs,
+            slot_k_ptrs_host: tables.slot_k_ptrs,
+            slot_v_ptrs_host: tables.slot_v_ptrs,
+        })
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.layout.max_slots
+    }
+
+    pub fn bytes_total(&self) -> u64 {
+        self.layout.total_bytes
+    }
+
+    /// Bytes of KV per session slot.
+    pub fn bytes_per_slot(&self) -> u64 {
+        self.layout.per_slot_bytes
+    }
+
+    /// Device address of `layer`'s `[max_slots]` K pointer table.
+    pub fn k_ptrs_dev_addr(&self, layer: usize) -> Option<u64> {
+        if layer >= self.layout.n_layers {
+            return None;
+        }
+        Some(
+            self.slot_k_ptrs.device_addr()
+                + (layer * self.layout.max_slots * 8) as u64,
+        )
+    }
+
+    /// Device address of `layer`'s `[max_slots]` V pointer table.
+    pub fn v_ptrs_dev_addr(&self, layer: usize) -> Option<u64> {
+        if layer >= self.layout.n_layers {
+            return None;
+        }
+        Some(
+            self.slot_v_ptrs.device_addr()
+                + (layer * self.layout.max_slots * 8) as u64,
+        )
+    }
+
+    /// Raw device pointer to `layer`'s K pointer table.
+    pub fn slot_k_ptrs(&self, layer: usize) -> *const u64 {
+        self.k_ptrs_dev_addr(layer)
+            .map_or(std::ptr::null(), |a| a as *const u64)
+    }
+
+    /// Raw device pointer to `layer`'s V pointer table.
+    pub fn slot_v_ptrs(&self, layer: usize) -> *const u64 {
+        self.v_ptrs_dev_addr(layer)
+            .map_or(std::ptr::null(), |a| a as *const u64)
+    }
+
+    /// Host mirror of `layer`'s K pointer table.
+    pub fn k_ptrs_host(&self, layer: usize) -> Option<&[u64]> {
+        if layer >= self.layout.n_layers {
+            return None;
+        }
+        let s = layer * self.layout.max_slots;
+        Some(&self.slot_k_ptrs_host[s..s + self.layout.max_slots])
+    }
+
+    /// Host mirror of `layer`'s V pointer table.
+    pub fn v_ptrs_host(&self, layer: usize) -> Option<&[u64]> {
+        if layer >= self.layout.n_layers {
+            return None;
+        }
+        let s = layer * self.layout.max_slots;
+        Some(&self.slot_v_ptrs_host[s..s + self.layout.max_slots])
+    }
+
+    /// `kv_cap` argument for `layer`'s KV kernels.
+    #[inline]
+    pub fn kv_cap_for(&self, layer: usize) -> i32 {
+        if self.layout.swa_index(layer).is_some() {
+            self.swa_cap as i32
+        } else {
+            self.max_ctx as i32
+        }
+    }
+
+    /// `is_swa` argument for `layer`'s KV kernels.
+    #[inline]
+    pub fn is_swa_layer(&self, layer: usize) -> i32 {
+        i32::from(self.layout.swa_index(layer).is_some())
+    }
+
+    /// Reuse `prefix_len` tokens of KV from `src_slot` into `dst_slot`
+    /// (multi-turn prefix cache). Both slots must be fenced by the caller.
+    pub fn copy_prefix_from_slot(
+        &self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let plan = self.layout.prefix_copy_plan(src_slot, dst_slot, prefix_len)?;
+        let bufs = [&self.swa_k, &self.swa_v, &self.global_k, &self.global_v];
+        for (i, from, to, n) in &plan {
+            let base = bufs[*i as usize].device_addr();
+            let end = from.max(to).checked_add(*n).unwrap_or(u64::MAX);
+            if end > bufs[*i as usize].bytes() as u64 {
+                bail!("KV prefix copy: range {end} exceeds buffer {i} bytes");
+            }
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (base + to) as *mut std::ffi::c_void,
+                    (base + from) as *const std::ffi::c_void,
+                    *n as usize,
+                    stream.raw(),
+                )
+            })
+            .with_context(|| format!("KV prefix copy {src_slot} -> {dst_slot}"))?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure; no CUDA calls)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(slots: usize, ctx: usize, max_rows: usize, fmt: GlimmerKvFormat) -> GlimmerKvLayout {
+        let geom = GlimmerGeometry::stock();
+        let cfg = GlimmerKvPoolConfig::new(slots, ctx, max_rows).with_format(fmt);
+        GlimmerKvLayout::compute(&geom, &cfg).unwrap()
+    }
+
+    #[test]
+    fn swa_cap_is_power_of_two_at_least_window_plus_batch() {
+        assert_eq!(swa_cap_for(2048, 2048), 4096);
+        assert_eq!(swa_cap_for(2048, 1), 4096);
+        assert_eq!(swa_cap_for(2048, 512), 4096);
+        assert_eq!(swa_cap_for(2048, 4096), 8192);
+        assert_eq!(swa_cap_for(512, 1), 4096);
+        for w in [256usize, 512, 1024, 2048] {
+            for b in [1usize, 32, 64, 512, 1024, 2048, 4096] {
+                let cap = swa_cap_for(w, b);
+                assert!(cap.is_power_of_two());
+                assert!(cap >= w + b, "cap {cap} < {w} + {b}");
+                validate_swa_ring_invariant(cap, w, b).unwrap();
+            }
+        }
+        // Insufficient capacity is rejected.
+        assert!(validate_swa_ring_invariant(2048, 2048, 2048).is_err());
+        assert!(validate_swa_ring_invariant(4095, 2048, 2048).is_err());
+        assert!(validate_swa_ring_invariant(4096, 2048, 2048).is_ok());
+        assert!(validate_swa_ring_invariant(4096, 2048, 0).is_err());
+        assert!(validate_swa_ring_invariant(4096, 0, 1).is_err());
+    }
+
+    /// Simulate writing a full batch of `C` consecutive positions into the ring
+    /// after a prior batch filled the live window, and verify every token's
+    /// window still resolves to the right value.
+    fn simulate_batch(swa_cap: usize, window: usize, c: usize, start_pos: usize) -> bool {
+        let mut ring = vec![usize::MAX; swa_cap];
+        // Prior batch: the `window - 1` positions immediately before the batch
+        // are live in the ring (everything older is dead).
+        let prior = (start_pos.saturating_sub(window - 1))..start_pos;
+        for p in prior {
+            ring[p % swa_cap] = p;
+        }
+        // Batch writes: position p -> slot p % swa_cap, value = p.
+        for j in 0..c {
+            let p = start_pos + j;
+            ring[p % swa_cap] = p;
+        }
+        // Now every token in the batch reads its window.
+        for j in 0..c {
+            let p = start_pos + j;
+            let lo = p.saturating_sub(window - 1);
+            for t in lo..=p {
+                if ring[t % swa_cap] != t {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn swa_batch_write_never_clobbers_a_live_window_entry() {
+        let window = 2048usize;
+        for max_rows in [1usize, 32, 64, 512, 1024, 2048] {
+            let cap = swa_cap_for(window, max_rows);
+            for start in [0usize, 1, 17, window - 1, window, 100_000] {
+                for c in [1usize, 2, 64, max_rows.min(2048)] {
+                    assert!(
+                        simulate_batch(cap, window, c, start),
+                        "collision cap={cap} window={window} start={start} c={c}"
+                    );
+                }
+            }
+            // A ring that violates the invariant demonstrably collides.
+            if max_rows >= window {
+                assert!(!simulate_batch(window, window, window, 4096));
+            }
+        }
+    }
+
+    #[test]
+    fn ring_slot_and_ranges_cover_wrapped_windows() {
+        assert_eq!(ring_slot(0, 4096), 0);
+        assert_eq!(ring_slot(4096, 4096), 0);
+        assert_eq!(ring_slot(4097, 4096), 1);
+        assert_eq!(ring_slot(-1, 4096), 4095);
+        let mut r = ring_ranges_for(4090, 10, 4096);
+        r.sort();
+        assert_eq!(r, vec![(0, 4), (4090, 6)]);
+        assert_eq!(ring_ranges_for(100, 10, 4096), vec![(100, 10)]);
+        assert_eq!(ring_ranges_for(0, 0, 4096), Vec::<(usize, usize)>::new());
+        assert_eq!(ring_ranges_for(0, 4096, 4096), vec![(0, 4096)]);
+        // total count always equals requested count (when count < cap)
+        for start in [0usize, 4095, 4096, 9000] {
+            for count in [1usize, 5, 4095] {
+                let tot: usize = ring_ranges_for(start, count, 4096).iter().map(|x| x.1).sum();
+                assert_eq!(tot, count);
+            }
+        }
+    }
+
+    #[test]
+    fn layout_sizes_match_theory_md() {
+        // 4K ctx, 1 slot: 39*4096*512*2 (SWA K+V) + 13*4096*144*2 (NVFP4 global K+V)
+        let l1 = layout(1, 4096, 2048, GlimmerKvFormat::Nvfp4);
+        assert_eq!(l1.swa_tok_bytes, 512);
+        assert_eq!(l1.global_tok_bytes, 144);
+        assert_eq!(l1.n_swa, 39);
+        assert_eq!(l1.n_global, 13);
+        assert_eq!(l1.swa_cap, 4096);
+        assert_eq!(l1.swa_slot_layer_bytes, 4096 * 512);
+        assert_eq!(l1.swa_layer_bytes, 4096 * 512);
+        assert_eq!(l1.swa_side_bytes, 39 * 4096 * 512);
+        assert_eq!(l1.global_slot_layer_bytes, 4096 * 144);
+        assert_eq!(l1.global_side_bytes, 13 * 4096 * 144);
+        assert_eq!(
+            l1.total_bytes,
+            2 * l1.swa_side_bytes + 2 * l1.global_side_bytes + 2 * 52 * 8
+        );
+        // 64 slots @ 4K, NVFP4 global: SWA 10.47 GB, global 0.98 GB
+        let l64 = layout(64, 4096, 2048, GlimmerKvFormat::Nvfp4);
+        let swa_gb = (2 * l64.swa_side_bytes) as f64 / 1e9;
+        let glob_gb = (2 * l64.global_side_bytes) as f64 / 1e9;
+        assert!((swa_gb - 10.472).abs() < 0.01, "SWA {swa_gb}");
+        assert!((glob_gb - 0.980).abs() < 0.01, "global {glob_gb}");
+        assert!(l64.total_bytes < 12_900_000_000);
+        // BF16 global KV is 512 B/tok/side -> 3.49 GB for 64 slots
+        let b64 = layout(64, 4096, 2048, GlimmerKvFormat::Bf16);
+        assert_eq!(b64.global_tok_bytes, 512);
+        assert_eq!(b64.global_side_bytes, 13 * 64 * 4096 * 512);
+        // 1M ctx, 1 slot, NVFP4: 13 * 2 * 144 B * 2^20 = 3.926 GB global
+        let l1m = layout(1, 1_048_576, 2048, GlimmerKvFormat::Nvfp4);
+        let g = (2 * l1m.global_side_bytes) as f64 / 1e9;
+        assert!((g - 3.926).abs() < 0.01, "1M global {g}");
+        // per_slot already includes both pointer tables (16 B/layer), so
+        // per_slot * slots == total.
+        assert_eq!(l64.per_slot_bytes * 64, l64.total_bytes);
+    }
+
+    #[test]
+    fn layer_index_mapping_handles_hybrid_pattern() {
+        let l = layout(2, 128, 64, GlimmerKvFormat::Nvfp4);
+        assert_eq!(l.swa_index(0), Some(0));
+        assert_eq!(l.swa_index(1), Some(1));
+        assert_eq!(l.swa_index(2), Some(2));
+        assert_eq!(l.swa_index(3), None);
+        assert_eq!(l.global_index(3), Some(0));
+        assert_eq!(l.swa_index(4), Some(3));
+        assert_eq!(l.global_index(4), None);
+        assert_eq!(l.global_index(51), Some(12));
+        assert_eq!(l.swa_index(52), None);
+        assert_eq!(l.global_index(52), None);
+        assert_eq!(l.swa_index(2), Some(2));
+        assert!(!l.swa_pattern[3]);
+    }
+
+    #[test]
+    fn layout_rejects_bad_slots_and_ctx() {
+        let geom = GlimmerGeometry::stock();
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(0, 4096, 64)).is_err());
+        assert!(
+            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(129, 4096, 64)).is_err()
+        );
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(128, 4096, 64)).is_ok());
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 0, 64)).is_err());
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 4096, 0)).is_err());
+    }
+
+    #[test]
+    fn pointer_tables_address_each_slot_and_layer() {
+        let l = layout(4, 256, 64, GlimmerKvFormat::Nvfp4);
+        let bases = GlimmerKvBaseAddrs {
+            swa_k: 0x1000_0000,
+            swa_v: 0x2000_0000,
+            global_k: 0x3000_0000,
+            global_v: 0x4000_0000,
+        };
+        let t = build_kv_pointer_tables(&l, &bases).unwrap();
+        assert_eq!(t.slot_k_ptrs.len(), 52 * 4);
+        assert_eq!(t.slot_v_ptrs.len(), 52 * 4);
+        // Layer 0 (SWA idx 0), slot 0..3: contiguous per-slot rings.
+        for slot in 0..4usize {
+            let off = slot as u64 * l.swa_slot_layer_bytes;
+            assert_eq!(
+                t.slot_k_ptrs[slot],
+                0x1000_0000 + off,
+                "swa k layer 0 slot {slot}"
+            );
+            assert_eq!(
+                t.slot_v_ptrs[slot],
+                0x2000_0000 + off,
+                "swa v layer 0 slot {slot}"
+            );
+        }
+        // Layer 1 (SWA idx 1): offset by swa_layer_bytes.
+        assert_eq!(
+            t.slot_k_ptrs[4],
+            0x1000_0000 + l.swa_layer_bytes
+        );
+        // Layer 3 is global idx 0.
+        let g0 = 3 * 4;
+        for slot in 0..4usize {
+            let off = slot as u64 * l.global_slot_layer_bytes;
+            assert_eq!(t.slot_k_ptrs[g0 + slot], 0x3000_0000 + off);
+            assert_eq!(t.slot_v_ptrs[g0 + slot], 0x4000_0000 + off);
+        }
+        // Last pointer stays inside its buffer.
+        let last = t.slot_k_ptrs[51 * 4 + 3];
+        assert!(last < 0x3000_0000 + l.global_side_bytes);
+        assert!(last >= bases.global_k);
+    }
+
+    #[test]
+    fn prefix_copy_plan_is_bounded_and_ring_aware() {
+        // SWA idx = 0,1,2 ; global = 3
+        let l = layout(4, 256, 64, GlimmerKvFormat::Nvfp4);
+        let plan = l.prefix_copy_plan(0, 1, 0).unwrap();
+        assert!(plan.is_empty());
+        assert!(l.prefix_copy_plan(0, 0, 100).unwrap().is_empty());
+        assert!(l.prefix_copy_plan(0, 4, 100).is_err());
+        assert!(l.prefix_copy_plan(0, 1, 257).is_err());
+
+        let plan = l.prefix_copy_plan(0, 1, 100).unwrap();
+        // 13 global layers x 2 sides + 39 SWA x 2 sides x 1 range
+        assert_eq!(plan.len(), 13 * 2 + 39 * 2);
+        let gops: Vec<_> = plan.iter().filter(|p| p.0 >= 2).collect();
+        assert_eq!(gops.len(), 26);
+        for op in &gops {
+            assert_eq!(op.3, 100 * 144);
+            // src/dst within the layer block, dst > src (slot 1 > slot 0)
+            let layer_base = op.1 / l.global_layer_bytes * l.global_layer_bytes;
+            let _ = layer_base;
+        }
+        let sops: Vec<_> = plan.iter().filter(|p| p.0 < 2).collect();
+        assert_eq!(sops.len(), 39 * 2);
+        for op in &sops {
+            assert_eq!(op.3, 100 * 512);
+        }
+        // A prefix longer than the window copies only the newest `window` rows.
+        let l2 = layout(2, 8192, 64, GlimmerKvFormat::Nvfp4);
+        let p2 = l2.prefix_copy_plan(0, 1, 5000).unwrap();
+        let swa_ops: Vec<_> = p2.iter().filter(|p| p.0 < 2).collect();
+        // window=2048 rows, starting at 2952 -> 2952..4096 (1144) and 0..904 (904)
+        // but swa_cap is 4096, so 2 ranges per layer per side.
+        assert_eq!(swa_ops.len(), 39 * 2 * 2);
+        let swa_bytes: u64 = swa_ops.iter().map(|p| p.3).sum();
+        assert_eq!(swa_bytes, 39 * 2 * 2048 * 512);
+    }
+
+    #[test]
+    fn kv_format_sizes_and_env_names() {
+        let f = GlimmerKvFormat::Nvfp4;
+        assert_eq!(f.global_tok_bytes(2, 128).unwrap(), 144);
+        assert_eq!(GlimmerKvFormat::Bf16.global_tok_bytes(2, 128).unwrap(), 512);
+        assert!(GlimmerKvFormat::Nvfp4.global_tok_bytes(2, 100).is_err());
+        assert!(f.is_nvfp4());
+        assert!(!GlimmerKvFormat::Bf16.is_nvfp4());
+        assert_eq!(GLIMMER_KV_BF16_ENV, "BARBATOS_GLIMMER_KV_BF16");
+        assert_eq!(GLIMMER_KV_NVFP4_BYTES_PER_HEAD, 72);
+        assert_eq!(GLIMMER_KV_BF16_BYTES_PER_HEAD, 256);
+    }
+}

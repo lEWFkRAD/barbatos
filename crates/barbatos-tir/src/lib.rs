@@ -3,6 +3,7 @@
 
 pub mod batch;
 pub mod fsm;
+pub mod glimmer_tir;
 pub mod security;
 pub mod tier0;
 pub mod worker_client;

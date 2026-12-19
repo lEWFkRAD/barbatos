@@ -982,16 +982,24 @@ impl BasaltContainer {
             && arch_str != "qwen4_moe"
             && arch_str != "qwen4exp"
             && arch_str != "deepseek41"
+            && arch_str != "muse_glimmer"
+            && arch_str != "muse_glimmer_dflash2"
         {
             bail!(
-                "unsupported pack architecture '{arch_str}' (expected 'inkling2', 'qwen4_moe', 'qwen4exp', or 'deepseek41')"
+                "unsupported pack architecture '{arch_str}' (expected 'inkling2', 'qwen4_moe', 'qwen4exp', 'deepseek41', or 'muse_glimmer')"
             );
         }
 
-        let kv = meta
-            .get("gguf_kv")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| anyhow!("meta missing gguf_kv"))?;
+        let empty_kv = serde_json::Map::new();
+        let kv = if arch_str == "muse_glimmer" || arch_str == "muse_glimmer_dflash2" {
+            meta.get("gguf_kv")
+                .and_then(|v| v.as_object())
+                .unwrap_or(&empty_kv)
+        } else {
+            meta.get("gguf_kv")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| anyhow!("meta missing gguf_kv"))?
+        };
 
         let (
             geometry,
@@ -1001,7 +1009,78 @@ impl BasaltContainer {
             dspark_spec,
             dflash2,
             n_layers,
-        ) = if arch_str == "deepseek41" {
+        ) = if arch_str == "muse_glimmer" || arch_str == "muse_glimmer_dflash2" {
+            let g = meta
+                .get("geometry")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| anyhow!("muse_glimmer meta missing geometry object"))?;
+            let get_gu = |k: &str, def: usize| -> usize {
+                g.get(k).and_then(|v| v.as_u64()).map(|x| x as usize).unwrap_or(def)
+            };
+            let get_gf = |k: &str, def: f32| -> f32 {
+                g.get(k).and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(def)
+            };
+            let n_layers = get_gu("n_layers", 52);
+            let n_embd = get_gu("n_embd", 6656);
+            let n_vocab = get_gu("n_vocab", 202048);
+            let n_head = get_gu("n_head", 32);
+            let n_head_kv = get_gu("n_head_kv", 2);
+            let head_dim = get_gu("head_dim", 128);
+            let n_ff = get_gu("n_ff", 19968);
+            let sliding_window = get_gu("sliding_window", 2048);
+            let swa_pattern: Vec<bool> = g
+                .get("swa_pattern")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().map(|x| x.as_bool().unwrap_or(true)).collect())
+                .filter(|v: &Vec<bool>| v.len() == n_layers)
+                .unwrap_or_else(|| (0..n_layers).map(|l| (l % 4) != 3).collect());
+            let (visits, num_full_visits, num_swa_visits) =
+                LoopModelGeometry::build_visits(n_layers, n_layers, n_layers, 1, &swa_pattern);
+            let model_name = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Muse-Glimmer-1.5-30B-NVFP4")
+                .to_string();
+            let compat_geom = LoopModelGeometry {
+                arch: ModelArch::MuseGlimmer,
+                model_name,
+                n_layers,
+                n_embd,
+                n_vocab,
+                unpadded_vocab: n_vocab,
+                n_head,
+                n_head_kv,
+                head_dim,
+                sliding_window,
+                swa_pattern,
+                rel_len: 0,
+                rel_extent: 0,
+                conv_len: 0,
+                attn_res_block_size: 0,
+                qk_clip: 0.0,
+                rel_clip: 0.0,
+                log_floor: 0.0,
+                log_alpha: 0.0,
+                rms_eps: get_gf("rms_norm_eps", 1e-5),
+                n_expert: 0,
+                n_expert_used: 0,
+                n_ff_exp: n_ff,
+                expert_scale: 1.0,
+                gate_softcap: 0.0,
+                up_softcap: 0.0,
+                logit_softcap: get_gf("final_logit_softcapping", 20.0),
+                loop_start: n_layers,
+                loop_end: n_layers,
+                loop_passes: 1,
+                gate_rank: 0,
+                context_length: get_gu("context_length", 1_048_576),
+                image_token_id: Some(200092),
+                visits,
+                num_full_visits,
+                num_swa_visits,
+            };
+            (compat_geom, None, None, None, None, None, n_layers)
+        } else if arch_str == "deepseek41" {
             let engram = crate::dsv41::parse_engram(&meta, kv, &sections)?;
             let dg = crate::dsv41::parse_geometry(&meta, kv, &engram)?;
             let n_layers = dg.n_layers;
@@ -1763,79 +1842,86 @@ impl BasaltContainer {
             }
         }
 
-        // Parse experts.layout (SHA-256 verified + checked section bounds)
-        let exp_sec = sections
-            .get("experts")
-            .ok_or_else(|| anyhow!("missing 'experts' section"))?;
-        let layout_sec = sections
-            .get("experts.layout")
-            .ok_or_else(|| anyhow!("missing 'experts.layout' section"))?;
-        let layout_buf = read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
-        let layout_str = String::from_utf8(layout_buf).context("decoding experts.layout")?;
-        let n_expert_u64 = geometry.n_expert as u64;
+        // Parse experts.layout (SHA-256 verified + checked section bounds).
+        // Dense architectures (e.g. MuseGlimmer) have no routed-expert section.
         let (experts, expert_blobs): (Vec<ExpertLayerSpec>, Vec<Vec<ExpertBlobDesc>>) =
-            if let Some(dg) = &deepseek41_geometry {
-                crate::dsv41::parse_experts_layout(&meta, &layout_str, exp_sec, dg)?
+            if geometry.arch == ModelArch::MuseGlimmer {
+                (Vec::new(), Vec::new())
             } else {
-                let mut experts = vec![None; n_layers];
-                for line in layout_str.lines() {
-                    let t = line.trim();
-                    if t.is_empty() || t.starts_with('#') {
-                        continue;
+                let exp_sec = sections
+                    .get("experts")
+                    .ok_or_else(|| anyhow!("missing 'experts' section"))?;
+                let layout_sec = sections
+                    .get("experts.layout")
+                    .ok_or_else(|| anyhow!("missing 'experts.layout' section"))?;
+                let layout_buf =
+                    read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
+                let layout_str =
+                    String::from_utf8(layout_buf).context("decoding experts.layout")?;
+                let n_expert_u64 = geometry.n_expert as u64;
+                if let Some(dg) = &deepseek41_geometry {
+                    crate::dsv41::parse_experts_layout(&meta, &layout_str, exp_sec, dg)?
+                } else {
+                    let mut experts = vec![None; n_layers];
+                    for line in layout_str.lines() {
+                        let t = line.trim();
+                        if t.is_empty() || t.starts_with('#') {
+                            continue;
+                        }
+                        let parts: Vec<&str> = t.split_whitespace().collect();
+                        if parts.len() < 5 {
+                            bail!("malformed experts.layout line: '{t}'");
+                        }
+                        let layer: usize = parts[0].parse()?;
+                        let gu_type: i32 = parts[1].parse()?;
+                        let d_type: i32 = parts[2].parse()?;
+                        let section_offset: u64 = parts[3].parse()?;
+                        let blob_bytes: u64 = parts[4].parse()?;
+                        let up_type: i32 = if parts.len() >= 6 {
+                            parts[5].parse()?
+                        } else {
+                            gu_type
+                        };
+                        if layer >= n_layers {
+                            bail!("experts.layout layer {layer} out of range");
+                        }
+                        if experts[layer].is_some() {
+                            bail!("duplicate layer {layer} in experts.layout");
+                        }
+                        let layer_bytes = n_expert_u64.checked_mul(blob_bytes).ok_or_else(|| {
+                            anyhow!("experts.layout layer {layer} byte span overflow")
+                        })?;
+                        let sec_end = section_offset.checked_add(layer_bytes).ok_or_else(|| {
+                            anyhow!("experts.layout layer {layer} section end overflow")
+                        })?;
+                        if sec_end > exp_sec.bytes {
+                            bail!(
+                                "experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'experts' section size {}",
+                                exp_sec.bytes
+                            );
+                        }
+                        let file_offset =
+                            exp_sec.offset.checked_add(section_offset).ok_or_else(|| {
+                                anyhow!("experts.layout layer {layer} file_offset overflow")
+                            })?;
+                        experts[layer] = Some(ExpertLayerSpec {
+                            layer,
+                            gu_type,
+                            d_type,
+                            up_type,
+                            per_expert: false,
+                            section_offset,
+                            file_offset,
+                            blob_bytes,
+                        });
                     }
-                    let parts: Vec<&str> = t.split_whitespace().collect();
-                    if parts.len() < 5 {
-                        bail!("malformed experts.layout line: '{t}'");
-                    }
-                    let layer: usize = parts[0].parse()?;
-                    let gu_type: i32 = parts[1].parse()?;
-                    let d_type: i32 = parts[2].parse()?;
-                    let section_offset: u64 = parts[3].parse()?;
-                    let blob_bytes: u64 = parts[4].parse()?;
-                    let up_type: i32 = if parts.len() >= 6 {
-                        parts[5].parse()?
-                    } else {
-                        gu_type
-                    };
-                    if layer >= n_layers {
-                        bail!("experts.layout layer {layer} out of range");
-                    }
-                    if experts[layer].is_some() {
-                        bail!("duplicate layer {layer} in experts.layout");
-                    }
-                    let layer_bytes = n_expert_u64
-                        .checked_mul(blob_bytes)
-                        .ok_or_else(|| anyhow!("experts.layout layer {layer} byte span overflow"))?;
-                    let sec_end = section_offset
-                        .checked_add(layer_bytes)
-                        .ok_or_else(|| anyhow!("experts.layout layer {layer} section end overflow"))?;
-                    if sec_end > exp_sec.bytes {
-                        bail!(
-                            "experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'experts' section size {}",
-                            exp_sec.bytes
-                        );
-                    }
-                    let file_offset = exp_sec
-                        .offset
-                        .checked_add(section_offset)
-                        .ok_or_else(|| anyhow!("experts.layout layer {layer} file_offset overflow"))?;
-                    experts[layer] = Some(ExpertLayerSpec {
-                        layer,
-                        gu_type,
-                        d_type,
-                        up_type,
-                        per_expert: false,
-                        section_offset,
-                        file_offset,
-                        blob_bytes,
-                    });
+                    let experts: Vec<ExpertLayerSpec> = experts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
+                        .collect::<Result<_>>()?;
+                    (experts, Vec::new())
                 }
-                let experts: Vec<ExpertLayerSpec> = experts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
-                    .collect::<Result<_>>()?;
-                (experts, Vec::new())
             };
 
         let rsi_patch_tag = meta
@@ -2760,6 +2846,23 @@ impl ModelPack for BasaltContainer {
             }
             Ok(Some(read_req(name)?))
         };
+
+        if !self.sections.contains_key("tokenizer/tokenizer.json")
+            && self.sections.contains_key("tokenizer.json")
+        {
+            let tokenizer_json = read_req("tokenizer.json")?;
+            let chat_template_jinja = read_opt("chat_template.jinja")?.unwrap_or_default();
+            let tokenizer_config_json = read_opt("tokenizer_config.json")?;
+            return Ok(TokenizerAssets {
+                tokenizer_json,
+                vocab_json: String::new(),
+                merges_txt: String::new(),
+                token_type_json: None,
+                chat_template_jinja,
+                tiktoken_model: None,
+                tokenizer_config_json,
+            });
+        }
 
         let tokenizer_json = read_req("tokenizer/tokenizer.json")?;
         let vocab_json = read_req("tokenizer/vocab.json")?;
