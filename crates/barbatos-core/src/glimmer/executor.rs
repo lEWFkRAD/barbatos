@@ -40,6 +40,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream};
+use barbatos_loader::glimmer_tokenizer::GLIMMER_IMAGE_TOKEN_ID;
 use barbatos_loader::BasaltContainer;
 
 use super::dflash2::{
@@ -47,8 +48,9 @@ use super::dflash2::{
     DF2_MAX_DRAFT_K, DF2_PACK_PATH,
 };
 use super::forward::{
-    forward_batch, forward_batch_with_graph_cache, probe_last_token_hidden_and_logits,
-    ForwardBatch, GlimmerSampleMode,
+    forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision,
+    forward_batch_with_vision, probe_last_token_hidden_and_logits, ForwardBatch,
+    GlimmerSampleMode, GlimmerVisionEmbeddings, VisionSpliceRow,
 };
 pub use super::forward::GlimmerHiddenProbeSummary;
 use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
@@ -315,6 +317,58 @@ pub struct GlimmerPrefixMatch {
     pub matched_len: usize,
 }
 
+/// Build the `prompt_pos -> emb_idx` map for a vision prompt.
+///
+/// Every prompt position holding `GLIMMER_IMAGE_TOKEN_ID` (`<|patch|>`,
+/// 200092) is assigned the next vision row in token-stream order. The number
+/// of such positions must equal `n_image_rows` **exactly**; any mismatch is a
+/// hard error (matching `qwen4::vision_splice`'s contract).
+pub fn build_vision_row_map(prompt: &[i32], n_image_rows: usize) -> Result<Vec<u32>> {
+    let mut map = vec![u32::MAX; prompt.len()];
+    let mut idx = 0usize;
+    for (pos, &tok) in prompt.iter().enumerate() {
+        if tok == GLIMMER_IMAGE_TOKEN_ID as i32 {
+            if idx >= n_image_rows {
+                bail!(
+                    "vision splice: prompt has more than {n_image_rows} image token positions (extra at pos {pos})"
+                );
+            }
+            map[pos] = idx as u32;
+            idx += 1;
+        }
+    }
+    if idx != n_image_rows {
+        bail!(
+            "vision splice: {n_image_rows} vision rows supplied for {idx} image token positions (counts must match exactly)"
+        );
+    }
+    Ok(map)
+}
+
+/// Validate a prompt/embeddings pair without touching GPU state.
+/// `None` embeddings with any image token in the prompt is a hard error
+/// (a stray placeholder would otherwise be embedded as a text token).
+pub fn validate_vision_prompt(
+    prompt: &[i32],
+    vision: Option<&GlimmerVisionEmbeddings>,
+) -> Result<Vec<u32>> {
+    match vision {
+        Some(v) => build_vision_row_map(prompt, v.row_count()),
+        None => {
+            let n = prompt
+                .iter()
+                .filter(|&&t| t == GLIMMER_IMAGE_TOKEN_ID as i32)
+                .count();
+            if n > 0 {
+                bail!(
+                    "vision splice: prompt contains {n} image token positions but no vision embeddings were supplied"
+                );
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Slot state
 // ---------------------------------------------------------------------------
@@ -351,6 +405,10 @@ pub struct GlimmerSlotRuntime {
     pub stop_reason: Option<GlimmerStopReason>,
     /// `prefix_hash(&prompt)`.
     pub prefix_hash: u64,
+    /// Optional vision-tower rows for this prompt's `<|patch|>` positions.
+    pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
+    /// Precomputed `prompt_pos -> emb_idx` map (`u32::MAX` = text position).
+    pub vision_row_map: Vec<u32>,
 }
 
 impl GlimmerSlotRuntime {
@@ -367,6 +425,8 @@ impl GlimmerSlotRuntime {
             sampling: GlimmerSamplingParams::greedy(),
             stop_reason: None,
             prefix_hash: 0,
+            vision_embeddings: None,
+            vision_row_map: Vec::new(),
         }
     }
 
@@ -381,6 +441,18 @@ impl GlimmerSlotRuntime {
         self.sampling = GlimmerSamplingParams::greedy();
         self.stop_reason = None;
         self.prefix_hash = 0;
+        self.vision_embeddings = None;
+        self.vision_row_map.clear();
+    }
+
+    /// Vision embedding row index for prompt position `pos`, if any.
+    #[inline]
+    pub fn vision_row_for_prompt_pos(&self, pos: usize) -> Option<usize> {
+        self.vision_row_map
+            .get(pos)
+            .copied()
+            .filter(|&i| i != u32::MAX)
+            .map(|i| i as usize)
     }
 
     #[inline]
@@ -1042,6 +1114,21 @@ impl GlimmerSlotPool {
         max_new_tokens: usize,
         start_pos: usize,
     ) -> Result<()> {
+        self.admit_at_with_vision(slot, prompt, sampling, max_new_tokens, start_pos, None)
+    }
+
+    /// Admit a session with optional vision embeddings. Vision prompts must
+    /// start at position 0 (prefix KV reuse is disabled for them because
+    /// different images share identical 200092 token ids).
+    pub fn admit_at_with_vision(
+        &mut self,
+        slot: usize,
+        prompt: &[i32],
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+        start_pos: usize,
+        vision: Option<GlimmerVisionEmbeddings>,
+    ) -> Result<()> {
         if slot >= self.max_slots {
             bail!("GlimmerSlotPool: slot {slot} out of range {}", self.max_slots);
         }
@@ -1064,6 +1151,12 @@ impl GlimmerSlotPool {
         if max_new_tokens == 0 {
             bail!("GlimmerSlotPool: max_new_tokens must be > 0");
         }
+        if vision.is_some() && start_pos != 0 {
+            bail!(
+                "GlimmerSlotPool: vision prompt cannot reuse a prefix (start_pos={start_pos} != 0)"
+            );
+        }
+        let vision_row_map = validate_vision_prompt(prompt, vision.as_ref())?;
         let s = &mut self.slots[slot];
         if matches!(s.state, GlimmerSlotState::Prefill | GlimmerSlotState::Decode) {
             bail!("GlimmerSlotPool: slot {slot} is already active");
@@ -1077,6 +1170,8 @@ impl GlimmerSlotPool {
         s.sampling = sampling;
         s.max_new_tokens = max_new_tokens;
         s.prefix_hash = prefix_hash(prompt);
+        s.vision_embeddings = vision;
+        s.vision_row_map = vision_row_map;
         Ok(())
     }
 
@@ -1131,6 +1226,11 @@ impl GlimmerSlotPool {
                 s.state,
                 GlimmerSlotState::Decode | GlimmerSlotState::Finished
             ) {
+                continue;
+            }
+            // Vision prompts carry image-specific KV rows under identical
+            // 200092 token ids, so they can never seed a text/vision prefix.
+            if s.vision_embeddings.is_some() {
                 continue;
             }
             if s.prefix_hash == 0 && s.prompt.is_empty() {
@@ -1487,6 +1587,34 @@ impl GlimmerExecutor {
         sampling: GlimmerSamplingParams,
         max_new_tokens: usize,
     ) -> Result<usize> {
+        self.admit_with_vision(prompt, sampling, max_new_tokens, None)
+    }
+
+    /// Admit a session with optional vision embeddings for the prompt's
+    /// `<|patch|>` (200092) positions.
+    ///
+    /// Vision rows are validated exactly against the token stream on admit
+    /// (hard error on any mismatch), and prefix KV reuse is disabled for the
+    /// slot because different images share identical 200092 token ids.
+    pub fn admit_with_vision(
+        &mut self,
+        prompt: &[i32],
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+        vision: Option<GlimmerVisionEmbeddings>,
+    ) -> Result<usize> {
+        let has_vision = vision.is_some();
+        if let Some(v) = vision.as_ref() {
+            let n_embd = self.weights.geometry.n_embd;
+            if v.hidden != n_embd {
+                bail!(
+                    "glimmer vision: vision row width {} != LM embedding width {n_embd}",
+                    v.hidden
+                );
+            }
+        }
+        // Validate the prompt/embeddings pairing before touching any slot/KV.
+        validate_vision_prompt(prompt, vision.as_ref())?;
         let ring_slots = self
             .dflash2
             .as_ref()
@@ -1521,10 +1649,12 @@ impl GlimmerExecutor {
         // ring from target KV, so prefix reuse is disabled there. When the
         // active batch is already above the speculative cap (or no drafter is
         // loaded) speculation is disabled for the slot, so prefix reuse is
-        // safe and stays enabled.
+        // safe and stays enabled. Vision turns always disable prefix reuse:
+        // distinct images share identical 200092 token ids.
         let df2_blocks_prefix = self.dflash2.is_some()
             && self.pool.stats().active <= self.dflash2_max_b;
-        if !df2_blocks_prefix
+        if !has_vision
+            && !df2_blocks_prefix
             && self.config.reuse_prefix
             && prompt.len() > GLIMMER_MIN_PREFIX_REUSE + 1
         {
@@ -1540,8 +1670,14 @@ impl GlimmerExecutor {
                 start_pos = m.matched_len;
             }
         }
-        self.pool
-            .admit_at(slot, prompt, sampling, max_new_tokens, start_pos)?;
+        self.pool.admit_at_with_vision(
+            slot,
+            prompt,
+            sampling,
+            max_new_tokens,
+            start_pos,
+            vision,
+        )?;
         let in_ring = self
             .dflash2
             .as_ref()
@@ -1737,6 +1873,29 @@ impl GlimmerExecutor {
                 Some(&sample_rows)
             },
         };
+        // ---- Prefill vision rows (prefill only; decode never has any) ----
+        let mut vision_refs: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, r) in batch.rows.iter().enumerate() {
+            let slot = &self.pool.slots[r.slot];
+            if slot.state == GlimmerSlotState::Prefill {
+                if let Some(emb_idx) = slot.vision_row_for_prompt_pos(r.pos as usize) {
+                    vision_refs.push((i, r.slot, emb_idx));
+                }
+            }
+        }
+        let vision_rows: Vec<VisionSpliceRow<'_>> = vision_refs
+            .iter()
+            .map(|&(batch_row, slot, emb_idx)| VisionSpliceRow {
+                batch_row,
+                embedding: self.pool.slots[slot]
+                    .vision_embeddings
+                    .as_ref()
+                    .expect("vision_row_map requires vision_embeddings")
+                    .row(emb_idx),
+            })
+            .collect();
+        let has_vision_rows = !vision_rows.is_empty();
+
         // Temporarily hide `tap_out` for suppressed steps: forward.rs's only
         // tap switch is `scratch.tap_out.is_some()`, so this is exactly
         // `capture_taps = false` without touching forward.rs.
@@ -1745,22 +1904,36 @@ impl GlimmerExecutor {
         } else {
             None
         };
-        let fwd_result = if self.config.cuda_graphs {
-            forward_batch_with_graph_cache(
+        let fwd_result = if has_vision_rows {
+            // Vision rows only appear during prefill; bypass CUDA graph
+            // capture/replay and run the eager splice path.
+            forward_batch_with_vision(
                 &self.weights,
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
+                &vision_rows,
+                mode,
+                &self.stream,
+            )
+        } else if self.config.cuda_graphs {
+            forward_batch_with_graph_cache_vision(
+                &self.weights,
+                &self.kv_pool,
+                &mut self.scratch,
+                &fwd_batch,
+                &vision_rows,
                 mode,
                 &mut self.graph_cache,
                 &self.stream,
             )
         } else {
-            forward_batch(
+            forward_batch_with_vision(
                 &self.weights,
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
+                &vision_rows,
                 mode,
                 &self.stream,
             )
@@ -3335,5 +3508,111 @@ mod tests {
         assert!(out[0].finished);
         assert_eq!(out[0].stop_reason, Some(GlimmerStopReason::MaxTokens));
         assert!(plan_step_batch(&slots, 64, 64, 4096).is_empty());
+    }
+
+    #[test]
+    fn vision_row_map_spans_multi_chunk_prefill_exactly() {
+        let img = GLIMMER_IMAGE_TOKEN_ID as i32;
+        let img_positions = [3usize, 4, 2047, 2048, 2099];
+        let mut prompt = vec![7i32; 2100];
+        for &p in &img_positions {
+            prompt[p] = img;
+        }
+        let map = build_vision_row_map(&prompt, img_positions.len()).unwrap();
+        for (k, &p) in img_positions.iter().enumerate() {
+            assert_eq!(map[p], k as u32, "pos {p}");
+        }
+        assert!(map.iter().enumerate().all(|(p, &m)| {
+            m == u32::MAX || img_positions.contains(&p)
+        }));
+
+        // Multi-chunk prefill with prefill_chunk = 2048: the first chunk sees
+        // image rows 0..3 at their exact batch rows, the second chunk rows 3..5.
+        let mut slots = vec![admitted(0, &prompt, 4)];
+        slots[0].vision_row_map = map;
+        let b1 = plan_step_batch(&slots, 2048, 2048, 4096);
+        assert_eq!(b1.len(), 2048);
+        let chunk1: Vec<(usize, usize)> = b1
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                slots[r.slot]
+                    .vision_row_for_prompt_pos(r.pos as usize)
+                    .map(|e| (i, e))
+            })
+            .collect();
+        assert_eq!(chunk1, vec![(3, 0), (4, 1), (2047, 2)]);
+        let cfg = stop_cfg();
+        // Intermediate chunk: no sampled row.
+        commit_step(&mut slots, &b1, &[], &cfg, 4096).unwrap();
+        assert_eq!(slots[0].prompt_cursor, 2048);
+        let b2 = plan_step_batch(&slots, 2048, 2048, 4096);
+        assert_eq!(b2.len(), 52);
+        assert_eq!(b2.n_sample(), 1);
+        let chunk2: Vec<(usize, usize)> = b2
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                slots[r.slot]
+                    .vision_row_for_prompt_pos(r.pos as usize)
+                    .map(|e| (i, e))
+            })
+            .collect();
+        // Positions 2048 and 2099 map to emb rows 3 and 4 (relative to chunk
+        // start 2048 they are at batch rows 0 and 51).
+        assert_eq!(chunk2, vec![(0, 3), (51, 4)]);
+    }
+
+    #[test]
+    fn vision_count_mismatches_and_stray_image_tokens_are_hard_errors() {
+        let img = GLIMMER_IMAGE_TOKEN_ID as i32;
+        let prompt = [1i32, img, 2, img, 3]; // 2 image positions
+        assert!(build_vision_row_map(&prompt, 2).is_ok());
+        assert!(build_vision_row_map(&prompt, 1).is_err());
+        assert!(build_vision_row_map(&prompt, 3).is_err());
+        // Vision rows with no image tokens.
+        let emb = GlimmerVisionEmbeddings::new(vec![0.0f32; 4], 4).unwrap();
+        assert!(validate_vision_prompt(&[1, 2, 3], Some(&emb)).is_err());
+        // Stray image token without vision embeddings.
+        assert!(validate_vision_prompt(&prompt, None).is_err());
+        // Text-only prompt + no vision is a no-op.
+        assert_eq!(validate_vision_prompt(&[1, 2, 3], None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn vision_admit_disables_prefix_reuse_and_vision_donors_are_skipped() {
+        let img = GLIMMER_IMAGE_TOKEN_ID as i32;
+        let mut prompt = vec![5i32; 64];
+        prompt[10] = img;
+        let emb = GlimmerVisionEmbeddings::new(vec![0.25f32; 4], 4).unwrap();
+        let mut pool = GlimmerSlotPool::new(4, 4096);
+        pool.admit_at_with_vision(0, &prompt, GlimmerSamplingParams::greedy(), 8, 0, Some(emb))
+            .unwrap();
+        assert_eq!(pool.slots[0].vision_row_map[10], 0);
+        assert!(pool.slots[0].vision_row_for_prompt_pos(10).is_some());
+        assert!(pool.slots[0].vision_row_for_prompt_pos(11).is_none());
+        // Vision prompts must start at position 0 (no prefix copy).
+        let emb2 = GlimmerVisionEmbeddings::new(vec![0.5f32; 4], 4).unwrap();
+        assert!(pool
+            .admit_at_with_vision(
+                1,
+                &prompt,
+                GlimmerSamplingParams::greedy(),
+                8,
+                4,
+                Some(emb2),
+            )
+            .is_err());
+        // A vision slot can never seed a prefix match (identical 200092 ids).
+        pool.slots[0].state = GlimmerSlotState::Finished;
+        pool.slots[0].pos = prompt.len() as i32;
+        pool.slots[0].prompt_cursor = prompt.len();
+        assert!(pool.find_prefix_match(&prompt, Some(2), 16).is_none());
+        // Reset clears the vision state.
+        pool.release(0);
+        assert!(pool.slots[0].vision_embeddings.is_none());
+        assert!(pool.slots[0].vision_row_map.is_empty());
     }
 }
