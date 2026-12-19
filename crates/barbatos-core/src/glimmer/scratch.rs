@@ -663,7 +663,7 @@ impl GlimmerScratch {
         let penalty_counts_bytes = sample_rows * std::mem::size_of::<i32>();
         let penalty_table_bytes = sample_rows * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
         let mut penalty_counts_dev = alloc_dev(penalty_counts_bytes as u64, "penalty_counts_dev")?;
-        let mut penalty_counts_pinned = PinnedBuf::alloc(penalty_counts_bytes)
+        let penalty_counts_pinned = PinnedBuf::alloc(penalty_counts_bytes)
             .context("allocating glimmer penalty_counts_pinned")?;
         let zero_counts = vec![0i32; sample_rows];
         upload_i32_async(&mut penalty_counts_dev, &zero_counts, stream)?;
