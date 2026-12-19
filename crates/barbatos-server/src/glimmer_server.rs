@@ -26,10 +26,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
+use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
-    GlimmerSamplingParams as CoreSamplingParams, GlimmerSlotState, GlimmerStopReason,
+    GlimmerSamplingParams as CoreSamplingParams, GlimmerStopReason,
 };
 use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::glimmer_tokenizer::{
@@ -794,6 +795,7 @@ pub enum GlimmerEngineEvent {
         completion_tokens: usize,
         decode_tps: f64,
         session_id: usize,
+        generated_tokens: Vec<i32>,
     },
     Error(String),
 }
@@ -1067,7 +1069,7 @@ async fn run_tir_batch(
     decisions: Vec<TirDispatchDecision>,
     tir: &GlimmerTirRuntime,
     fsm: &mut TirSessionFsm,
-) -> Vec<PassOutcome> {
+) -> (Vec<PassOutcome>, String) {
     let batch_id = fsm.next_batch_id();
     let per_call_timeout = fsm.per_call_timeout();
     let tokens_burned = estimate_tir_tokens(&decisions);
@@ -1079,10 +1081,11 @@ async fn run_tir_batch(
         per_call_timeout,
     )
     .await;
+    let telemetry_block = exec.telemetry_block.clone();
     let outcomes = exec.pass_outcomes();
     let _ = fsm.record_pass(&outcomes, tokens_burned);
     fsm.record_batch_journal(exec.journal_entry.clone());
-    outcomes
+    (outcomes, telemetry_block)
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,6 +1292,56 @@ pub fn tools_for_render(req: &GlimmerChatRequest, choice: &GlimmerToolChoice) ->
         GlimmerToolChoice::None => Vec::new(),
         _ => req.tools.clone().unwrap_or_default(),
     }
+}
+
+/// Tool definitions rendered into the Glimmer prompt, merging native Tier-0/Tier-1
+/// kernel tool schemas when `tir` is active in a kernel-enabled mode (`kernel`,
+/// `both`, `kernel_merge`). Never duplicates or shadows client-declared tools, and
+/// skips `fork_think` until Glimmer implements sibling-lane KV forking.
+pub fn tools_for_render_with_tir(
+    req: &GlimmerChatRequest,
+    choice: &GlimmerToolChoice,
+    tir: Option<&GlimmerTirRuntime>,
+) -> Vec<Value> {
+    let mut out = tools_for_render(req, choice);
+    if matches!(choice, GlimmerToolChoice::None) {
+        return out;
+    }
+    let Some(tir) = tir.filter(|t| t.enabled && t.mode.kernel_enabled()) else {
+        return out;
+    };
+    let mut seen: HashSet<String> = out
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| t.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    for (name, schema) in qwen4_tier0_tool_schemas() {
+        if seen.contains(*name) {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(schema) {
+            seen.insert((*name).to_string());
+            out.push(val);
+        }
+    }
+    if tir.tier1_authorized {
+        for (name, _is_mutating, schema) in qwen4_tier1_kernel_tool_schemas() {
+            if *name == "fork_think" || seen.contains(*name) {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(schema) {
+                seen.insert((*name).to_string());
+                out.push(val);
+            }
+        }
+    }
+    out
 }
 
 fn validate_messages(messages: &[Value]) -> Result<()> {
@@ -1807,11 +1860,21 @@ pub fn translate_chat_request_with_image_counts(
     max_ctx: usize,
     image_counts: &[usize],
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
+    translate_chat_request_with_image_counts_and_tir(req, tokenizer, max_ctx, image_counts, None)
+}
+
+pub fn translate_chat_request_with_image_counts_and_tir(
+    req: &GlimmerChatRequest,
+    tokenizer: &GlimmerTokenizer,
+    max_ctx: usize,
+    image_counts: &[usize],
+    tir: Option<&GlimmerTirRuntime>,
+) -> Result<(GlimmerEngineRequest, String, bool)> {
     validate_messages(&req.messages)?;
     let tool_choice = normalize_tool_choice(req.tool_choice.as_ref())?;
     let (mut opts, effort, thinking) = build_template_options(req);
 
-    let render_tools = tools_for_render(req, &tool_choice);
+    let render_tools = tools_for_render_with_tir(req, &tool_choice, tir);
     opts.tools = if render_tools.is_empty() {
         None
     } else {
@@ -2445,7 +2508,9 @@ fn resolve_glimmer_request_auth(
         )
     };
     if let Some(mode) = header_mode {
-        tir_mode = mode;
+        if tier1_authorized || !state.security_gate.is_configured() || mode == TirMode::Off {
+            tir_mode = mode;
+        }
     }
     GlimmerRequestAuth {
         tier1_authorized,
@@ -2945,11 +3010,12 @@ async fn handle_chat_completions(
         vision_embeddings = Some(emb);
     }
 
-    let (mut engine_req, effort, _thinking) = match translate_chat_request_with_image_counts(
+    let (mut engine_req, effort, _thinking) = match translate_chat_request_with_image_counts_and_tir(
         &req,
         state.engine.tokenizer(),
         state.engine.max_ctx(),
         &image_counts,
+        Some(&request_tir),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -3038,8 +3104,9 @@ async fn handle_chat_completions(
                         completion_tokens: ct,
                         decode_tps: tps,
                         session_id: sid,
+                        generated_tokens: gen_toks,
                     } => {
-                        done = Some((fr, pt, cached, ct, tps, sid));
+                        done = Some((fr, pt, cached, ct, tps, sid, gen_toks));
                         break;
                     }
                     GlimmerEngineEvent::Error(err) => {
@@ -3053,11 +3120,17 @@ async fn handle_chat_completions(
                     }
                 }
             }
-            let (fr, pt, cached_toks, ct, tps, sid) = match done {
+            let (fr, pt, cached_toks, ct, tps, sid, gen_toks) = match done {
                 Some(v) => v,
-                None if stopped_on_sequence => {
-                    ("stop".to_string(), 0usize, 0usize, raw.chars().count(), 0.0, 0usize)
-                }
+                None if stopped_on_sequence => (
+                    "stop".to_string(),
+                    0usize,
+                    0usize,
+                    raw.chars().count(),
+                    0.0,
+                    0usize,
+                    Vec::new(),
+                ),
                 None => {
                     return openai_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -3088,7 +3161,8 @@ async fn handle_chat_completions(
                         .flat_map(|c| f.decide_many(c))
                         .collect();
                     if !decisions.is_empty() && decisions.iter().all(is_intercepted) {
-                        let outcomes = run_tir_batch(decisions, &request_tir, f).await;
+                        let (outcomes, telemetry_block) =
+                            run_tir_batch(decisions, &request_tir, f).await;
                         let injection = build_glimmer_tool_injection(&outcomes);
                         let extra: Vec<i32> = state
                             .engine
@@ -3097,11 +3171,30 @@ async fn handle_chat_completions(
                             .into_iter()
                             .map(|t| t as i32)
                             .collect();
-                        match state.engine.submit_continuation(engine_req.clone(), extra) {
+                        let mut cont_req = engine_req.clone();
+                        cont_req.prompt_tokens.extend_from_slice(&gen_toks);
+                        cont_req.pre_opened_recipient = None;
+                        let next_len = cont_req.prompt_tokens.len() + extra.len();
+                        let cont_res = if next_len < state.engine.max_ctx() {
+                            cont_req.max_tokens = cont_req
+                                .max_tokens
+                                .min(state.engine.max_ctx().saturating_sub(next_len).max(1));
+                            state
+                                .engine
+                                .submit_continuation(cont_req.clone(), extra.clone())
+                        } else {
+                            Err(anyhow!("TIR continuation exceeds max_ctx"))
+                        };
+                        match cont_res {
                             Ok(next_rx) => {
+                                cont_req.prompt_tokens.extend_from_slice(&extra);
+                                engine_req = cont_req;
                                 intercepted_calls += outcomes.len() as u64;
                                 hops += 1;
                                 all_reasoning.push_str(&segment.reasoning);
+                                if !telemetry_block.is_empty() {
+                                    all_reasoning.push_str(&telemetry_block);
+                                }
                                 all_content.push_str(&segment.content);
                                 rx = next_rx;
                                 continue;
@@ -3195,6 +3288,9 @@ async fn handle_chat_completions(
         let mut hops = 0usize;
         let mut intercepted_calls = 0u64;
         let mut tir = GlimmerTirDetector::new();
+        if let Some(rcpt) = engine_req.pre_opened_recipient.as_deref() {
+            let _ = tir.feed(&format!(" to={rcpt}<|message|>"));
+        }
         let _ = &req_for_tir; // tools already folded into `fsm` via `build_tir_fsm`
 
         'turns: loop {
@@ -3243,6 +3339,7 @@ async fn handle_chat_completions(
                         completion_tokens,
                         decode_tps,
                         session_id,
+                        generated_tokens,
                     } => {
                         let mut plain: Vec<String> = Vec::new();
                         let mut tools: Vec<String> = Vec::new();
@@ -3281,7 +3378,8 @@ async fn handle_chat_completions(
                                         tir_calls.iter().flat_map(|c| f.decide_many(c)).collect();
                                     if !decisions.is_empty() && decisions.iter().all(is_intercepted)
                                     {
-                                        let outcomes = run_tir_batch(decisions, &tir_cfg, f).await;
+                                        let (outcomes, telemetry_block) =
+                                            run_tir_batch(decisions, &tir_cfg, f).await;
                                         let injection = build_glimmer_tool_injection(&outcomes);
                                         let extra: Vec<i32> = engine
                                             .tokenizer()
@@ -3289,9 +3387,44 @@ async fn handle_chat_completions(
                                             .into_iter()
                                             .map(|t| t as i32)
                                             .collect();
-                                        if let Ok(next_rx) =
-                                            engine.submit_continuation(engine_req.clone(), extra)
-                                        {
+                                        let mut cont_req = engine_req.clone();
+                                        cont_req.prompt_tokens.extend_from_slice(&generated_tokens);
+                                        cont_req.pre_opened_recipient = None;
+                                        let next_len = cont_req.prompt_tokens.len() + extra.len();
+                                        let cont_res = if next_len < engine.max_ctx() {
+                                            cont_req.max_tokens = cont_req
+                                                .max_tokens
+                                                .min(engine.max_ctx().saturating_sub(next_len).max(1));
+                                            engine.submit_continuation(cont_req.clone(), extra.clone())
+                                        } else {
+                                            Err(anyhow!("TIR continuation exceeds max_ctx"))
+                                        };
+                                        if let Ok(next_rx) = cont_res {
+                                            cont_req.prompt_tokens.extend_from_slice(&extra);
+                                            engine_req = cont_req;
+                                            if !telemetry_block.is_empty() {
+                                                let mut obj = serde_json::Map::new();
+                                                if !emitted_role {
+                                                    obj.insert("role".to_string(), json!("assistant"));
+                                                    emitted_role = true;
+                                                }
+                                                obj.insert(
+                                                    "reasoning_content".to_string(),
+                                                    json!(telemetry_block),
+                                                );
+                                                if sse_tx
+                                                    .send(sse_chunk_json(
+                                                        &req_id,
+                                                        created,
+                                                        &model,
+                                                        Value::Object(obj),
+                                                        None,
+                                                    ))
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
                                             intercepted_calls += outcomes.len() as u64;
                                             hops += 1;
                                             tir_calls.clear();
@@ -3729,16 +3862,10 @@ fn admit_live_job(
 ) {
     let mut prompt = job.req.prompt_tokens.clone();
     if let Some(extra) = job.extra_tokens.as_ref() {
-        // Continuation: splice the exact generated tokens of the finished turn (still held
-        // in its `Finished` slot) between the raw prompt and the injected tool output.
-        let generated: Vec<i32> = exec
-            .pool
-            .slots
-            .iter()
-            .find(|s| s.state == GlimmerSlotState::Finished && s.prompt == job.req.prompt_tokens)
-            .map(|s| s.generated.clone())
-            .unwrap_or_default();
-        prompt.extend(generated);
+        // Continuation: `job.req.prompt_tokens` already carries every accumulated prompt +
+        // generated token up through the just-finished hop, so appending `extra` stays exact
+        // across multi-hop TIR (even if a prior Finished slot was recycled) while hitting
+        // zero-copy KV prefix reuse on the still-resident Finished slot.
         prompt.extend(extra.iter().copied());
     }
     let sampling = CoreSamplingParams {
@@ -3887,13 +4014,15 @@ fn run_live_glimmer_worker(
                 counters
                     .last_decode_tps_bits
                     .store(decode_tps.to_bits(), Ordering::Relaxed);
+                let completion_tokens = turn.generated.len();
                 let _ = turn.tx.send(GlimmerEngineEvent::Done {
                     finish_reason: glimmer_finish_reason(o.stop_reason),
                     prompt_tokens: turn.prompt_tokens,
                     cached_tokens: turn.cached_tokens,
-                    completion_tokens: turn.generated.len(),
+                    completion_tokens,
                     decode_tps,
                     session_id: o.slot,
+                    generated_tokens: turn.generated,
                 });
                 // Deliberately keep the slot `Finished`: its KV feeds TIR continuation and
                 // prefix reuse on the next turn. `free_slot()` recycles it when full.
@@ -4335,6 +4464,12 @@ mod tests {
             req: GlimmerEngineRequest,
         ) -> Result<mpsc::UnboundedReceiver<GlimmerEngineEvent>> {
             let text = self.scripted_text();
+            let generated_tokens: Vec<i32> = self
+                .tokenizer
+                .encode(&text, true)
+                .into_iter()
+                .map(|t| t as i32)
+                .collect();
             let prompt_len = req.prompt_tokens.len();
             let max_tokens = req.max_tokens;
             self.seen_requests.lock().unwrap().push(req.clone());
@@ -4359,6 +4494,7 @@ mod tests {
                     completion_tokens: chars.len(),
                     decode_tps: 88.0,
                     session_id: 0,
+                    generated_tokens,
                 });
             });
             Ok(rx)
@@ -5457,6 +5593,227 @@ mod tests {
         assert_eq!(content, "four");
         assert_eq!(usage_tir_hops, Some(1));
         assert!(payload.contains("data: [DONE]"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tir_emits_telemetry_markers_in_stream_and_non_stream() {
+        let first = atem_tool_turn(
+            "calc",
+            "<atem:parameter name=\"code\">6*7</atem:parameter>\n",
+        );
+        let second = "<|start|>assistant to=user<|message|>42<|eot|>".to_string();
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+
+        // Streaming SSE emits `[calc]` / `[tir:...]` telemetry in reasoning_content.
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![first.clone(), second.clone()],
+            tok.clone(),
+        ));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            tir_runtime(TirMode::KernelMerge, true),
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({
+            "messages": [{ "role": "user", "content": "what is 6*7?" }],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })
+        .to_string();
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let mut reasoning = String::new();
+        for c in parse_sse_payloads(&payload) {
+            if let Some(choices) = c["choices"].as_array() {
+                if let Some(s) = choices
+                    .first()
+                    .and_then(|ch| ch["delta"]["reasoning_content"].as_str())
+                {
+                    reasoning.push_str(s);
+                }
+            }
+        }
+        assert!(
+            reasoning.contains("=>") && reasoning.contains("42") && reasoning.contains("ms)"),
+            "expected TIR telemetry line in SSE reasoning_content, got: {reasoning:?}"
+        );
+        srv.abort();
+
+        // Non-streaming also records TIR telemetry in reasoning_content.
+        let engine2 = Arc::new(MockGlimmerEngine::new(vec![first, second], tok));
+        let app2 = build_glimmer_router_with_gate(
+            Arc::clone(&engine2) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            tir_runtime(TirMode::KernelMerge, true),
+        );
+        let (addr2, srv2) = spawn_server(app2);
+        let body2 = json!({
+            "messages": [{ "role": "user", "content": "what is 6*7?" }]
+        })
+        .to_string();
+        let raw2 = http_post_raw(addr2, "/v1/chat/completions", &body2).await;
+        let (status2, payload2) = strip_http_headers_and_unchunk(&raw2);
+        assert_eq!(status2, 200, "{payload2}");
+        let v2: Value = serde_json::from_str(&payload2).unwrap();
+        let rc2 = v2["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            rc2.contains("=>") && rc2.contains("42") && rc2.contains("ms)"),
+            "expected TIR telemetry line in non-stream reasoning_content, got: {rc2:?}"
+        );
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn tir_multi_hop_accumulates_prior_hop_tokens() {
+        let hop1 = atem_tool_turn(
+            "calc",
+            "<atem:parameter name=\"code\">10+5</atem:parameter>\n",
+        );
+        let hop2 = atem_tool_turn(
+            "calc",
+            "<atem:parameter name=\"code\">15*2</atem:parameter>\n",
+        );
+        let final_turn = "<|start|>assistant to=user<|message|>30<|eot|>".to_string();
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![hop1, hop2, final_turn],
+            tok.clone(),
+        ));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            tir_runtime(TirMode::KernelMerge, true),
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({
+            "messages": [{ "role": "user", "content": "10+5 then *2" }],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })
+        .to_string();
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let seen = engine.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 3, "expected initial turn + 2 TIR continuations");
+        assert!(
+            seen[1].prompt_tokens.len() > seen[0].prompt_tokens.len(),
+            "hop 1 continuation must include hop 0 generated tokens"
+        );
+        assert!(
+            seen[2].prompt_tokens.len() > seen[1].prompt_tokens.len(),
+            "hop 2 continuation must accumulate hop 1 injection + generated tokens"
+        );
+        let hop2_text = tok.decode(
+            &seen[2]
+                .prompt_tokens
+                .iter()
+                .map(|&t| t as u32)
+                .collect::<Vec<_>>(),
+            false,
+        );
+        assert!(
+            hop2_text.contains("<tool_output name=\"calc\">") && hop2_text.contains("15"),
+            "hop 2 prompt lost hop 1 tool output: {hop2_text:?}"
+        );
+        drop(seen);
+        srv.abort();
+    }
+
+    #[test]
+    fn tir_kernel_mode_injects_native_tool_schemas_without_duplicating_client_tools() {
+        let req: GlimmerChatRequest = serde_json::from_value(json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } },
+                { "type": "function", "function": { "name": "python_calc", "parameters": { "type": "object" } } }
+            ]
+        }))
+        .unwrap();
+        let extract_names = |tools: &[Value]| -> Vec<String> {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(ToString::to_string))
+                .collect()
+        };
+
+        // KernelMerge + Tier-1 authorized injects Tier-0 + Tier-1 kernel tools (excluding fork_think)
+        // and does not duplicate client-declared `python_calc`.
+        let tir_km = tir_runtime(TirMode::KernelMerge, true);
+        let names = extract_names(&tools_for_render_with_tir(
+            &req,
+            &GlimmerToolChoice::Auto,
+            Some(&tir_km),
+        ));
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(names.contains(&"fs_inspect".to_string()));
+        assert!(names.contains(&"kb_recall".to_string()));
+        assert!(names.contains(&"sys_probe".to_string()));
+        assert!(names.contains(&"sandbox_shell".to_string()));
+        assert!(!names.contains(&"fork_think".to_string()));
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == "python_calc").count(),
+            1,
+            "client-declared python_calc must not be duplicated"
+        );
+
+        // tool_choice: none keeps tools empty even when TIR kernel mode is enabled.
+        assert!(tools_for_render_with_tir(&req, &GlimmerToolChoice::None, Some(&tir_km)).is_empty());
+
+        // Intercept-only mode does not inject kernel schemas.
+        let tir_ic = tir_runtime(TirMode::Intercept, true);
+        let ic_names = extract_names(&tools_for_render_with_tir(
+            &req,
+            &GlimmerToolChoice::Auto,
+            Some(&tir_ic),
+        ));
+        assert_eq!(ic_names, vec!["read_file".to_string(), "python_calc".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_x_basalt_tir_header_cannot_bypass_security_gate() {
+        let turn = atem_tool_turn(
+            "calc",
+            "<atem:parameter name=\"code\">1+1</atem:parameter>\n",
+        );
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![turn], tok));
+        let gate = Arc::new(TirSecurityGate::from_token("super-secret-kernel-token".to_string()));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            gate,
+            tir_runtime(TirMode::Both, true),
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({
+            "messages": [{ "role": "user", "content": "what is 1+1?" }]
+        })
+        .to_string();
+        let raw = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &body,
+            &[("X-Basalt-TIR", "kernel_merge")],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        // Without a valid X-Basalt-Kernel-Token, X-Basalt-TIR must not re-enable TIR.
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 0);
+        assert!(engine.seen_continuations.lock().unwrap().is_empty());
         srv.abort();
     }
 
