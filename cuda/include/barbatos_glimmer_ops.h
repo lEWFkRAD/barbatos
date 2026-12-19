@@ -379,6 +379,34 @@ int32_t barbatos_glimmer_softcap_and_sample_bf16(
     void* stream
 );
 
+// Apply per-row sparse presence/frequency penalties in post-softcap logit space
+// directly onto `[rows, n_vocab]` logits (`_bf16` before softcap_and_sample_bf16,
+// `_f32` after logits_softcap_f32 with mult=1, softcap=0). Graph-capturable:
+// rows with counts[r] <= 0 return immediately.
+int32_t barbatos_glimmer_apply_penalties_bf16(
+    void* logits_bf16,
+    const int32_t* counts,
+    const int32_t* token_ids,
+    const float* penalties,
+    int32_t rows,
+    int32_t n_vocab,
+    int32_t max_per_row,
+    float output_multiplier,
+    float softcap,
+    void* stream
+);
+
+int32_t barbatos_glimmer_apply_penalties_f32(
+    float* logits_f32,
+    const int32_t* counts,
+    const int32_t* token_ids,
+    const float* penalties,
+    int32_t rows,
+    int32_t n_vocab,
+    int32_t max_per_row,
+    void* stream
+);
+
 // ---- 7. Greedy argmax ---------------------------------------------------------------------
 
 // out_ids[row] = argmax_j logits[row, j] (ties resolved to the smallest index).

@@ -747,6 +747,8 @@ pub struct GlimmerSamplingParams {
     pub top_p: f32,
     pub top_k: i32,
     pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: u64,
 }
 
@@ -754,9 +756,11 @@ impl Default for GlimmerSamplingParams {
     fn default() -> Self {
         Self {
             temperature: 1.0,
-            top_p: 1.0,
-            top_k: 0,
+            top_p: 0.95,
+            top_k: 64,
             min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 0,
         }
     }
@@ -1108,6 +1112,10 @@ pub struct GlimmerChatRequest {
     pub top_k: Option<i32>,
     #[serde(default)]
     pub min_p: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
@@ -1896,12 +1904,74 @@ pub fn translate_chat_request_with_image_counts(
         Some(_) => anyhow::bail!("stop must be a string or an array of strings"),
     };
 
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let is_sampled = temperature > 0.0 && temperature.is_finite();
+    let presence_penalty = match req.presence_penalty {
+        Some(v) => {
+            if !(v.is_finite() && (-2.0..=2.0).contains(&v)) {
+                anyhow::bail!("presence_penalty must be within [-2, 2] (got {v})");
+            }
+            v
+        }
+        None if is_sampled => {
+            let env_key = if has_tools {
+                "BARBATOS_GLIMMER_TOOL_PRESENCE_PENALTY"
+            } else {
+                "BARBATOS_GLIMMER_DEFAULT_PRESENCE_PENALTY"
+            };
+            let fallback = if has_tools { 0.15 } else { 0.30 };
+            std::env::var(env_key)
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (-2.0..=2.0).contains(v))
+                .unwrap_or(fallback)
+        }
+        None => 0.0,
+    };
+    let frequency_penalty = match req.frequency_penalty {
+        Some(v) => {
+            if !(v.is_finite() && (-2.0..=2.0).contains(&v)) {
+                anyhow::bail!("frequency_penalty must be within [-2, 2] (got {v})");
+            }
+            v
+        }
+        None if is_sampled => {
+            let env_key = if has_tools {
+                "BARBATOS_GLIMMER_TOOL_FREQUENCY_PENALTY"
+            } else {
+                "BARBATOS_GLIMMER_DEFAULT_FREQUENCY_PENALTY"
+            };
+            let fallback = if has_tools { 0.05 } else { 0.08 };
+            std::env::var(env_key)
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (-2.0..=2.0).contains(v))
+                .unwrap_or(fallback)
+        }
+        None => 0.0,
+    };
+    let seed = req.seed.unwrap_or_else(|| {
+        static SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x517c_c1b7_2722_0a95);
+        let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let s = z ^ (z >> 31);
+        if s == 0 { 1 } else { s }
+    });
+
     let sampling = GlimmerSamplingParams {
         temperature,
         top_p,
-        top_k: req.top_k.unwrap_or(0),
+        top_k: req.top_k.unwrap_or(64),
         min_p,
-        seed: req.seed.unwrap_or(0),
+        presence_penalty,
+        frequency_penalty,
+        seed,
     };
 
     Ok((
@@ -3581,6 +3651,7 @@ fn glimmer_finish_reason(reason: Option<GlimmerStopReason>) -> String {
         Some(GlimmerStopReason::MaxTokens) | Some(GlimmerStopReason::ContextLimit) => {
             "length".to_string()
         }
+        Some(GlimmerStopReason::LoopGuard) => "loop_guard".to_string(),
         _ => "stop".to_string(),
     }
 }
@@ -3612,6 +3683,8 @@ fn admit_live_job(
         top_k: job.req.sampling.top_k,
         top_p: job.req.sampling.top_p,
         min_p: job.req.sampling.min_p,
+        presence_penalty: job.req.sampling.presence_penalty,
+        frequency_penalty: job.req.sampling.frequency_penalty,
         seed: job.req.sampling.seed,
     };
     let prompt_len = prompt.len();

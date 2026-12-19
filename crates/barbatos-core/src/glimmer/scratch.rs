@@ -83,6 +83,9 @@ pub fn prefill_chunk_from_env() -> usize {
         .unwrap_or(GLIMMER_DEFAULT_PREFILL_CHUNK)
 }
 
+/// Maximum distinct recent generated tokens per row penalized on GPU.
+pub const GLIMMER_PENALTY_CAP: usize = 512;
+
 /// Per-row sampling parameter block, layout-compatible with Barbatos
 /// `barbatos_sample_topkp_f32` (`BarbatosTopKpParams` in
 /// `crates/barbatos-cuda-sys/src/wrappers.rs`).
@@ -586,6 +589,15 @@ pub struct GlimmerScratch {
     /// `[max_slots]` 32-byte per-row sampling params.
     pub sample_params_dev: DeviceBuf,
     pub sample_params_pinned: PinnedBuf,
+    /// `[max_slots]` i32 count of active penalized tokens per sampled row (`0` = unpenalized).
+    pub penalty_counts_dev: DeviceBuf,
+    pub penalty_counts_pinned: PinnedBuf,
+    /// `[max_slots * GLIMMER_PENALTY_CAP]` i32 penalized token ids.
+    pub penalty_ids_dev: DeviceBuf,
+    pub penalty_ids_pinned: PinnedBuf,
+    /// `[max_slots * GLIMMER_PENALTY_CAP]` f32 precomputed logit penalties (`pp + fp * count`).
+    pub penalty_vals_dev: DeviceBuf,
+    pub penalty_vals_pinned: PinnedBuf,
 
     // ---- DFlash-2 5-layer hidden taps (lazy) ----
     /// `[5][max_rows][n_embd]` f32 hidden taps for `[1, 13, 25, 37, 49]`.
@@ -648,6 +660,20 @@ impl GlimmerScratch {
             DeviceBuf::alloc(n).with_context(|| format!("allocating glimmer {what} ({n} B)"))
         };
 
+        let penalty_counts_bytes = sample_rows * std::mem::size_of::<i32>();
+        let penalty_table_bytes = sample_rows * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
+        let mut penalty_counts_dev = alloc_dev(penalty_counts_bytes as u64, "penalty_counts_dev")?;
+        let mut penalty_counts_pinned = PinnedBuf::alloc(penalty_counts_bytes)
+            .context("allocating glimmer penalty_counts_pinned")?;
+        let zero_counts = vec![0i32; sample_rows];
+        upload_i32_async(&mut penalty_counts_dev, &zero_counts, stream)?;
+        let penalty_ids_dev = alloc_dev(penalty_table_bytes as u64, "penalty_ids_dev")?;
+        let penalty_ids_pinned = PinnedBuf::alloc(penalty_table_bytes)
+            .context("allocating glimmer penalty_ids_pinned")?;
+        let penalty_vals_dev = alloc_dev(penalty_table_bytes as u64, "penalty_vals_dev")?;
+        let penalty_vals_pinned = PinnedBuf::alloc(penalty_table_bytes)
+            .context("allocating glimmer penalty_vals_pinned")?;
+
         Ok(Self {
             max_rows,
             max_slots: sample_rows,
@@ -700,6 +726,12 @@ impl GlimmerScratch {
             sample_params_dev: alloc_dev(sizes.sample_params_bytes, "sample_params_dev")?,
             sample_params_pinned: PinnedBuf::alloc(sizes.sample_params_bytes as usize)
                 .context("allocating glimmer sample_params_pinned")?,
+            penalty_counts_dev,
+            penalty_counts_pinned,
+            penalty_ids_dev,
+            penalty_ids_pinned,
+            penalty_vals_dev,
+            penalty_vals_pinned,
             tap_out: None,
             ffn_split_fallback: None,
         })

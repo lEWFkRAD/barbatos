@@ -295,6 +295,32 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_apply_penalties_bf16(
+        logits_bf16: *mut c_void,
+        counts: *const i32,
+        token_ids: *const i32,
+        penalties: *const f32,
+        rows: i32,
+        n_vocab: i32,
+        max_per_row: i32,
+        output_multiplier: f32,
+        softcap: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_apply_penalties_f32(
+        logits_f32: *mut f32,
+        counts: *const i32,
+        token_ids: *const i32,
+        penalties: *const f32,
+        rows: i32,
+        n_vocab: i32,
+        max_per_row: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- 7. Greedy argmax ----
     /// `out_ids[row] = argmax_j logits[row, j]` (ties -> smallest index).
     pub fn barbatos_glimmer_argmax_f32(
