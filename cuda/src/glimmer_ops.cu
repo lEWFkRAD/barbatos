@@ -2116,6 +2116,61 @@ __global__ void __launch_bounds__(kThreads256) k_glimmer_softcap_and_sample(
     barbatos_pdl_launch_dependents();
 }
 
+// Sparse per-row presence/frequency penalty application in post-softcap logit space.
+// Each CTA handles one row (<= max_per_row distinct generated token ids); rows with
+// counts[r] <= 0 exit immediately so CUDA-Graph capture stays uniform and zero-overhead.
+template <bool kBF16>
+__global__ void __launch_bounds__(kThreads256) k_glimmer_apply_penalties(
+    void* __restrict__ logits,
+    const int32_t* __restrict__ counts,
+    const int32_t* __restrict__ token_ids,
+    const float* __restrict__ penalties,
+    int32_t rows,
+    int32_t n_vocab,
+    int32_t max_per_row,
+    float mult,
+    float cap
+) {
+    barbatos_pdl_wait();
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (r < rows) {
+        const int32_t cnt = min(counts[r], max_per_row);
+        if (cnt > 0) {
+            const int64_t pbase = (int64_t) r * (int64_t) max_per_row;
+            const float safe_mult = (mult != 0.0f) ? mult : 1.0f;
+            for (int32_t i = tid; i < cnt; i += kThreads256) {
+                const int32_t id = token_ids[pbase + i];
+                if ((uint32_t) id >= (uint32_t) n_vocab) continue;
+                const float pen = penalties[pbase + i];
+                if (pen == 0.0f) continue;
+                if constexpr (kBF16) {
+                    uint16_t* row = reinterpret_cast<uint16_t*>(logits)
+                        + (size_t) r * (size_t) n_vocab;
+                    const float raw = __uint_as_float(((uint32_t) row[id]) << 16);
+                    float sc = (cap > 0.0f)
+                        ? (cap * tanhf((raw * safe_mult) / cap))
+                        : (raw * safe_mult);
+                    sc -= pen;
+                    float new_raw;
+                    if (cap > 0.0f) {
+                        const float y = fminf(fmaxf(sc / cap, -0.9999f), 0.9999f);
+                        new_raw = (atanhf(y) * cap) / safe_mult;
+                    } else {
+                        new_raw = sc / safe_mult;
+                    }
+                    row[id] = __bfloat16_as_ushort(__float2bfloat16(new_raw));
+                } else {
+                    float* row = reinterpret_cast<float*>(logits)
+                        + (size_t) r * (size_t) n_vocab;
+                    row[id] -= pen;
+                }
+            }
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 }  // namespace glimmer
 
 // ================================================================================================
@@ -2523,6 +2578,35 @@ int32_t barbatos_glimmer_softcap_and_sample_bf16(
         k_glimmer_softcap_and_sample<true>, dim3((unsigned) rows), dim3(kThreads256), 0,
         to_stream(stream), logits_bf16, out_ids, rows, n_vocab, output_multiplier, softcap,
         reinterpret_cast<const GlimmerSampleParamsGpu*>(sample_params_dev));
+    return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
+}
+
+int32_t barbatos_glimmer_apply_penalties_bf16(
+    void* logits_bf16, const int32_t* counts, const int32_t* token_ids, const float* penalties,
+    int32_t rows, int32_t n_vocab, int32_t max_per_row, float output_multiplier, float softcap,
+    void* stream
+) {
+    if (!logits_bf16 || !counts || !token_ids || !penalties) return BARBATOS_GLIMMER_ERR_ARG;
+    if (rows < 0 || n_vocab <= 0 || max_per_row <= 0) return BARBATOS_GLIMMER_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_OK;
+    const cudaError_t err = barbatos_launch_pdl(
+        k_glimmer_apply_penalties<true>, dim3((unsigned) rows), dim3(kThreads256), 0,
+        to_stream(stream), logits_bf16, counts, token_ids, penalties, rows, n_vocab, max_per_row,
+        output_multiplier, softcap);
+    return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
+}
+
+int32_t barbatos_glimmer_apply_penalties_f32(
+    float* logits_f32, const int32_t* counts, const int32_t* token_ids, const float* penalties,
+    int32_t rows, int32_t n_vocab, int32_t max_per_row, void* stream
+) {
+    if (!logits_f32 || !counts || !token_ids || !penalties) return BARBATOS_GLIMMER_ERR_ARG;
+    if (rows < 0 || n_vocab <= 0 || max_per_row <= 0) return BARBATOS_GLIMMER_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_OK;
+    const cudaError_t err = barbatos_launch_pdl(
+        k_glimmer_apply_penalties<false>, dim3((unsigned) rows), dim3(kThreads256), 0,
+        to_stream(stream), logits_f32, counts, token_ids, penalties, rows, n_vocab, max_per_row,
+        1.0f, 0.0f);
     return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
 }
 

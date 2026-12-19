@@ -1721,7 +1721,26 @@ fn head(
         )?;
         let params_ptr = match sample_mode {
             GlimmerSampleMode::Greedy => std::ptr::null(),
-            GlimmerSampleMode::TopKp => scratch.sample_params_dev.as_ptr(),
+            GlimmerSampleMode::TopKp => {
+                check_rc(
+                    "barbatos_glimmer_apply_penalties_bf16",
+                    unsafe {
+                        ffi::barbatos_glimmer_apply_penalties_bf16(
+                            scratch.logits.as_mut_ptr(),
+                            scratch.penalty_counts_dev.as_ptr() as *const i32,
+                            scratch.penalty_ids_dev.as_ptr() as *const i32,
+                            scratch.penalty_vals_dev.as_ptr() as *const f32,
+                            n_sample as i32,
+                            n_vocab as i32,
+                            super::scratch::GLIMMER_PENALTY_CAP as i32,
+                            geom.output_multiplier,
+                            geom.final_logit_softcapping,
+                            stream.raw(),
+                        )
+                    },
+                )?;
+                scratch.sample_params_dev.as_ptr()
+            }
         };
         check_rc(
             "barbatos_glimmer_softcap_and_sample_bf16",
@@ -1788,6 +1807,21 @@ fn head(
             )?;
         }
         GlimmerSampleMode::TopKp => {
+            check_rc(
+                "barbatos_glimmer_apply_penalties_f32",
+                unsafe {
+                    ffi::barbatos_glimmer_apply_penalties_f32(
+                        f32m(&mut scratch.logits),
+                        scratch.penalty_counts_dev.as_ptr() as *const i32,
+                        scratch.penalty_ids_dev.as_ptr() as *const i32,
+                        scratch.penalty_vals_dev.as_ptr() as *const f32,
+                        n_sample as i32,
+                        n_vocab as i32,
+                        super::scratch::GLIMMER_PENALTY_CAP as i32,
+                        stream.raw(),
+                    )
+                },
+            )?;
             // `barbatos_sample_topkp_f32` has a 32-row split-vocab limit.
             let mut done = 0usize;
             while done < n_sample {

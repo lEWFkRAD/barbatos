@@ -57,7 +57,11 @@ use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
 use super::kv_pool::{GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu};
 use super::scratch::{
     prefill_chunk_from_env, read_pinned_i32, GlimmerSampleParamsGpu, GlimmerScratch,
-    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS,
+    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_PENALTY_CAP,
+};
+use crate::qwen4::loop_guard::{
+    RepetitionLoopGuard, QWEN4_LOOP_MAX_PERIOD, QWEN4_LOOP_MIN_SPAN, QWEN4_LOOP_SINGLE_TOK_CAP,
+    QWEN4_LOOP_WINDOW,
 };
 use super::weights::{GlimmerGeometry, GlimmerWeights, GlimmerWeightsConfig};
 
@@ -145,6 +149,12 @@ pub struct GlimmerSamplingParams {
     pub top_k: i32,
     pub top_p: f32,
     pub min_p: f32,
+    /// OpenAI presence penalty subtracted once from softcapped logits of
+    /// non-special tokens that have already appeared in this turn (`[-2, 2]`).
+    pub presence_penalty: f32,
+    /// OpenAI frequency penalty subtracted proportionally to prior occurrence
+    /// count in this turn (`[-2, 2]`).
+    pub frequency_penalty: f32,
     /// 64-bit per-row seed: identical params + seed => identical tokens.
     pub seed: u64,
 }
@@ -156,19 +166,32 @@ impl GlimmerSamplingParams {
             top_k: 0,
             top_p: 1.0,
             min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 0,
         }
     }
 
     #[inline]
-    pub fn is_greedy(&self) -> bool {
-        !(self.temperature > 0.0 && self.temperature.is_finite())
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty.abs() > 1e-6 || self.frequency_penalty.abs() > 1e-6
     }
 
-    /// Build the 32-byte device params block. Greedy rows become `top_k = 1`
-    /// with `inv_temp = 1.0`, which is exactly argmax for the sampling kernel.
+    #[inline]
+    pub fn is_greedy(&self) -> bool {
+        !(self.temperature > 0.0 && self.temperature.is_finite()) && !self.has_penalties()
+    }
+
+    /// Build the 32-byte device params block using the base seed.
     pub fn to_gpu(&self, per_row: bool) -> GlimmerSampleParamsGpu {
-        let greedy = self.is_greedy();
+        self.to_gpu_with_seed(per_row, self.seed)
+    }
+
+    /// Build the 32-byte device params block with an explicit per-step seed.
+    /// Greedy rows become `top_k = 1` with `inv_temp = 1.0`, which is exact
+    /// argmax after sparse presence/frequency penalties are applied.
+    pub fn to_gpu_with_seed(&self, per_row: bool, step_seed: u64) -> GlimmerSampleParamsGpu {
+        let greedy = !(self.temperature > 0.0 && self.temperature.is_finite());
         let inv_temp = if greedy {
             1.0
         } else {
@@ -187,7 +210,7 @@ impl GlimmerSamplingParams {
                 self.top_p.clamp(0.0, 1.0)
             },
             top_k: if greedy { 1 } else { self.top_k.max(0) },
-            seed: self.seed,
+            seed: step_seed,
             per_row: if per_row { 1 } else { 0 },
             pad: 0,
         }
@@ -224,6 +247,8 @@ pub enum GlimmerStopReason {
     MaxTokens,
     /// The slot ran out of context (`pos == max_ctx`).
     ContextLimit,
+    /// Detected a degenerate single-token or periodic n-gram repetition loop.
+    LoopGuard,
     /// Released by the caller.
     Cancelled,
 }
@@ -409,6 +434,17 @@ pub struct GlimmerSlotRuntime {
     pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
     /// Precomputed `prompt_pos -> emb_idx` map (`u32::MAX` = text position).
     pub vision_row_map: Vec<u32>,
+    /// Token-repetition and cyclic loop detector (same bounds as Qwen4).
+    pub loop_guard: RepetitionLoopGuard,
+}
+
+fn new_glimmer_loop_guard() -> RepetitionLoopGuard {
+    RepetitionLoopGuard::new(
+        QWEN4_LOOP_WINDOW,
+        QWEN4_LOOP_MIN_SPAN,
+        QWEN4_LOOP_MAX_PERIOD,
+        QWEN4_LOOP_SINGLE_TOK_CAP,
+    )
 }
 
 impl GlimmerSlotRuntime {
@@ -427,6 +463,7 @@ impl GlimmerSlotRuntime {
             prefix_hash: 0,
             vision_embeddings: None,
             vision_row_map: Vec::new(),
+            loop_guard: new_glimmer_loop_guard(),
         }
     }
 
@@ -443,6 +480,7 @@ impl GlimmerSlotRuntime {
         self.prefix_hash = 0;
         self.vision_embeddings = None;
         self.vision_row_map.clear();
+        self.loop_guard = new_glimmer_loop_guard();
     }
 
     /// Vision embedding row index for prompt position `pos`, if any.
@@ -744,9 +782,19 @@ pub fn commit_step(
                 s.pos = row.pos + 1;
                 s.generated.push(tok);
                 s.next_token = tok;
+                let loop_hit = tok >= 0 && s.loop_guard.push_and_check(tok as u32).is_some();
                 let pos_now = s.pos;
                 let gen_len = s.generated.len();
-                if let Some(r) = stop_reason_for(tok, stop, gen_len, s.max_new_tokens) {
+                let reason = stop_reason_for(tok, stop, gen_len, s.max_new_tokens).or_else(|| {
+                    if loop_hit {
+                        Some(GlimmerStopReason::LoopGuard)
+                    } else if pos_now as usize >= max_ctx {
+                        Some(GlimmerStopReason::ContextLimit)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(r) = reason {
                     s.state = GlimmerSlotState::Finished;
                     s.stop_reason = Some(r);
                     out.push(GlimmerSlotOutput {
@@ -755,16 +803,6 @@ pub fn commit_step(
                         pos: row.pos,
                         finished: true,
                         stop_reason: Some(r),
-                    });
-                } else if pos_now as usize >= max_ctx {
-                    s.state = GlimmerSlotState::Finished;
-                    s.stop_reason = Some(GlimmerStopReason::ContextLimit);
-                    out.push(GlimmerSlotOutput {
-                        slot: slot_id,
-                        token: tok,
-                        pos: row.pos,
-                        finished: true,
-                        stop_reason: Some(GlimmerStopReason::ContextLimit),
                     });
                 } else {
                     s.state = GlimmerSlotState::Decode;
@@ -799,6 +837,9 @@ pub fn commit_step(
                     let row = seg[k];
                     s.generated.push(tok);
                     s.next_token = tok;
+                    if tok >= 0 {
+                        let _ = s.loop_guard.push_and_check(tok as u32);
+                    }
                     let gen_len = s.generated.len();
                     if let Some(r) = stop_reason_for(tok, stop, gen_len, s.max_new_tokens) {
                         s.state = GlimmerSlotState::Finished;
@@ -1023,9 +1064,13 @@ pub fn apply_speculative_verdict(
     for (m, &tok) in emitted.iter().enumerate() {
         slot.generated.push(tok);
         slot.next_token = tok;
+        let loop_hit = tok >= 0 && slot.loop_guard.push_and_check(tok as u32).is_some();
         let next_pos = pos_i + m as i32 + 1;
         let gen_len = slot.generated.len();
         let mut reason = stop_reason_for(tok, stop, gen_len, slot.max_new_tokens);
+        if reason.is_none() && loop_hit {
+            reason = Some(GlimmerStopReason::LoopGuard);
+        }
         if reason.is_none() && next_pos >= 0 && next_pos as usize >= max_ctx {
             reason = Some(GlimmerStopReason::ContextLimit);
         }
@@ -1953,15 +1998,61 @@ impl GlimmerExecutor {
             GlimmerSampleMode::TopKp
         };
         if mode == GlimmerSampleMode::TopKp {
+            const SPECIAL_TOKEN_START: i32 = 200_000;
+            const PENALTY_LOOKBACK: usize = 1024;
             let mut raw = vec![0u8; n_sample * SAMPLE_PARAM_BYTES];
+            let mut pen_counts = vec![0i32; n_sample];
+            let mut pen_ids = vec![0i32; n_sample * GLIMMER_PENALTY_CAP];
+            let mut pen_vals = vec![0.0f32; n_sample * GLIMMER_PENALTY_CAP];
+            let mut any_penalty = false;
             for (k, &r) in sample_rows.iter().enumerate() {
                 let slot = batch.rows[r].slot;
-                let p = self.pool.slots[slot].sampling.to_gpu(true);
+                let s = &self.pool.slots[slot];
+                let step_idx = (s.pos.max(0) as u64)
+                    .wrapping_add((s.generated.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let step_seed = GlimmerSamplingParams::seed_for_step(s.sampling.seed, step_idx);
+                let p = s.sampling.to_gpu_with_seed(true, step_seed);
                 let bytes = unsafe {
                     std::slice::from_raw_parts(&p as *const _ as *const u8, SAMPLE_PARAM_BYTES)
                 };
                 raw[k * SAMPLE_PARAM_BYTES..(k + 1) * SAMPLE_PARAM_BYTES]
                     .copy_from_slice(bytes);
+
+                if s.sampling.has_penalties() && !s.generated.is_empty() {
+                    let pp = s.sampling.presence_penalty;
+                    let fp = s.sampling.frequency_penalty;
+                    let start = s.generated.len().saturating_sub(PENALTY_LOOKBACK);
+                    let mut counts_map: std::collections::HashMap<i32, u32> =
+                        std::collections::HashMap::with_capacity(
+                            (s.generated.len() - start).min(GLIMMER_PENALTY_CAP),
+                        );
+                    // Scan newest-first so if > GLIMMER_PENALTY_CAP distinct tokens exist,
+                    // the most recent tokens always stay penalized.
+                    for &tok in s.generated[start..].iter().rev() {
+                        if tok < 0 || tok >= SPECIAL_TOKEN_START {
+                            continue;
+                        }
+                        if let Some(c) = counts_map.get_mut(&tok) {
+                            *c = c.saturating_add(1);
+                        } else if counts_map.len() < GLIMMER_PENALTY_CAP {
+                            counts_map.insert(tok, 1);
+                        }
+                    }
+                    let base = k * GLIMMER_PENALTY_CAP;
+                    let mut n_pen = 0usize;
+                    for (tok, cnt) in counts_map {
+                        let pen = pp + fp * (cnt as f32);
+                        if pen.abs() > 1e-6 && n_pen < GLIMMER_PENALTY_CAP {
+                            pen_ids[base + n_pen] = tok;
+                            pen_vals[base + n_pen] = pen;
+                            n_pen += 1;
+                        }
+                    }
+                    pen_counts[k] = n_pen as i32;
+                    if n_pen > 0 {
+                        any_penalty = true;
+                    }
+                }
             }
             let pinned = self.scratch.sample_params_pinned.as_mut_slice();
             pinned[..raw.len()].copy_from_slice(&raw);
@@ -1971,6 +2062,42 @@ impl GlimmerExecutor {
                 raw.len(),
                 &self.stream,
             )?;
+            // Upload per-row penalty counts (and sparse tables when non-empty).
+            let cnt_bytes = n_sample * std::mem::size_of::<i32>();
+            let cnt_src = unsafe {
+                std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes)
+            };
+            self.scratch.penalty_counts_pinned.as_mut_slice()[..cnt_bytes].copy_from_slice(cnt_src);
+            copy_pinned_h2d(
+                &mut self.scratch.penalty_counts_dev,
+                self.scratch.penalty_counts_pinned.as_ptr(),
+                cnt_bytes,
+                &self.stream,
+            )?;
+            if any_penalty {
+                let tbl_bytes = n_sample * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
+                let ids_src = unsafe {
+                    std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes)
+                };
+                self.scratch.penalty_ids_pinned.as_mut_slice()[..tbl_bytes].copy_from_slice(ids_src);
+                copy_pinned_h2d(
+                    &mut self.scratch.penalty_ids_dev,
+                    self.scratch.penalty_ids_pinned.as_ptr(),
+                    tbl_bytes,
+                    &self.stream,
+                )?;
+                let vals_src = unsafe {
+                    std::slice::from_raw_parts(pen_vals.as_ptr() as *const u8, tbl_bytes)
+                };
+                self.scratch.penalty_vals_pinned.as_mut_slice()[..tbl_bytes]
+                    .copy_from_slice(vals_src);
+                copy_pinned_h2d(
+                    &mut self.scratch.penalty_vals_dev,
+                    self.scratch.penalty_vals_pinned.as_ptr(),
+                    tbl_bytes,
+                    &self.stream,
+                )?;
+            }
         }
 
         // ---- Forward (CUDA Graph replay when eligible, eager otherwise) ----
@@ -2750,6 +2877,7 @@ mod tests {
             top_p: 0.95,
             min_p: 0.05,
             seed: 12345,
+            ..GlimmerSamplingParams::greedy()
         };
         assert!(!t.is_greedy());
         let p = t.to_gpu(true);
@@ -2766,6 +2894,7 @@ mod tests {
             top_p: 7.0,
             min_p: -1.0,
             seed: 1,
+            ..GlimmerSamplingParams::greedy()
         };
         let p = weird.to_gpu(false);
         assert_eq!(p.top_k, 0);
@@ -3393,6 +3522,7 @@ mod tests {
             top_p: 0.95,
             min_p: 0.0,
             seed: 1,
+            ..GlimmerSamplingParams::greedy()
         };
         assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
         sampled[0].sampling.top_k = 1;
