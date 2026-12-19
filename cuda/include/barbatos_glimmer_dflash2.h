@@ -16,6 +16,13 @@ extern "C" {
 //
 // `GdfMatrix.data` points to row-major [out_dim][in_dim/64 * 36] bytes and
 // `GdfMatrix.scale` is the per-matrix `weight_scale_2` global scale.
+//
+// `GdfLtMatrix` points to the same weight converted at load time into the
+// native Blackwell cublasLt NVFP4 W4A4 layout (linear E2M1 codes
+// [out_dim, in_dim/2] + 128x4 swizzled UE4M3 scales). When `GdfDescriptor.lt`
+// is 1 (and `lt_ctx` is non-NULL), every GEMM with rows >= 4 runs through
+// `barbatos_glimmer_lt_*` inside the captured CUDA Graph; otherwise the
+// `GdfMatrix` 36-byte path (`qwen4_nvfp4_dense` / scalar) is used.
 
 typedef struct {
   const uint8_t *data;
@@ -23,7 +30,13 @@ typedef struct {
 } GdfMatrix;
 
 typedef struct {
+  const uint8_t *codes;
+  const uint8_t *scales;
+} GdfLtMatrix;
+
+typedef struct {
   GdfMatrix q, k, v, o, gate, up, down;
+  GdfLtMatrix q_lt, k_lt, v_lt, o_lt, gate_lt, up_lt, down_lt;
   const float *input_norm, *post_norm; // F32 [H]
   const float *qn, *kn;                // F32 [128]
   // Per side (0=attention_conv, 1=mlp_conv): F32 [pre/post][current/previous][H]
@@ -36,6 +49,11 @@ typedef struct {
 
 typedef struct {
   GdfMatrix fc, embedding, head;
+  // Native cublasLt NVFP4 copies (fc is drafter-private; head_lt is the shared
+  // target `output.weight` conversion from GlimmerWeights::lt_output).
+  GdfLtMatrix fc_lt, head_lt;
+  void *lt_ctx; // `BarbatosGlimmerLtCtx*` (opaque)
+  int lt;       // 1: cublasLt NVFP4 path for rows >= 4; 0: 36-byte fallback
   const float *hidden_norm, *norm; // F32 [H]
   GdfLayer layers[5];
   const uint16_t *selector, *pred, *succ; // BF16 [256,H], [V,256] x2

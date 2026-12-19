@@ -146,6 +146,49 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    /// Fused RMSNorm + NVFP4 quantize from raw F32 hidden states `x_f32 [rows, k]`:
+    /// `y = (x * rsqrt(mean(x^2) + eps)) * norm_w_f32` (effective weight; caller pre-shifts).
+    /// `static_a_gscale > 0.0` (Meta `input_scale` = `calibrated_amax / 2688.0`): ONE kernel
+    /// launch, single global read of `x` (SMEM-resident for `k <= 12288`), no `x_norm`
+    /// traffic, no amax pass, no memset; writes `dst_a_gscale_dev[0] = static_a_gscale`.
+    /// `static_a_gscale <= 0.0`: dynamic tensor amax; `x_norm_scratch_opt` is REQUIRED
+    /// (`rows * k` floats); Launch 0 resets, Launch 1 writes RMSNorm + atomicMax, Launch 2
+    /// quantizes (inline padding, no memset); writes `[0] = amax / 2688.0`.
+    /// `dst_a_gscale_dev` MUST point to at least 2 device floats. `k % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_lt_rmsnorm_quant_f32(
+        x_f32: *const f32,
+        norm_w_f32: *const f32,
+        eps: f32,
+        static_a_gscale: f32,
+        x_norm_scratch_opt: *mut f32,
+        dst_codes: *mut u8,
+        dst_swizzled_scales: *mut u8,
+        dst_a_gscale_dev: *mut f32,
+        rows: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    /// SwiGLU + NVFP4 quantize from BF16 GateUp `[rows, 2*n_ff]` with calibrated static MLP
+    /// input scale (`meta.mlp_input_scales[tensor]`, i.e. Meta `input_scale` =
+    /// `calibrated_amax / 2688.0`). `static_a_gscale > 0.0`: ONE launch, reads gate_up once,
+    /// block scale clamped to `[2^-9, 448.0]`, E2M1 clamped to `[-6, 6]`, padded-row scales
+    /// zeroed inline, writes `dst_gscale_dev[0] = static_a_gscale` (`[1] = 0`).
+    /// `static_a_gscale <= 0.0`: delegates to `swiglu_quant_bf16` (dynamic, memset-free).
+    /// `dst_gscale_dev` MUST point to at least 2 device floats. `n_ff % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+        gate_up_bf16: *const c_void,
+        static_a_gscale: f32,
+        dst_codes: *mut u8,
+        dst_swizzled_scales: *mut u8,
+        dst_gscale_dev: *mut f32,
+        rows: i32,
+        n_ff: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- 4. GEMM entry points (CUDA-Graph safe) ----
     /// Row-major GEMM: `out[row, n] = (a_gscale * w_gscale) * sum_k dq(x[row,k]) * dq(w[n,k])`
     /// with pre-quantized NVFP4 operands (linear codes + 128x4 swizzled scales):

@@ -859,6 +859,12 @@ pub struct GlimmerLayerWeights {
     pub lt_gate_up: Option<GlimmerLtWeight>,
     /// Native cublasLt W4A4 copy of `ffn_down` `[6656, 19968]`.
     pub lt_down: Option<GlimmerLtWeight>,
+    /// Meta QAD calibrated static activation scale (`amax / 2688.0`) for
+    /// `ffn_gate` / `ffn_up` input (`0.0` when absent -> dynamic amax).
+    pub ffn_gate_input_scale: f32,
+    /// Meta QAD calibrated static activation scale (`amax / 2688.0`) for
+    /// `ffn_down` input (`0.0` when absent -> dynamic amax).
+    pub ffn_down_input_scale: f32,
 }
 
 impl GlimmerLayerWeights {
@@ -1139,6 +1145,9 @@ pub struct GlimmerWeights {
     pub lt_min_m: usize,
     /// True when GQA uses the FlashDecoding Split-K kernel.
     pub splitk_gqa: bool,
+    /// True when cublasLt MLP quantizers use Meta's calibrated static
+    /// `mlp_input_scales` (`BARBATOS_GLIMMER_STATIC_MLP_SCALE`, default true).
+    pub static_mlp_scale: bool,
     /// Native cublasLt W4A4 copy of the untied LM head `[n_vocab, n_embd]`.
     pub lt_output: Option<GlimmerLtWeight>,
 }
@@ -1240,6 +1249,11 @@ impl GlimmerWeights {
         let lt_all = cublaslt_all_by_env();
         let lt_min_m = cublaslt_min_m_from_env();
         let splitk_gqa = splitk_gqa_by_env();
+        let static_mlp_scale = parse_bool_env_var(
+            std::env::var("BARBATOS_GLIMMER_STATIC_MLP_SCALE").ok().as_deref(),
+            true,
+        );
+        let mlp_in_scales = glimmer_mlp_input_scales_from_meta(_meta);
         let lt_ctx = if cublaslt_enabled_by_env() {
             match GlimmerLtCtx::with_default_workspace() {
                 Ok(c) => Some(c),
@@ -1382,6 +1396,19 @@ impl GlimmerWeights {
                 (None, None)
             };
 
+            let ffn_gate_input_scale = mlp_in_scales
+                .get(&format!("blk.{l}.ffn_gate.weight"))
+                .or_else(|| mlp_in_scales.get(&format!("blk.{l}.ffn_gate")))
+                .copied()
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(0.0);
+            let ffn_down_input_scale = mlp_in_scales
+                .get(&format!("blk.{l}.ffn_down.weight"))
+                .or_else(|| mlp_in_scales.get(&format!("blk.{l}.ffn_down")))
+                .copied()
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(0.0);
+
             layers.push(GlimmerLayerWeights {
                 layer: l,
                 is_swa: geom.is_swa(l),
@@ -1402,6 +1429,8 @@ impl GlimmerWeights {
                 lt_o: None,
                 lt_gate_up: None,
                 lt_down: None,
+                ffn_gate_input_scale,
+                ffn_down_input_scale,
             });
         }
 
@@ -1482,6 +1511,7 @@ impl GlimmerWeights {
             lt_all,
             lt_min_m,
             splitk_gqa,
+            static_mlp_scale,
             lt_output,
         })
     }

@@ -22,9 +22,13 @@
 //                             table as BF16 or 72-byte QAD unit-scale NVFP4.
 //   5. gqa_attn_gate        : online FlashAttention softmax in FP32 with fused sigmoid gate.
 //                             * Prefill path: 1 block of 16 warps per (row, kv_head); each warp
-//                               owns one Q head of the GQA group, K/V chunks (32 positions) are
-//                               staged once into shared memory (decoded FP32) and shared by all
-//                               16 Q heads -> K/V loaded once per KV head group.
+//                               owns one Q head of the GQA group. K/V chunks (16 positions) are
+//                               staged double-buffered in FP32 shared memory (coalesced 128-bit
+//                               prefetch loads; NVFP4 decoded on the staging path via SM 12.0
+//                               hardware FP4->FP16x2 conversion) and reused by all 16 Q heads ->
+//                               K/V loaded once per KV head group. Each warp processes 4 KV
+//                               positions across quarter-warps (8 lanes x 16 dims, conflict-free
+//                               128-bit shared reads) with strict FP32 two-pass chunk softmax.
 //                             * Decode / short-batch path (rows <= 8 or gqa > 16): 1 block of
 //                               8 warps per (row, q_head); warps tile the KV range and merge
 //                               their online-softmax partials in shared memory (FlashDecoding).
@@ -256,7 +260,6 @@ constexpr int kThreads256 = 256;
 constexpr int kThreads128 = 128;
 constexpr int kAttnWarps = 16;
 constexpr int kAttnThreads = 512;
-constexpr int kAttnChunk = 32;          // KV positions staged per shared-memory chunk
 constexpr int kDecWarps = 8;
 constexpr int kDecThreads = 256;
 constexpr int kDecodeRowThreshold = 8;  // rows <= this (or gqa > 16) uses the decode kernel
@@ -328,22 +331,6 @@ __device__ __forceinline__ float4 kv_bf16_load4(const uint16_t* head, int lane) 
                        bf16_bits_to_f32(raw.y & 0xffffu), bf16_bits_to_f32(raw.y >> 16));
 }
 
-// Decodes one 16-value NVFP4 KV subblock of a 72-byte head into dst16 (contiguous 16 floats).
-__device__ __forceinline__ void stage_nvfp4_sub16(const uint8_t* head72, int sb, float* dst16) {
-    const float sc = ue4m3_to_f32(head72[sb]);
-    const uint32_t w0 = *reinterpret_cast<const uint32_t*>(head72 + 8 + 8 * sb);
-    const uint32_t w1 = *reinterpret_cast<const uint32_t*>(head72 + 12 + 8 * sb);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const F2 f0 = e2m1x2_to_f2((w0 >> (8 * j)) & 0xffu);
-        dst16[j] = f0.x * sc;
-        dst16[j + 8] = f0.y * sc;
-        const F2 f1 = e2m1x2_to_f2((w1 >> (8 * j)) & 0xffu);
-        dst16[4 + j] = f1.x * sc;
-        dst16[4 + j + 8] = f1.y * sc;
-    }
-}
-
 // Unpacks 8 BF16 values (one uint4) into 8 contiguous floats.
 __device__ __forceinline__ void unpack_bf16x8(uint4 r, float* d) {
     const uint32_t w[4] = {r.x, r.y, r.z, r.w};
@@ -351,6 +338,256 @@ __device__ __forceinline__ void unpack_bf16x8(uint4 r, float* d) {
     for (int i = 0; i < 4; ++i) {
         d[2 * i] = bf16_bits_to_f32(w[i] & 0xffffu);
         d[2 * i + 1] = bf16_bits_to_f32(w[i] >> 16);
+    }
+}
+
+// ---- Optimized GQA prefill/split helpers ------------------------------------------------------
+// Quarter-warp layout: lane = g*8 + sub with g in 0..3 (4 KV positions in parallel)
+// and sub in 0..7 (dims). Each lane owns 16 head dims as 4 float4 at slot offsets
+// sub*4 + 32*k (k = 0..3): conflict-free 128-bit shared-memory reads/writes.
+// Each quarter-group keeps its own strict-FP32 online-softmax state (m, l, acc) over
+// its position subsequence and the 4 partials are merged once at the end.
+constexpr int kChunkPre = 16;
+
+__device__ __forceinline__ float quarter_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 2, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 1, 8);
+    return v;
+}
+
+__device__ __forceinline__ float& f4_ref(float4& v, int c) {
+    return c == 0 ? v.x : (c == 1 ? v.y : (c == 2 ? v.z : v.w));
+}
+
+// Decodes one 16-value NVFP4 subblock into the split-half slot order:
+// byte j -> half2 (v_j, v_{j+8}), stored contiguously as slots 2j, 2j+1.
+// (Matches the q/out dim permutation applied in the attention kernels.)
+__device__ __forceinline__ void decode_nvfp4_sub16_slots(uint2 codes, uint8_t sc_byte, float* dst16) {
+    const float sc = ue4m3_to_f32(sc_byte);
+    const uint32_t words[2] = {codes.x, codes.y};
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t w = words[p >> 1];
+        const int sh = (p & 1) * 16;
+        const F2 f0 = e2m1x2_to_f2((w >> sh) & 0xffu);
+        const F2 f1 = e2m1x2_to_f2((w >> (sh + 8)) & 0xffu);
+        *reinterpret_cast<float4*>(dst16 + 4 * p) =
+            make_float4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+    }
+}
+
+// Prefetches one 16-position chunk. BF16 KV: 512 threads x one 16-byte uint4 each
+// (8 BF16 values, coalesced side/position/unit layout -> 1 LDG.128/thread).
+// NVFP4 KV: 256 threads each load one 8-byte uint2 code block + 1 UE4M3 scale byte.
+template <bool kNvfp4>
+__device__ __forceinline__ void gqa_prefetch_chunk(
+    const uint8_t* kptr, const uint8_t* vptr,
+    int base, int npos, int is_swa, int kv_cap, int n_head_kv, int kh, int tid,
+    uint4& pf_bf, uint2& pf_codes, uint32_t& pf_sc
+) {
+    if (kNvfp4) {
+        if (tid < 256) {
+            const int side = tid >> 7;
+            const int rem = tid & 127;
+            const int p = rem >> 3;
+            const int sb = rem & 7;
+            const int pc = (p < npos) ? p : (npos - 1);
+            const int tt = base + pc;
+            const int idx = is_swa ? (tt % kv_cap) : tt;
+            const uint8_t* hp = (side ? vptr : kptr) +
+                ((size_t) idx * (size_t) n_head_kv + (size_t) kh) * (size_t) kKvNvfp4HeadBytes;
+            pf_codes = *reinterpret_cast<const uint2*>(hp + 8 + 8 * sb);
+            pf_sc = (uint32_t) hp[sb];
+        }
+    } else {
+        const int side = tid >> 8;
+        const int u = tid & 255;
+        const int p = u >> 4;
+        const int u8 = u & 15;
+        const int pc = (p < npos) ? p : (npos - 1);
+        const int tt = base + pc;
+        const int idx = is_swa ? (tt % kv_cap) : tt;
+        const uint16_t* hp = reinterpret_cast<const uint16_t*>(side ? vptr : kptr) +
+            (((size_t) idx * (size_t) n_head_kv + (size_t) kh) * (size_t) kHeadDim) +
+            (size_t) u8 * 8u;
+        pf_bf = *reinterpret_cast<const uint4*>(hp);
+    }
+}
+
+// Converts one prefetched chunk into the FP32 shared-memory staging buffer.
+template <bool kNvfp4>
+__device__ __forceinline__ void gqa_store_chunk(
+    float* shk, float* shv, int tid,
+    uint4 pf_bf, uint2 pf_codes, uint32_t pf_sc
+) {
+    if (kNvfp4) {
+        if (tid < 256) {
+            const int side = tid >> 7;
+            const int rem = tid & 127;
+            const int p = rem >> 3;
+            const int sb = rem & 7;
+            float* dst = (side ? shv : shk) + p * kHeadDim + sb * 16;
+            decode_nvfp4_sub16_slots(pf_codes, (uint8_t) pf_sc, dst);
+        }
+    } else {
+        const int side = tid >> 8;
+        const int u = tid & 255;
+        const int p = u >> 4;
+        const int u8 = u & 15;
+        float* dst = (side ? shv : shk) + p * kHeadDim + u8 * 8;
+        unpack_bf16x8(pf_bf, dst);
+    }
+}
+
+// Per-chunk two-pass attention update for one quarter-warp lane, strict FP32.
+// qv[4] holds the lane's 16 scaled query dims. Two-pass chunking lets the 4
+// quarter-groups share one chunk-max rescale instead of per-position rescaling.
+template <bool kNvfp4>
+__device__ __forceinline__ void gqa_chunk_update(
+    const float* kb, const float* vb, const float4 qv[4],
+    int npos, int g, int sub, float& m, float& l, float4 acc[4]
+) {
+    (void) kNvfp4;
+    float score[4];
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int p = it * 4 + g;
+        const bool valid = p < npos;
+        const int pc = valid ? p : (npos - 1);
+        const int off = pc * kHeadDim + sub * 4;
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 kk = *reinterpret_cast<const float4*>(kb + off + 32 * k);
+            s = fmaf(qv[k].x, kk.x, s);
+            s = fmaf(qv[k].y, kk.y, s);
+            s = fmaf(qv[k].z, kk.z, s);
+            s = fmaf(qv[k].w, kk.w, s);
+        }
+        s = quarter_sum(s);
+        score[it] = valid ? s : -INFINITY;
+    }
+    const float mc = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
+    const bool has = mc > -INFINITY;
+    const float mc_use = has ? mc : 0.0f;
+    const float m_new = has ? fmaxf(m, mc_use) : m;
+    const float alpha = (m > -INFINITY) ? expf(m - m_new) : 0.0f;
+    const float beta = has ? expf(mc_use - m_new) : 0.0f;
+    l = l * alpha;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        acc[k].x *= alpha;
+        acc[k].y *= alpha;
+        acc[k].z *= alpha;
+        acc[k].w *= alpha;
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int p = it * 4 + g;
+        const bool valid = p < npos;
+        const int pc = valid ? p : (npos - 1);
+        const float w = valid ? (beta * expf(score[it] - mc_use)) : 0.0f;
+        l += w;
+        const int off = pc * kHeadDim + sub * 4;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 vv = *reinterpret_cast<const float4*>(vb + off + 32 * k);
+            acc[k].x = fmaf(w, vv.x, acc[k].x);
+            acc[k].y = fmaf(w, vv.y, acc[k].y);
+            acc[k].z = fmaf(w, vv.z, acc[k].z);
+            acc[k].w = fmaf(w, vv.w, acc[k].w);
+        }
+    }
+    m = m_new;
+}
+
+// Merges the 4 quarter-group (m, l, acc) partials across lanes (butterfly xor 8, 16).
+__device__ __forceinline__ void gqa_merge_quarters(float& m, float& l, float4 acc[4]) {
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int mask = (step == 0) ? 8 : 16;
+        const float mp_raw = __shfl_xor_sync(0xffffffffu, m, mask);
+        const float lp = __shfl_xor_sync(0xffffffffu, l, mask);
+        const float m_self = (l > 0.0f) ? m : -INFINITY;
+        const float m_part = (lp > 0.0f) ? mp_raw : -INFINITY;
+        const float mn = fmaxf(m_self, m_part);
+        const float a = (m_self > -INFINITY) ? expf(m_self - mn) : 0.0f;
+        const float b = (m_part > -INFINITY) ? expf(m_part - mn) : 0.0f;
+        l = l * a + lp * b;
+        m = mn;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float px = __shfl_xor_sync(0xffffffffu, acc[k].x, mask);
+            const float py = __shfl_xor_sync(0xffffffffu, acc[k].y, mask);
+            const float pz = __shfl_xor_sync(0xffffffffu, acc[k].z, mask);
+            const float pw = __shfl_xor_sync(0xffffffffu, acc[k].w, mask);
+            acc[k].x = fmaf(acc[k].x, a, px * b);
+            acc[k].y = fmaf(acc[k].y, a, py * b);
+            acc[k].z = fmaf(acc[k].z, a, pz * b);
+            acc[k].w = fmaf(acc[k].w, a, pw * b);
+        }
+    }
+}
+
+// Loads the lane's 16 scaled query dims (4 float4). NVFP4 KV uses the split-half slot
+// permutation; BF16 KV keeps the standard dim order.
+template <bool kNvfp4>
+__device__ __forceinline__ void gqa_load_q(
+    const float* qrow, float attn_scale, int sub, int sb0, int rbase, float4 qv[4]
+) {
+    if (kNvfp4) {
+        const int dim_base = 16 * sb0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int r = rbase + c;
+                const int dim = dim_base + 32 * k + (r >> 1) + ((r & 1) << 3);
+                f4_ref(qv[k], c) = qrow[dim] * attn_scale;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 raw = *reinterpret_cast<const float4*>(qrow + sub * 4 + 32 * k);
+            qv[k] = make_float4(raw.x * attn_scale, raw.y * attn_scale,
+                                raw.z * attn_scale, raw.w * attn_scale);
+        }
+    }
+}
+
+// Writes the gated, normalized output dims owned by a g==0 lane (8 lanes x 16 dims = 128).
+template <bool kNvfp4>
+__device__ __forceinline__ void gqa_store_out(
+    const float* gate, float* out, size_t head_off,
+    float inv_l, int sub, int sb0, int rbase, const float4 acc[4]
+) {
+    barbatos_pdl_launch_dependents();
+    if (kNvfp4) {
+        const int dim_base = 16 * sb0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int r = rbase + c;
+                const int dim = dim_base + 32 * k + (r >> 1) + ((r & 1) << 3);
+                const size_t goff = head_off + (size_t) dim;
+                const float a = c == 0 ? acc[k].x : (c == 1 ? acc[k].y : (c == 2 ? acc[k].z : acc[k].w));
+                out[goff] = a * inv_l * sigmoidf_strict(gate[goff]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const size_t goff = head_off + (size_t) (sub * 4 + 32 * k);
+            const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+            *reinterpret_cast<float4*>(out + goff) = make_float4(
+                acc[k].x * inv_l * sigmoidf_strict(gv.x),
+                acc[k].y * inv_l * sigmoidf_strict(gv.y),
+                acc[k].z * inv_l * sigmoidf_strict(gv.z),
+                acc[k].w * inv_l * sigmoidf_strict(gv.w));
+        }
     }
 }
 
@@ -839,11 +1076,16 @@ __global__ void __launch_bounds__(kThreads128) k_glimmer_split_qkvg_qk_norm_rope
 // ================================================================================================
 // 5a. Causal GQA attention + sigmoid gate, prefill path
 //     Grid (rows, n_head_kv), 512 threads = 16 warps (1 warp = 1 Q head of the GQA group).
-//     K/V positions are staged once per block into shared memory (decoded FP32) and reused by
-//     all 16 Q heads -> K/V loaded once per KV head group.
+//     K/V chunks (16 positions) are staged double-buffered in FP32 shared memory (32 KB total)
+//     with coalesced 128-bit prefetch loads overlapped against compute; each warp processes 4
+//     KV positions in parallel across quarter-warps (8 lanes x 16 dims) with strict FP32
+//     two-pass chunk softmax and a single 4-way merge at the end.
+//     NVFP4 KV is decoded on the staging path with SM 12.0 hardware FP4->FP16x2 conversion
+//     from coalesced 8-byte code loads + UE4M3 scale bytes, then written as FP32 to SMEM.
 // ================================================================================================
 
-__global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_prefill(
+template <bool kNvfp4>
+__global__ void __launch_bounds__(kAttnThreads, 2) k_glimmer_gqa_attn_prefill(
     const float* __restrict__ q,
     const float* __restrict__ gate,
     const int32_t* __restrict__ slot_ids,
@@ -857,108 +1099,85 @@ __global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_prefill(
     float attn_scale,
     int is_swa,
     int sliding_window,
-    int kv_cap,
-    int kv_nvfp4
+    int kv_cap
 ) {
     barbatos_pdl_wait();
-    __shared__ float sh_k[kAttnChunk * kHeadDim];
-    __shared__ float sh_v[kAttnChunk * kHeadDim];
+    __shared__ float sh_k[2][kChunkPre * kHeadDim];
+    __shared__ float sh_v[2][kChunkPre * kHeadDim];
 
     const int row = blockIdx.x;
     const int kh = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int g = lane >> 3;
+    const int sub = lane & 7;
     const int gqa = n_head / n_head_kv;
     const int h = kh * gqa + warp;
     const bool active = warp < gqa;
+    (void) head_dim;
 
     const int pos = positions[row];
     const int slot = slot_ids[row];
     const int start = is_swa ? max(0, pos - sliding_window + 1) : 0;
+    const int len = pos - start + 1;
     const uint8_t* kptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_k_ptrs[slot]));
     const uint8_t* vptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_v_ptrs[slot]));
 
-    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int sb0 = (sub * 4) >> 4;
+    const int rbase = (sub * 4) & 15;
+    float4 qv[4];
+    qv[0] = qv[1] = qv[2] = qv[3] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (active) {
-        const float4 raw = *reinterpret_cast<const float4*>(
-            q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) head_dim + lane * 4);
-        qv = make_float4(raw.x * attn_scale, raw.y * attn_scale, raw.z * attn_scale, raw.w * attn_scale);
+        const float* qrow = q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) kHeadDim;
+        gqa_load_q<kNvfp4>(qrow, attn_scale, sub, sb0, rbase, qv);
     }
     float m = -INFINITY;
     float l = 0.0f;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc[4];
+    acc[0] = acc[1] = acc[2] = acc[3] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    for (int base = start; base <= pos; base += kAttnChunk) {
-        const int npos = min(kAttnChunk, pos - base + 1);
-        // ---- cooperative K/V chunk staging (all 512 threads) ----
-        if (kv_nvfp4) {
-            const int nsub = npos * kKvNvfp4Subs;
-            if (tid < nsub) {
-                const int p = tid >> 3;
-                const int sb = tid & 7;
-                const int tt = base + p;
-                const size_t idx = is_swa ? (size_t) (tt % kv_cap) : (size_t) tt;
-                const size_t off = (idx * (size_t) n_head_kv + (size_t) kh) * (size_t) kKvNvfp4HeadBytes;
-                stage_nvfp4_sub16(kptr + off, sb, sh_k + p * kHeadDim + sb * kKvNvfp4SubElems);
-                stage_nvfp4_sub16(vptr + off, sb, sh_v + p * kHeadDim + sb * kKvNvfp4SubElems);
-            }
-        } else {
-            const int nunits = npos * 16;   // 8 BF16 values per uint4, 16 uint4 per 128-dim head
-            if (tid < nunits) {
-                const int p = tid >> 4;
-                const int u8 = tid & 15;
-                const int tt = base + p;
-                const size_t idx = is_swa ? (size_t) (tt % kv_cap) : (size_t) tt;
-                const size_t off = (idx * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
-                const uint4 rk = *reinterpret_cast<const uint4*>(
-                    reinterpret_cast<const uint16_t*>(kptr) + off + (size_t) u8 * 8u);
-                const uint4 rv = *reinterpret_cast<const uint4*>(
-                    reinterpret_cast<const uint16_t*>(vptr) + off + (size_t) u8 * 8u);
-                unpack_bf16x8(rk, sh_k + p * kHeadDim + u8 * 8);
-                unpack_bf16x8(rv, sh_v + p * kHeadDim + u8 * 8);
-            }
+    uint4 pf_bf = make_uint4(0, 0, 0, 0);
+    uint2 pf_codes = make_uint2(0, 0);
+    uint32_t pf_sc = 0;
+
+    const int nchunks = (len + kChunkPre - 1) / kChunkPre;
+    if (len > 0) {
+        const int npos0 = min(kChunkPre, len);
+        gqa_prefetch_chunk<kNvfp4>(kptr, vptr, start, npos0, is_swa, kv_cap, n_head_kv, kh, tid,
+                                   pf_bf, pf_codes, pf_sc);
+        gqa_store_chunk<kNvfp4>(sh_k[0], sh_v[0], tid, pf_bf, pf_codes, pf_sc);
+    }
+    __syncthreads();
+
+    int cur = 0;
+    for (int c = 0; c < nchunks; ++c) {
+        const int base = start + c * kChunkPre;
+        const int npos = min(kChunkPre, pos - base + 1);
+        const int nxt = cur ^ 1;
+        if (c + 1 < nchunks) {
+            const int nbase = base + kChunkPre;
+            const int nnpos = min(kChunkPre, pos - nbase + 1);
+            gqa_prefetch_chunk<kNvfp4>(kptr, vptr, nbase, nnpos, is_swa, kv_cap, n_head_kv, kh, tid,
+                                       pf_bf, pf_codes, pf_sc);
         }
-        __syncthreads();
-        // ---- per-warp online softmax over the staged positions ----
         if (active) {
-            for (int p = 0; p < npos; ++p) {
-                const float4 kv = reinterpret_cast<const float4*>(sh_k + p * kHeadDim)[lane];
-                const float s = warp_sum(
-                    fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))));
-                const float4 vv = reinterpret_cast<const float4*>(sh_v + p * kHeadDim)[lane];
-                if (s > m) {
-                    const float alpha = (l > 0.0f) ? expf(m - s) : 0.0f;
-                    l = l * alpha + 1.0f;
-                    acc.x = fmaf(acc.x, alpha, vv.x);
-                    acc.y = fmaf(acc.y, alpha, vv.y);
-                    acc.z = fmaf(acc.z, alpha, vv.z);
-                    acc.w = fmaf(acc.w, alpha, vv.w);
-                    m = s;
-                } else {
-                    const float e = expf(s - m);
-                    l += e;
-                    acc.x = fmaf(e, vv.x, acc.x);
-                    acc.y = fmaf(e, vv.y, acc.y);
-                    acc.z = fmaf(e, vv.z, acc.z);
-                    acc.w = fmaf(e, vv.w, acc.w);
-                }
-            }
+            gqa_chunk_update<kNvfp4>(sh_k[cur], sh_v[cur], qv, npos, g, sub, m, l, acc);
+        }
+        if (c + 1 < nchunks) {
+            gqa_store_chunk<kNvfp4>(sh_k[nxt], sh_v[nxt], tid, pf_bf, pf_codes, pf_sc);
         }
         __syncthreads();
+        cur = nxt;
     }
 
     if (active) {
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        const size_t goff = ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) head_dim + lane * 4;
-        const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-        const float4 res = make_float4(
-            acc.x * inv_l * sigmoidf_strict(gv.x),
-            acc.y * inv_l * sigmoidf_strict(gv.y),
-            acc.z * inv_l * sigmoidf_strict(gv.z),
-            acc.w * inv_l * sigmoidf_strict(gv.w));
-        barbatos_pdl_launch_dependents();
-        *reinterpret_cast<float4*>(out + goff) = res;
+        gqa_merge_quarters(m, l, acc);
+        if (g == 0) {
+            const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            const size_t head_off = ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) kHeadDim;
+            gqa_store_out<kNvfp4>(gate, out, head_off, inv_l, sub, sb0, rbase, acc);
+        }
     }
 }
 
@@ -1225,11 +1444,13 @@ __global__ void __launch_bounds__(kDecThreads) k_glimmer_gqa_attn_decode_bf16_ve
 // 5d. FlashDecoding Split-K multi-SM GQA attention.
 //     Grid (rows, n_head_kv, n_splits), 512 threads = 16 warps (1 warp per Q head).
 //     Each CTA handles one contiguous KV slice for one (row, kv_head); K/V are
-//     staged once in shared memory and shared by all Q heads of the KV group.
+//     staged double-buffered in FP32 shared memory and shared by all Q heads of the KV group
+//     (same quarter-warp/two-pass chunk compute as the prefill kernel).
 //     Partial (m, l, o[128]) per (row, head, split) lands in split_scratch.
 // ================================================================================================
 
-__global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_split(
+template <bool kNvfp4>
+__global__ void __launch_bounds__(kAttnThreads, 2) k_glimmer_gqa_attn_split(
     const float* __restrict__ q,
     const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ positions,
@@ -1243,12 +1464,11 @@ __global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_split(
     int is_swa,
     int sliding_window,
     int kv_cap,
-    int kv_nvfp4,
     int n_splits
 ) {
     barbatos_pdl_wait();
-    __shared__ float sh_k[kAttnChunk * kHeadDim];
-    __shared__ float sh_v[kAttnChunk * kHeadDim];
+    __shared__ float sh_k[2][kChunkPre * kHeadDim];
+    __shared__ float sh_v[2][kChunkPre * kHeadDim];
 
     const int row = blockIdx.x;
     const int kh = blockIdx.y;
@@ -1256,9 +1476,12 @@ __global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_split(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int g = lane >> 3;
+    const int sub = lane & 7;
     const int gqa = n_head / n_head_kv;
     const int h = kh * gqa + warp;
     const bool active = warp < gqa;
+    (void) head_dim;
 
     const int pos = positions[row];
     const int slot = slot_ids[row];
@@ -1267,84 +1490,85 @@ __global__ void __launch_bounds__(kAttnThreads) k_glimmer_gqa_attn_split(
     const int chunk_len = (len + n_splits - 1) / n_splits;
     const int lo = start + split * chunk_len;
     const int hi = min(pos + 1, lo + chunk_len);
+    const int range = hi - lo;
     const uint8_t* kptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_k_ptrs[slot]));
     const uint8_t* vptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_v_ptrs[slot]));
 
-    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int sb0 = (sub * 4) >> 4;
+    const int rbase = (sub * 4) & 15;
+    float4 qv[4];
+    qv[0] = qv[1] = qv[2] = qv[3] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (active) {
-        const float4 raw = *reinterpret_cast<const float4*>(
-            q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) head_dim + lane * 4);
-        qv = make_float4(raw.x * attn_scale, raw.y * attn_scale, raw.z * attn_scale, raw.w * attn_scale);
+        const float* qrow = q + ((size_t) row * (size_t) n_head + (size_t) h) * (size_t) kHeadDim;
+        gqa_load_q<kNvfp4>(qrow, attn_scale, sub, sb0, rbase, qv);
     }
     float m = -INFINITY;
     float l = 0.0f;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc[4];
+    acc[0] = acc[1] = acc[2] = acc[3] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    for (int base = lo; base < hi; base += kAttnChunk) {
-        const int npos = min(kAttnChunk, hi - base);
-        if (kv_nvfp4) {
-            const int nsub = npos * kKvNvfp4Subs;
-            if (tid < nsub) {
-                const int p = tid >> 3;
-                const int sb = tid & 7;
-                const int tt = base + p;
-                const size_t idx = is_swa ? (size_t) (tt % kv_cap) : (size_t) tt;
-                const size_t off = (idx * (size_t) n_head_kv + (size_t) kh) * (size_t) kKvNvfp4HeadBytes;
-                stage_nvfp4_sub16(kptr + off, sb, sh_k + p * kHeadDim + sb * kKvNvfp4SubElems);
-                stage_nvfp4_sub16(vptr + off, sb, sh_v + p * kHeadDim + sb * kKvNvfp4SubElems);
-            }
-        } else {
-            const int nunits = npos * 16;   // 8 BF16 values per uint4, 16 uint4 per 128-dim head
-            if (tid < nunits) {
-                const int p = tid >> 4;
-                const int u8 = tid & 15;
-                const int tt = base + p;
-                const size_t idx = is_swa ? (size_t) (tt % kv_cap) : (size_t) tt;
-                const size_t off = (idx * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
-                const uint4 rk = *reinterpret_cast<const uint4*>(
-                    reinterpret_cast<const uint16_t*>(kptr) + off + (size_t) u8 * 8u);
-                const uint4 rv = *reinterpret_cast<const uint4*>(
-                    reinterpret_cast<const uint16_t*>(vptr) + off + (size_t) u8 * 8u);
-                unpack_bf16x8(rk, sh_k + p * kHeadDim + u8 * 8);
-                unpack_bf16x8(rv, sh_v + p * kHeadDim + u8 * 8);
-            }
+    uint4 pf_bf = make_uint4(0, 0, 0, 0);
+    uint2 pf_codes = make_uint2(0, 0);
+    uint32_t pf_sc = 0;
+
+    const int nchunks = (range > 0) ? ((range + kChunkPre - 1) / kChunkPre) : 0;
+    if (range > 0) {
+        const int npos0 = min(kChunkPre, range);
+        gqa_prefetch_chunk<kNvfp4>(kptr, vptr, lo, npos0, is_swa, kv_cap, n_head_kv, kh, tid,
+                                   pf_bf, pf_codes, pf_sc);
+        gqa_store_chunk<kNvfp4>(sh_k[0], sh_v[0], tid, pf_bf, pf_codes, pf_sc);
+    }
+    __syncthreads();
+
+    int cur = 0;
+    for (int c = 0; c < nchunks; ++c) {
+        const int base = lo + c * kChunkPre;
+        const int npos = min(kChunkPre, hi - base);
+        const int nxt = cur ^ 1;
+        if (c + 1 < nchunks) {
+            const int nbase = base + kChunkPre;
+            const int nnpos = min(kChunkPre, hi - nbase);
+            gqa_prefetch_chunk<kNvfp4>(kptr, vptr, nbase, nnpos, is_swa, kv_cap, n_head_kv, kh, tid,
+                                       pf_bf, pf_codes, pf_sc);
         }
-        __syncthreads();
         if (active) {
-            for (int p = 0; p < npos; ++p) {
-                const float4 kv = reinterpret_cast<const float4*>(sh_k + p * kHeadDim)[lane];
-                const float s = warp_sum(
-                    fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))));
-                const float4 vv = reinterpret_cast<const float4*>(sh_v + p * kHeadDim)[lane];
-                if (s > m) {
-                    const float alpha = (l > 0.0f) ? expf(m - s) : 0.0f;
-                    l = l * alpha + 1.0f;
-                    acc.x = fmaf(acc.x, alpha, vv.x);
-                    acc.y = fmaf(acc.y, alpha, vv.y);
-                    acc.z = fmaf(acc.z, alpha, vv.z);
-                    acc.w = fmaf(acc.w, alpha, vv.w);
-                    m = s;
-                } else {
-                    const float e = expf(s - m);
-                    l += e;
-                    acc.x = fmaf(e, vv.x, acc.x);
-                    acc.y = fmaf(e, vv.y, acc.y);
-                    acc.z = fmaf(e, vv.z, acc.z);
-                    acc.w = fmaf(e, vv.w, acc.w);
-                }
-            }
+            gqa_chunk_update<kNvfp4>(sh_k[cur], sh_v[cur], qv, npos, g, sub, m, l, acc);
+        }
+        if (c + 1 < nchunks) {
+            gqa_store_chunk<kNvfp4>(sh_k[nxt], sh_v[nxt], tid, pf_bf, pf_codes, pf_sc);
         }
         __syncthreads();
+        cur = nxt;
     }
 
     if (active) {
-        float* basep = split_scratch +
-            ((((size_t) row * (size_t) n_head + (size_t) h) * (size_t) n_splits + (size_t) split) *
-             (size_t) kSplitPartialFloats);
-        *reinterpret_cast<float4*>(basep + lane * 4) = acc;
-        if (lane == 0) {
-            basep[128] = m;
-            basep[129] = l;
+        gqa_merge_quarters(m, l, acc);
+        if (g == 0) {
+            float* basep = split_scratch +
+                ((((size_t) row * (size_t) n_head + (size_t) h) * (size_t) n_splits + (size_t) split) *
+                 (size_t) kSplitPartialFloats);
+            if (kNvfp4) {
+                const int dim_base = 16 * sb0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const int r = rbase + c;
+                        const int dim = dim_base + 32 * k + (r >> 1) + ((r & 1) << 3);
+                        const float a = c == 0 ? acc[k].x : (c == 1 ? acc[k].y : (c == 2 ? acc[k].z : acc[k].w));
+                        basep[dim] = a;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    *reinterpret_cast<float4*>(basep + sub * 4 + 32 * k) = acc[k];
+                }
+            }
+            if (lane == 0) {
+                basep[128] = m;
+                basep[129] = l;
+            }
         }
     }
     barbatos_pdl_launch_dependents();
@@ -1572,12 +1796,20 @@ static inline cudaError_t gl_launch_gqa_standard(
             (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
             (int) sliding_window, (int) kv_cap, (int) kv_nvfp4);
     }
+    if (kv_nvfp4) {
+        return barbatos_launch_pdl(
+            k_glimmer_gqa_attn_prefill<true>, dim3((unsigned) rows, (unsigned) n_head_kv),
+            dim3(kAttnThreads), 0, s,
+            q, gate, slot_ids, positions, slot_k_ptrs, slot_v_ptrs, out,
+            (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
+            (int) sliding_window, (int) kv_cap);
+    }
     return barbatos_launch_pdl(
-        k_glimmer_gqa_attn_prefill, dim3((unsigned) rows, (unsigned) n_head_kv),
+        k_glimmer_gqa_attn_prefill<false>, dim3((unsigned) rows, (unsigned) n_head_kv),
         dim3(kAttnThreads), 0, s,
         q, gate, slot_ids, positions, slot_k_ptrs, slot_v_ptrs, out,
         (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
-        (int) sliding_window, (int) kv_cap, (int) kv_nvfp4);
+        (int) sliding_window, (int) kv_cap);
 }
 
 extern "C" {
@@ -1805,14 +2037,26 @@ int32_t barbatos_glimmer_gqa_attn_gate_splitk_f32(
         return err == cudaSuccess ? gl_launch_err() : (int32_t) err;
     }
     if (!split_scratch || !aligned16(split_scratch)) return BARBATOS_GLIMMER_ERR_ARG;
-    cudaError_t err = barbatos_launch_pdl(
-        k_glimmer_gqa_attn_split,
-        dim3((unsigned) rows, (unsigned) n_head_kv, (unsigned) n_splits),
-        dim3(kAttnThreads), 0, s,
-        q, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
-        reinterpret_cast<float*>(split_scratch),
-        (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
-        (int) sliding_window, (int) kv_cap, (int) kv_nvfp4, n_splits);
+    cudaError_t err;
+    if (kv_nvfp4) {
+        err = barbatos_launch_pdl(
+            k_glimmer_gqa_attn_split<true>,
+            dim3((unsigned) rows, (unsigned) n_head_kv, (unsigned) n_splits),
+            dim3(kAttnThreads), 0, s,
+            q, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+            reinterpret_cast<float*>(split_scratch),
+            (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
+            (int) sliding_window, (int) kv_cap, n_splits);
+    } else {
+        err = barbatos_launch_pdl(
+            k_glimmer_gqa_attn_split<false>,
+            dim3((unsigned) rows, (unsigned) n_head_kv, (unsigned) n_splits),
+            dim3(kAttnThreads), 0, s,
+            q, slot_ids, positions, slot_k_ptrs, slot_v_ptrs,
+            reinterpret_cast<float*>(split_scratch),
+            (int) n_head, (int) n_head_kv, (int) head_dim, attn_scale, (int) is_swa,
+            (int) sliding_window, (int) kv_cap, n_splits);
+    }
     if (err != cudaSuccess) return (int32_t) err;
     const size_t total_heads = (size_t) rows * (size_t) n_head;
     const unsigned mblocks = (unsigned) ((total_heads + kMergeWarps - 1) / kMergeWarps);

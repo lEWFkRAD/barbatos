@@ -10,11 +10,16 @@
 //   * Shared target LM head / token embedding + rank-256 top-16 bilinear
 //     candidate selector (predecessor_codebook * hidden_projection, dotted with
 //     successor_codebook).
-//   * All NVFP4 projections use barbatos_qwen4_nvfp4_dense_gemm_f32 (now up to
-//     in_dim 65536, so fc in_dim=33280 and down_proj in_dim=19968 run natively
-//     on Blackwell Tensor Cores).
+//   * All NVFP4 projections run on native Blackwell cublasLt NVFP4 Tensor Cores
+//     (`barbatos_glimmer_lt_*`) when `GdfDescriptor.lt` is enabled: fc, all 5
+//     layers (q/k/v/o/gate/up/down) and the shared 202048x6656 LM head. The
+//     activation quantizer is shared across q/k/v and gate/up per sublayer.
+//     Rows >= 4 always use cublasLt (the block-16 forward always has rows =
+//     16*B >= 16). `BARBATOS_GLIMMER_DF2_CUBLASLT=0` (or missing lt_ctx)
+//     falls back to the exact barbatos_qwen4_nvfp4_dense_gemm_f32 path.
 
 #include "barbatos_glimmer_dflash2.h"
+#include "barbatos_glimmer_cublaslt.h"
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -536,11 +541,87 @@ __global__ void __launch_bounds__(256) clear_ring_kernel(
 // Host launch helpers
 // ---------------------------------------------------------------------------
 
-int gemm(GdfMatrix w, const float *x, float *y, int rows, int out_dim,
-         int in_dim, Work &t, int fast, cudaStream_t st) {
+// ---------------------------------------------------------------------------
+// Native Blackwell cublasLt NVFP4 W4A4 routing
+// ---------------------------------------------------------------------------
+
+static inline size_t df2_align256(size_t x) {
+  return (x + 255u) & ~(size_t)255u;
+}
+
+static inline int df2_round_up(int x, int m) { return ((x + m - 1) / m) * m; }
+
+// Canonical activation scratch layout for one (rows, in_dim) quant + GEMM,
+// starting at `t.scratch`. The persistent workspace reserves
+// kScratchFloatsPerRow * 4 bytes per row, which always fits the largest
+// DFlash-2 in_dim (fc: 5*H = 33280) for every rows >= 4 (and the 36-byte
+// qwen4 fallback needs less).
+struct LtLayout {
+  uint8_t *codes;
+  uint8_t *scales;
+  float *gscale; // 2 floats: [0] = a_gscale, [1] = internal amax temp
+  float *alpha;  // 4 device alpha slots (one per GEMM sharing a quant)
+};
+
+static size_t lt_scratch_end(int rows, int in_dim) {
+  if (rows <= 0 || in_dim <= 0)
+    return (size_t)-1;
+  const size_t codes = (size_t)rows * (size_t)(in_dim / 2);
+  const size_t scales = (size_t)df2_round_up(rows, 128) *
+                        (size_t)df2_round_up(in_dim / 16, 4);
+  const size_t so = df2_align256(codes);
+  const size_t go = df2_align256(so + scales);
+  const size_t ao = df2_align256(go + 8u);
+  return df2_align256(ao + 16u);
+}
+
+static LtLayout lt_layout(uint8_t *base, int rows, int in_dim) {
+  const size_t codes = (size_t)rows * (size_t)(in_dim / 2);
+  const size_t scales = (size_t)df2_round_up(rows, 128) *
+                        (size_t)df2_round_up(in_dim / 16, 4);
+  const size_t so = df2_align256(codes);
+  const size_t go = df2_align256(so + scales);
+  const size_t ao = df2_align256(go + 8u);
+  LtLayout l;
+  l.codes = base;
+  l.scales = base + so;
+  l.gscale = reinterpret_cast<float *>(base + go);
+  l.alpha = reinterpret_cast<float *>(base + ao);
+  return l;
+}
+
+static inline bool lt_can(const GdfDescriptor *d, int rows, int in_dim,
+                          const GdfLtMatrix &w) {
+  if (!d->lt || !d->lt_ctx || rows < 4 || !w.codes || !w.scales)
+    return false;
+  const size_t avail = (size_t)rows * (size_t)kScratchFloatsPerRow * 4u;
+  return lt_scratch_end(rows, in_dim) <= avail;
+}
+
+// Quantize x_f32 [rows, in_dim] into the shared workspace scratch.
+static int lt_quant(Work &t, const float *x, int rows, int in_dim,
+                    cudaStream_t st, LtLayout *lay) {
+  *lay = lt_layout(reinterpret_cast<uint8_t *>(t.scratch), rows, in_dim);
+  return barbatos_glimmer_lt_quant_f32(x, lay->codes, lay->scales,
+                                       lay->gscale, rows, in_dim, st);
+}
+
+// Pre-quantized cublasLt NVFP4 GEMM: y[rows, out_dim] = scale * W * x.
+static int lt_gemm(const GdfDescriptor *d, const GdfLtMatrix &w,
+                   float w_gscale, const LtLayout &lay, float *y, int rows,
+                   int out_dim, int in_dim, int alpha_slot,
+                   cudaStream_t st) {
+  return barbatos_glimmer_lt_gemm_prequant_f32(
+      reinterpret_cast<BarbatosGlimmerLtCtx *>(d->lt_ctx), w.codes, w.scales,
+      w_gscale, lay.codes, lay.scales, lay.gscale, y,
+      lay.alpha + (alpha_slot & 3), rows, out_dim, in_dim, st);
+}
+
+int gemm_dense(const GdfDescriptor *d, GdfMatrix w, const float *x, float *y,
+               int rows, int out_dim, int in_dim, Work &t, cudaStream_t st) {
   if (!w.data)
     return 1;
-  if (fast) {
+  if (d->fast) {
     const int rc = barbatos_qwen4_nvfp4_dense_gemm_f32(
         w.data, w.scale, x, y, rows, out_dim, in_dim, t.scratch, st);
     return rc;
@@ -548,6 +629,74 @@ int gemm(GdfMatrix w, const float *x, float *y, int rows, int out_dim,
   nvfp4_linear_kernel<<<dim3((out_dim + 7) / 8, rows), 256, 0, st>>>(
       w, x, y, rows, out_dim, in_dim);
   return (int)cudaGetLastError();
+}
+
+int gemm_any(const GdfDescriptor *d, GdfMatrix w, const GdfLtMatrix &wl,
+             const float *x, float *y, int rows, int out_dim, int in_dim,
+             Work &t, cudaStream_t st) {
+  if (!w.data)
+    return 1;
+  if (lt_can(d, rows, in_dim, wl)) {
+    LtLayout lay;
+    int rc = lt_quant(t, x, rows, in_dim, st, &lay);
+    if (rc)
+      return rc;
+    return lt_gemm(d, wl, w.scale, lay, y, rows, out_dim, in_dim, 0, st);
+  }
+  return gemm_dense(d, w, x, y, rows, out_dim, in_dim, t, st);
+}
+
+// Two projections sharing one input activation (k/v or gate/up): quantize
+// once, then run both cublasLt GEMMs off the same NVFP4 activation.
+int gemm_pair_shared(const GdfDescriptor *d, GdfMatrix wa,
+                     const GdfLtMatrix &wla, float *ya, GdfMatrix wb,
+                     const GdfLtMatrix &wlb, float *yb, const float *x,
+                     int rows, int out_dim, int in_dim, Work &t,
+                     cudaStream_t st) {
+  if (lt_can(d, rows, in_dim, wla) && lt_can(d, rows, in_dim, wlb)) {
+    LtLayout lay;
+    int rc = lt_quant(t, x, rows, in_dim, st, &lay);
+    if (rc)
+      return rc;
+    rc = lt_gemm(d, wla, wa.scale, lay, ya, rows, out_dim, in_dim, 0, st);
+    if (rc)
+      return rc;
+    return lt_gemm(d, wlb, wb.scale, lay, yb, rows, out_dim, in_dim, 1, st);
+  }
+  int rc = gemm_any(d, wa, wla, x, ya, rows, out_dim, in_dim, t, st);
+  if (rc)
+    return rc;
+  return gemm_any(d, wb, wlb, x, yb, rows, out_dim, in_dim, t, st);
+}
+
+// Three projections sharing one input activation (q/k/v).
+int gemm_triple_shared(const GdfDescriptor *d, GdfMatrix wq,
+                       const GdfLtMatrix &wlq, float *yq, int out_q,
+                       GdfMatrix wk, const GdfLtMatrix &wlk, float *yk,
+                       GdfMatrix wv, const GdfLtMatrix &wlv, float *yv,
+                       const float *x, int rows, int in_dim, Work &t,
+                       cudaStream_t st) {
+  if (lt_can(d, rows, in_dim, wlq) && lt_can(d, rows, in_dim, wlk) &&
+      lt_can(d, rows, in_dim, wlv)) {
+    LtLayout lay;
+    int rc = lt_quant(t, x, rows, in_dim, st, &lay);
+    if (rc)
+      return rc;
+    rc = lt_gemm(d, wlq, wq.scale, lay, yq, rows, out_q, in_dim, 0, st);
+    if (rc)
+      return rc;
+    rc = lt_gemm(d, wlk, wk.scale, lay, yk, rows, D, in_dim, 1, st);
+    if (rc)
+      return rc;
+    return lt_gemm(d, wlv, wv.scale, lay, yv, rows, D, in_dim, 2, st);
+  }
+  int rc = gemm_any(d, wq, wlq, x, yq, rows, out_q, in_dim, t, st);
+  if (rc)
+    return rc;
+  rc = gemm_any(d, wk, wlk, x, yk, rows, D, in_dim, t, st);
+  if (rc)
+    return rc;
+  return gemm_any(d, wv, wlv, x, yv, rows, D, in_dim, t, st);
 }
 
 int commit_impl(const GdfDescriptor *d, int n, const float *taps,
@@ -562,16 +711,14 @@ int commit_impl(const GdfDescriptor *d, int n, const float *taps,
                                                tap_stride, t.logits);
     src = t.logits;
   }
-  int rc = gemm(d->fc, src, t.x, n, H, 5 * H, t, d->fast, st);
+  int rc = gemm_any(d, d->fc, d->fc_lt, src, t.x, n, H, 5 * H, t, st);
   if (rc)
     return rc;
   norm_kernel<<<n, 256, 0, st>>>(t.x, d->hidden_norm, t.z, 0);
   for (int l = 0; l < kLayers; ++l) {
     const GdfLayer &L = d->layers[l];
-    rc = gemm(L.k, t.z, t.k, n, D, H, t, d->fast, st);
-    if (rc)
-      return rc;
-    rc = gemm(L.v, t.z, t.v, n, D, H, t, d->fast, st);
+    rc = gemm_pair_shared(d, L.k, L.k_lt, t.k, L.v, L.v_lt, t.v, t.z, n, D, H,
+                          t, st);
     if (rc)
       return rc;
     commit_kv_kernel<<<dim3(kKVHeads, n), 64, 0, st>>>(
@@ -645,13 +792,8 @@ int barbatos_glimmer_df2_forward(const GdfDescriptor *d, int b, int k,
       conv_kernel<<<rows, 256, 0, st>>>(t.z, t.dyn, L.base[side], t.a, 0,
                                         rows);
       if (!side) {
-        int rc = gemm(L.q, t.a, t.q, rows, Q, H, t, d->fast, st);
-        if (rc)
-          return rc;
-        rc = gemm(L.k, t.a, t.k, rows, D, H, t, d->fast, st);
-        if (rc)
-          return rc;
-        rc = gemm(L.v, t.a, t.v, rows, D, H, t, d->fast, st);
+        int rc = gemm_triple_shared(d, L.q, L.q_lt, t.q, Q, L.k, L.k_lt, t.k,
+                                    L.v, L.v_lt, t.v, t.a, rows, H, t, st);
         if (rc)
           return rc;
         qk_norm_rope_kernel<<<dim3(32, rows), 64, 0, st>>>(t.q, L.qn,
@@ -675,18 +817,16 @@ int barbatos_glimmer_df2_forward(const GdfDescriptor *d, int b, int k,
         rc = (int)cudaGetLastError();
         if (rc)
           return rc;
-        rc = gemm(L.o, t.att, t.z, rows, H, Q, t, d->fast, st);
+        rc = gemm_any(d, L.o, L.o_lt, t.att, t.z, rows, H, Q, t, st);
         if (rc)
           return rc;
       } else {
-        int rc = gemm(L.gate, t.a, t.gate, rows, I, H, t, d->fast, st);
-        if (rc)
-          return rc;
-        rc = gemm(L.up, t.a, t.up, rows, I, H, t, d->fast, st);
+        int rc = gemm_pair_shared(d, L.gate, L.gate_lt, t.gate, L.up, L.up_lt,
+                                  t.up, t.a, rows, I, H, t, st);
         if (rc)
           return rc;
         silu_mul_kernel<<<rows * I / 256, 256, 0, st>>>(t.gate, t.up);
-        rc = gemm(L.down, t.gate, t.z, rows, H, I, t, d->fast, st);
+        rc = gemm_any(d, L.down, L.down_lt, t.gate, t.z, rows, H, I, t, st);
         if (rc)
           return rc;
       }
@@ -696,7 +836,8 @@ int barbatos_glimmer_df2_forward(const GdfDescriptor *d, int b, int k,
   }
 
   norm_kernel<<<out_rows, 256, 0, st>>>(t.x, d->norm, t.z, k);
-  int rc = gemm(d->head, t.z, t.logits, out_rows, V, H, t, d->fast, st);
+  int rc = gemm_any(d, d->head, d->head_lt, t.z, t.logits, out_rows, V, H, t,
+                    st);
   if (rc)
     return rc;
   bf16_linear_kernel<<<dim3(kRank / 8, out_rows), 256, 0, st>>>(

@@ -21,16 +21,21 @@
 //! position `p + j - swa_cap >= p + C - W` for some `j < C` — a live entry for
 //! another token of the SAME batch is overwritten mid-kernel.
 //!
-//! [`GlimmerKvLayout::compute`] therefore enforces
+//! The ring invariant depends on how many consecutive rows ONE slot writes in
+//! a single forward step, not on the flat batch row count:
 //!
 //! ```text
-//! swa_cap >= sliding_window + max_batch_rows
+//! swa_cap >= sliding_window + max_per_slot_chunk
 //! ```
 //!
-//! and [`swa_cap_for`] rounds that up to the next power of two with a floor of
-//! [`GLIMMER_SWA_MIN_CAP`] = 4096 (so the 2048-token window plus a 2048-row
-//! prefill chunk never collide, and a single-slot decode batch only touches
-//! the newest window).
+//! [`swa_cap_compact`] sizes the ring to that exact minimum rounded up to a
+//! multiple of 64 (e.g. `2048 + 512 = 2560`, 37.5 % smaller than the legacy
+//! 4096 ring), and [`swa_cap_from_env`] honours `BARBATOS_GLIMMER_SWA_CAP`
+//! (any value `>= sliding_window + 64`, power of two or not, since the CUDA
+//! kernels index with exact `pos % kv_cap`). [`swa_cap_for`] is retained for
+//! the legacy power-of-two sizing. The executor clamps each individual slot's
+//! prefill chunk to `swa_cap - sliding_window`, so the invariant holds for
+//! every batch shape.
 //!
 //! ## Pointer tables
 //!
@@ -51,12 +56,19 @@ use super::weights::GlimmerGeometry;
 pub const GLIMMER_KV_NVFP4_BYTES_PER_HEAD: usize = 72;
 /// Per-head BF16 KV bytes for `head_dim = 128`.
 pub const GLIMMER_KV_BF16_BYTES_PER_HEAD: usize = 256;
-/// Minimum SWA ring capacity (covers window 2048 + a 2048-row prefill chunk).
+/// Minimum SWA ring capacity used by the legacy power-of-two [`swa_cap_for`].
 pub const GLIMMER_SWA_MIN_CAP: usize = 4096;
 /// Hard cap on concurrently resident sessions in one KV pool.
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 256;
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 512;
 /// Env switch: force BF16 global KV (parity / debug) instead of QAD NVFP4.
 pub const GLIMMER_KV_BF16_ENV: &str = "BARBATOS_GLIMMER_KV_BF16";
+/// Env override for the SWA ring capacity (`BARBATOS_GLIMMER_SWA_CAP`).
+///
+/// Any value `>= sliding_window + 64` is accepted (power of two NOT required),
+/// because every SWA kernel in `glimmer_ops.cu` uses exact `pos % kv_cap`.
+/// The executor clamps each slot's prefill chunk to `swa_cap - sliding_window`
+/// so the ring invariant is unbreakable at any accepted capacity.
+pub const GLIMMER_SWA_CAP_ENV: &str = "BARBATOS_GLIMMER_SWA_CAP";
 
 /// Global-layer KV storage format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,6 +130,38 @@ impl GlimmerKvFormat {
 pub fn swa_cap_for(sliding_window: usize, max_batch_rows: usize) -> usize {
     let need = sliding_window.saturating_add(max_batch_rows);
     need.max(GLIMMER_SWA_MIN_CAP).next_power_of_two()
+}
+
+/// Compact SWA ring capacity for a single slot writing at most
+/// `max_per_slot_chunk` consecutive tokens per forward step.
+///
+/// Returns `round_up_64(sliding_window + max(max_per_slot_chunk, 64))`, e.g.
+/// `2048 + 512 = 2560` (exactly satisfies the ring invariant, no power-of-two
+/// rounding waste). Only safe when the planner clamps every slot's chunk to
+/// `swa_cap - sliding_window`; [`validate_swa_ring_invariant`] remains the
+/// hard proof gate.
+#[inline]
+pub fn swa_cap_compact(sliding_window: usize, max_per_slot_chunk: usize) -> usize {
+    let chunk = max_per_slot_chunk.max(64);
+    let need = sliding_window.saturating_add(chunk);
+    need.saturating_add(63) & !63
+}
+
+/// Resolve the SWA ring capacity from `BARBATOS_GLIMMER_SWA_CAP`, falling back
+/// to [`swa_cap_compact`] for `default_per_slot_chunk`.
+///
+/// An env value is honoured only when it is at least `sliding_window + 64`
+/// (so a live window plus at least 64 fresh rows can never collide). Non
+/// power-of-two values such as `2560` are supported.
+pub fn swa_cap_from_env(sliding_window: usize, default_per_slot_chunk: usize) -> usize {
+    if let Ok(raw) = std::env::var(GLIMMER_SWA_CAP_ENV) {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n >= sliding_window.saturating_add(64) {
+                return n;
+            }
+        }
+    }
+    swa_cap_compact(sliding_window, default_per_slot_chunk)
 }
 
 /// Enforce the SWA ring write/read collision invariant.
@@ -251,8 +295,27 @@ impl GlimmerKvLayout {
         if max_ctx == 0 {
             bail!("KV pool max_ctx must be > 0");
         }
-        let swa_cap = swa_cap_for(geom.sliding_window, max_batch_rows);
-        validate_swa_ring_invariant(swa_cap, geom.sliding_window, max_batch_rows)?;
+        if max_batch_rows == 0 {
+            bail!("KV pool: max_batch_rows must be > 0");
+        }
+        // The ring invariant constrains ONE slot's consecutive rows per step,
+        // not the whole flat batch. Default per-slot chunk is capped at 512
+        // (compact 2560 ring for W=2048); the executor clamps each slot's
+        // prefill chunk to `swa_cap - sliding_window`.
+        let default_per_slot_chunk = max_batch_rows.min(512);
+        let swa_cap = swa_cap_from_env(geom.sliding_window, default_per_slot_chunk);
+        if swa_cap <= geom.sliding_window {
+            bail!(
+                "KV pool: swa_cap {swa_cap} must exceed sliding_window {}",
+                geom.sliding_window
+            );
+        }
+        let per_slot_cap = swa_cap - geom.sliding_window;
+        validate_swa_ring_invariant(
+            swa_cap,
+            geom.sliding_window,
+            per_slot_cap.min(max_batch_rows),
+        )?;
 
         let n_swa = geom.n_swa();
         let n_global = geom.n_global();
@@ -763,6 +826,29 @@ mod tests {
         assert!(validate_swa_ring_invariant(4096, 0, 1).is_err());
     }
 
+    #[test]
+    fn compact_swa_cap_is_ring_safe_and_quarter_smaller() {
+        assert_eq!(swa_cap_compact(2048, 512), 2560);
+        assert_eq!(swa_cap_compact(2048, 64), 2112);
+        assert_eq!(swa_cap_compact(2048, 2048), 4096);
+        assert_eq!(swa_cap_compact(2048, 0), 2112);
+        assert_eq!(GLIMMER_SWA_CAP_ENV, "BARBATOS_GLIMMER_SWA_CAP");
+        assert_eq!(GLIMMER_MAX_SLOTS_LIMIT, 512);
+        // A 2560 ring with a 512-row per-slot chunk never clobbers a live
+        // window entry, at any starting position.
+        for start in [0usize, 1, 17, 2047, 2048, 100_000] {
+            assert!(simulate_batch(2560, 2048, 512, start));
+            assert!(simulate_batch(2560, 2048, 1, start));
+        }
+        // 513 rows would violate the invariant for a 2560 ring.
+        assert!(validate_swa_ring_invariant(2560, 2048, 512).is_ok());
+        assert!(validate_swa_ring_invariant(2560, 2048, 513).is_err());
+        // Env resolution ignores below-floor values and defaults to compact.
+        // (No env mutation: pure fallback path when unset, or env if set.)
+        let cap = swa_cap_from_env(2048, 512);
+        assert!(cap >= 2048 + 64);
+    }
+
     /// Simulate writing a full batch of `C` consecutive positions into the ring
     /// after a prior batch filled the live window, and verify every token's
     /// window still resolves to the right value.
@@ -841,21 +927,21 @@ mod tests {
         assert_eq!(l1.global_tok_bytes, 144);
         assert_eq!(l1.n_swa, 39);
         assert_eq!(l1.n_global, 13);
-        assert_eq!(l1.swa_cap, 4096);
-        assert_eq!(l1.swa_slot_layer_bytes, 4096 * 512);
-        assert_eq!(l1.swa_layer_bytes, 4096 * 512);
-        assert_eq!(l1.swa_side_bytes, 39 * 4096 * 512);
+        assert_eq!(l1.swa_cap, 2560);
+        assert_eq!(l1.swa_slot_layer_bytes, 2560 * 512);
+        assert_eq!(l1.swa_layer_bytes, 2560 * 512);
+        assert_eq!(l1.swa_side_bytes, 39 * 2560 * 512);
         assert_eq!(l1.global_slot_layer_bytes, 4096 * 144);
         assert_eq!(l1.global_side_bytes, 13 * 4096 * 144);
         assert_eq!(
             l1.total_bytes,
             2 * l1.swa_side_bytes + 2 * l1.global_side_bytes + 2 * 52 * 8
         );
-        // 64 slots @ 4K, NVFP4 global: SWA 10.47 GB, global 0.98 GB
+        // 64 slots @ 4K, NVFP4 global, compact 2560 ring: SWA 6.54 GB, global 0.98 GB
         let l64 = layout(64, 4096, 2048, GlimmerKvFormat::Nvfp4);
         let swa_gb = (2 * l64.swa_side_bytes) as f64 / 1e9;
         let glob_gb = (2 * l64.global_side_bytes) as f64 / 1e9;
-        assert!((swa_gb - 10.472).abs() < 0.01, "SWA {swa_gb}");
+        assert!((swa_gb - 6.543).abs() < 0.01, "SWA {swa_gb}");
         assert!((glob_gb - 0.980).abs() < 0.01, "global {glob_gb}");
         assert!(l64.total_bytes < 12_900_000_000);
         // BF16 global KV is 512 B/tok/side -> 3.49 GB for 64 slots
@@ -893,9 +979,9 @@ mod tests {
         let geom = GlimmerGeometry::stock();
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(0, 4096, 64)).is_err());
         assert!(
-            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(257, 4096, 64)).is_err()
+            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(513, 4096, 64)).is_err()
         );
-        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(256, 4096, 64)).is_ok());
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(512, 4096, 64)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 0, 64)).is_err());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 4096, 0)).is_err());
     }
@@ -974,8 +1060,8 @@ mod tests {
         let l2 = layout(2, 8192, 64, GlimmerKvFormat::Nvfp4);
         let p2 = l2.prefix_copy_plan(0, 1, 5000).unwrap();
         let swa_ops: Vec<_> = p2.iter().filter(|p| p.0 < 2).collect();
-        // window=2048 rows, starting at 2952 -> 2952..4096 (1144) and 0..904 (904)
-        // but swa_cap is 4096, so 2 ranges per layer per side.
+        // window=2048 rows, starting at 2952, compact swa_cap = 2112 ->
+        // 2952 % 2112 = 840, so 840..2112 and 0..840: 2 ranges per layer/side.
         assert_eq!(swa_ops.len(), 39 * 2 * 2);
         let swa_bytes: u64 = swa_ops.iter().map(|p| p.3).sum();
         assert_eq!(swa_bytes, 39 * 2 * 2048 * 512);

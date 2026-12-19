@@ -90,8 +90,81 @@ __device__ __forceinline__ void lt_block_reduce_amax(float m, float* slot) {
     }
 }
 
-// Quantizes 16 values in registers to linear E2M1 codes (8 bytes) + 128x4 swizzled UE4M3 scale.
-// `amax` is the global tensor amax, `gpair` is the 2-float pair ([0] = a_gscale, [1] = amax temp).
+// Block-wide (256-thread) sum reduction (deterministic ordering: used identically by both
+// the static and dynamic fused RMSNorm kernels so their inv_rms bits match exactly).
+__device__ __forceinline__ float lt_block_reduce_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    __shared__ float sh[32];
+    const int lane = (int)(threadIdx.x & 31u);
+    const int wid = (int)(threadIdx.x >> 5);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        const int nwarps = (int)(blockDim.x >> 5);
+        v = (lane < nwarps) ? sh[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) sh[0] = v;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
+// ModelOpt NVFP4 block-scale encoding for one 16-element block:
+//   block_scale = UE4M3(clamp(bmax / (6 * gscale), 2^-9, 448.0))
+// `inv` is the E2M1 pre-scale 1 / (dequant(block_scale) * gscale) so quantized values land
+// in [-6, 6]. Returns 0 for an all-zero block (or gscale <= 0).
+__device__ __forceinline__ uint8_t lt_quant_block_scale(float bmax, float gscale, float& inv) {
+    inv = 0.0f;
+    if (bmax <= 0.0f || gscale <= 0.0f) return 0u;
+    float sb_f = bmax / (6.0f * gscale);
+    const float k_min = 1.0f / 512.0f;  // 2^-9, smallest positive E4M3 subnormal
+    if (sb_f < k_min) sb_f = k_min;
+    if (sb_f > 448.0f) sb_f = 448.0f;
+    const uint8_t sb = lt_cvt_ue4m3(sb_f);
+    const float sb_dec = lt_ue4m3_to_f32(sb);
+    if (sb_dec > 0.0f) inv = 1.0f / (sb_dec * gscale);
+    return sb;
+}
+
+// Quantizes 16 values in registers to linear E2M1 codes (8 bytes) + 128x4 swizzled UE4M3
+// scale using an explicit global scale `gscale` (activations: amax/2688 or Meta input_scale).
+__device__ __forceinline__ void lt_quant_store16_gscale(
+    const float v[16],
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    int32_t row,
+    int32_t kb,
+    int32_t k,
+    float gscale) {
+    float bmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) bmax = fmaxf(bmax, fabsf(v[i]));
+    float inv = 0.0f;
+    const uint8_t sb = lt_quant_block_scale(bmax, gscale, inv);
+    uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        float a = v[2 * t] * inv;
+        float b = v[2 * t + 1] * inv;
+        a = fminf(fmaxf(a, -6.0f), 6.0f);
+        b = fminf(fmaxf(b, -6.0f), 6.0f);
+        const float2 p = make_float2(a, b);
+        const uint32_t byte = (uint32_t)__nv_cvt_float2_to_fp4x2(p, __NV_E2M1, cudaRoundNearest);
+        if (t < 4) w0 |= (byte & 0xFFu) << (8 * t);
+        else w1 |= (byte & 0xFFu) << (8 * (t - 4));
+    }
+    uint8_t* dst = codes + (int64_t)row * (int64_t)(k >> 1) + ((int64_t)kb << 3);
+    *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
+    const int32_t sfk_pad = k >> 4;  // k % 64 == 0 -> already a multiple of 4
+    scales[lt_scale_offset(row, kb, sfk_pad)] = sb;
+}
+
+// Dynamic wrapper: `amax` is the global tensor amax, `gpair` is the 2-float pair
+// ([0] = a_gscale, [1] = amax temp).
 __device__ __forceinline__ void lt_quant_store16(
     const float v[16],
     uint8_t* __restrict__ codes,
@@ -102,32 +175,15 @@ __device__ __forceinline__ void lt_quant_store16(
     float amax,
     float* __restrict__ gpair,
     bool write_gscale) {
-    float bmax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) bmax = fmaxf(bmax, fabsf(v[i]));
     const float gscale = amax * (1.0f / 2688.0f);
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f && bmax > 0.0f) {
-        float sb_f = bmax * (448.0f / amax);
-        if (sb_f > 448.0f) sb_f = 448.0f;
-        sb = lt_cvt_ue4m3(sb_f);
-        const float sb_dec = lt_ue4m3_to_f32(sb);
-        if (sb_dec > 0.0f) inv = 2688.0f / (sb_dec * amax);
-    }
-    uint32_t w0 = 0u, w1 = 0u;
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        const float2 p = make_float2(v[2 * t] * inv, v[2 * t + 1] * inv);
-        const uint32_t byte = (uint32_t)__nv_cvt_float2_to_fp4x2(p, __NV_E2M1, cudaRoundNearest);
-        if (t < 4) w0 |= (byte & 0xFFu) << (8 * t);
-        else w1 |= (byte & 0xFFu) << (8 * (t - 4));
-    }
-    uint8_t* dst = codes + (int64_t)row * (int64_t)(k >> 1) + ((int64_t)kb << 3);
-    *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
-    const int32_t sfk_pad = k >> 4;  // k % 64 == 0 -> already a multiple of 4
-    scales[lt_scale_offset(row, kb, sfk_pad)] = sb;
+    lt_quant_store16_gscale(v, codes, scales, row, kb, k, gscale);
     if (write_gscale && gpair) gpair[0] = gscale;
+}
+
+// Zeroes one padded-row swizzled scale byte (inline padding, replaces cudaMemsetAsync).
+__device__ __forceinline__ void lt_zero_scale_byte(
+    uint8_t* __restrict__ scales, int32_t row, int32_t kb, int32_t k) {
+    scales[lt_scale_offset(row, kb, k >> 4)] = 0u;
 }
 
 // ---- scalar resets -----------------------------------------------------------------------------
@@ -169,11 +225,16 @@ __global__ void k_lt_quant_f32(
     int32_t rows,
     int32_t k) {
     const int32_t nkb = k >> 4;
-    const int64_t total = (int64_t)rows * nkb;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * nkb;
     const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= total) return;
     const int32_t row = (int32_t)(bi / nkb);
     const int32_t kb = (int32_t)(bi % nkb);
+    if (row >= rows) {
+        lt_zero_scale_byte(scales, row, kb, k);
+        return;
+    }
     const float* src = x + (int64_t)row * (int64_t)k + ((int64_t)kb << 4);
     const float4 a = reinterpret_cast<const float4*>(src)[0];
     const float4 b = reinterpret_cast<const float4*>(src)[1];
@@ -243,11 +304,16 @@ __global__ void k_lt_swiglu_quant_f32(
     int32_t rows,
     int32_t n_ff) {
     const int32_t nkb = n_ff >> 4;
-    const int64_t total = (int64_t)rows * nkb;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * nkb;
     const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= total) return;
     const int32_t row = (int32_t)(bi / nkb);
     const int32_t kb = (int32_t)(bi % nkb);
+    if (row >= rows) {
+        lt_zero_scale_byte(scales, row, kb, n_ff);
+        return;
+    }
     const float* g = gate_up + (int64_t)row * (int64_t)(2 * n_ff) + ((int64_t)kb << 4);
     const float* u = g + n_ff;
     const float4 ga = reinterpret_cast<const float4*>(g)[0];
@@ -275,11 +341,16 @@ __global__ void k_lt_swiglu_quant_bf16(
     int32_t rows,
     int32_t n_ff) {
     const int32_t nkb = n_ff >> 4;
-    const int64_t total = (int64_t)rows * nkb;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * nkb;
     const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= total) return;
     const int32_t row = (int32_t)(bi / nkb);
     const int32_t kb = (int32_t)(bi % nkb);
+    if (row >= rows) {
+        lt_zero_scale_byte(scales, row, kb, n_ff);
+        return;
+    }
     const uint16_t* g = gate_up + (int64_t)row * (int64_t)(2 * n_ff) + ((int64_t)kb << 4);
     const uint16_t* u = g + n_ff;
     const uint4 ga = reinterpret_cast<const uint4*>(g)[0];
@@ -299,6 +370,147 @@ __global__ void k_lt_swiglu_quant_bf16(
     }
     const float amax = gpair[1];
     lt_quant_store16(v, codes, scales, row, kb, n_ff, amax, gpair, bi == 0);
+}
+
+// ---- 1-pass static-scale SwiGLU + NVFP4 quantize (BF16 GateUp, calibrated input_scale) --------
+// Reads gate_up EXACTLY ONCE, computes silu(gate) * up in registers, quantizes with the
+// calibrated static global scale, and zeroes padded-row scales inline (no memset, no amax).
+
+__global__ void k_lt_swiglu_quant_bf16_static(
+    const uint16_t* __restrict__ gate_up,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    float gscale,
+    int32_t rows,
+    int32_t n_ff) {
+    const int32_t nkb = n_ff >> 4;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * nkb;
+    const int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= total) return;
+    const int32_t row = (int32_t)(bi / nkb);
+    const int32_t kb = (int32_t)(bi % nkb);
+    if (row >= rows) {
+        lt_zero_scale_byte(scales, row, kb, n_ff);
+        return;
+    }
+    const uint16_t* g = gate_up + (int64_t)row * (int64_t)(2 * n_ff) + ((int64_t)kb << 4);
+    const uint16_t* u = g + n_ff;
+    const uint4 ga = reinterpret_cast<const uint4*>(g)[0];
+    const uint4 gb = reinterpret_cast<const uint4*>(g)[1];
+    const uint4 ua = reinterpret_cast<const uint4*>(u)[0];
+    const uint4 ub = reinterpret_cast<const uint4*>(u)[1];
+    float v[16];
+    const uint32_t gwords[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+    const uint32_t uwords[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float g0, g1, u0, u1;
+        lt_unpack_bf16x2(gwords[i], g0, g1);
+        lt_unpack_bf16x2(uwords[i], u0, u1);
+        v[2 * i] = lt_silu(g0) * u0;
+        v[2 * i + 1] = lt_silu(g1) * u1;
+    }
+    lt_quant_store16_gscale(v, codes, scales, row, kb, n_ff, gscale);
+    if (bi == 0) {
+        gpair[0] = gscale;
+        gpair[1] = 0.0f;
+    }
+}
+
+// ---- Fused RMSNorm + quantize kernels -----------------------------------------------------------
+// One block (256 threads) per row. For USE_SMEM (k <= 12288) the row is loaded into dynamic
+// shared memory once; for larger k the row is re-read from global (still one launch, zero
+// x_norm traffic). Static and dynamic kernels share identical load/reduction order so their
+// inv_rms bits match exactly.
+
+template <bool USE_SMEM>
+__device__ __forceinline__ float lt_rmsnorm_load_and_inv_rms(
+    const float* __restrict__ x,
+    int32_t row,
+    int32_t k,
+    float eps,
+    float* __restrict__ s_x) {
+    float ss = 0.0f;
+    const float* xr = x + (int64_t)row * (int64_t)k;
+    for (int32_t j = (int32_t)threadIdx.x; j < k; j += (int32_t)blockDim.x) {
+        const float v = xr[j];
+        if constexpr (USE_SMEM) s_x[j] = v;
+        ss = fmaf(v, v, ss);
+    }
+    ss = lt_block_reduce_sum(ss);
+    return rsqrtf(ss * (1.0f / (float)k) + eps);
+}
+
+template <bool USE_SMEM>
+__global__ void k_lt_rmsnorm_quant_f32_static(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float eps,
+    float gscale,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ gpair,
+    int32_t rows,
+    int32_t k) {
+    extern __shared__ float s_x[];
+    const int32_t row = (int32_t)blockIdx.x;
+    const int32_t nkb = k >> 4;
+    const int32_t total_rows = (int32_t)gridDim.x;  // == rows_pad
+    if (row >= total_rows) return;
+    if (row >= rows) {
+        for (int32_t kb = (int32_t)threadIdx.x; kb < nkb; kb += (int32_t)blockDim.x) {
+            lt_zero_scale_byte(scales, row, kb, k);
+        }
+        return;
+    }
+    const float inv_rms = lt_rmsnorm_load_and_inv_rms<USE_SMEM>(x, row, k, eps, s_x);
+    const float* xr = x + (int64_t)row * (int64_t)k;
+    for (int32_t kb = (int32_t)threadIdx.x; kb < nkb; kb += (int32_t)blockDim.x) {
+        float v[16];
+        const int32_t j0 = kb << 4;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int32_t j = j0 + i;
+            float xv;
+            if constexpr (USE_SMEM) xv = s_x[j];
+            else xv = xr[j];
+            v[i] = (xv * inv_rms) * w[j];
+        }
+        lt_quant_store16_gscale(v, codes, scales, row, kb, k, gscale);
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        gpair[0] = gscale;
+        gpair[1] = 0.0f;
+    }
+}
+
+template <bool USE_SMEM>
+__global__ void k_lt_rmsnorm_amax_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float eps,
+    float* __restrict__ x_norm,
+    float* __restrict__ amax_slot,
+    int32_t rows,
+    int32_t k) {
+    extern __shared__ float s_x[];
+    const int32_t row = (int32_t)blockIdx.x;
+    if (row >= rows) return;
+    const float inv_rms = lt_rmsnorm_load_and_inv_rms<USE_SMEM>(x, row, k, eps, s_x);
+    const float* xr = x + (int64_t)row * (int64_t)k;
+    float* yr = x_norm + (int64_t)row * (int64_t)k;
+    float local_max = 0.0f;
+    for (int32_t j = (int32_t)threadIdx.x; j < k; j += (int32_t)blockDim.x) {
+        float xv;
+        if constexpr (USE_SMEM) xv = s_x[j];
+        else xv = xr[j];
+        const float y = (xv * inv_rms) * w[j];
+        yr[j] = y;
+        local_max = fmaxf(local_max, fabsf(y));
+    }
+    lt_block_reduce_amax(local_max, amax_slot);
 }
 
 // ---- weight conversion: Barbatos 36-byte split-half -> linear E2M1 + 128x4 swizzled UE4M3 -------
@@ -758,15 +970,15 @@ int32_t barbatos_glimmer_lt_quant_f32(
     if (rows < 0 || k <= 0 || (k & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
     if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
     cudaStream_t s = (cudaStream_t)stream;
-    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(k >> 4);
-    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    // Padded-row scale bytes are zeroed inline by k_lt_quant_f32 -> NO cudaMemsetAsync.
     k_lt_reset_pair<<<1, 1, 0, s>>>(dst_a_gscale_dev);
     const int64_t n4 = (int64_t)rows * (int64_t)(k >> 2);
     int64_t blocks = (n4 + 255) / 256;
     if (blocks > 2048) blocks = 2048;
     if (blocks < 1) blocks = 1;
     k_lt_amax_f32<<<(unsigned)blocks, 256, 0, s>>>(x_f32, n4, dst_a_gscale_dev + 1);
-    const int64_t total = (int64_t)rows * (int64_t)(k >> 4);
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * (int64_t)(k >> 4);
     const int64_t qblocks = (total + 255) / 256;
     k_lt_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
         x_f32, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
@@ -786,15 +998,15 @@ int32_t barbatos_glimmer_lt_swiglu_quant_f32(
     if (rows < 0 || n_ff <= 0 || (n_ff & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
     if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
     cudaStream_t s = (cudaStream_t)stream;
-    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(n_ff >> 4);
-    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    // Padded-row scale bytes are zeroed inline by k_lt_swiglu_quant_f32 -> NO cudaMemsetAsync.
     k_lt_reset_pair<<<1, 1, 0, s>>>(dst_gscale_dev);
     const int64_t total4 = (int64_t)rows * (int64_t)(n_ff >> 2);
     int64_t blocks = (total4 + 255) / 256;
     if (blocks > 2048) blocks = 2048;
     if (blocks < 1) blocks = 1;
     k_lt_swiglu_amax_f32<<<(unsigned)blocks, 256, 0, s>>>(gate_up_f32, (int64_t)rows, n_ff, dst_gscale_dev + 1);
-    const int64_t total = (int64_t)rows * (int64_t)(n_ff >> 4);
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * (int64_t)(n_ff >> 4);
     const int64_t qblocks = (total + 255) / 256;
     k_lt_swiglu_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
         gate_up_f32, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff);
@@ -814,8 +1026,7 @@ int32_t barbatos_glimmer_lt_swiglu_quant_bf16(
     if (rows < 0 || n_ff <= 0 || (n_ff & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
     if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
     cudaStream_t s = (cudaStream_t)stream;
-    const size_t sc_bytes = (size_t)lt_round_up_i32(rows, 128) * (size_t)(n_ff >> 4);
-    if (cudaMemsetAsync(dst_swizzled_scales, 0, sc_bytes, s) != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    // Padded-row scale bytes are zeroed inline by k_lt_swiglu_quant_bf16 -> NO cudaMemsetAsync.
     k_lt_reset_pair<<<1, 1, 0, s>>>(dst_gscale_dev);
     const uint16_t* gu = reinterpret_cast<const uint16_t*>(gate_up_bf16);
     const int64_t total4 = (int64_t)rows * (int64_t)(n_ff >> 2);
@@ -823,10 +1034,100 @@ int32_t barbatos_glimmer_lt_swiglu_quant_bf16(
     if (blocks > 2048) blocks = 2048;
     if (blocks < 1) blocks = 1;
     k_lt_swiglu_amax_bf16<<<(unsigned)blocks, 256, 0, s>>>(gu, (int64_t)rows, n_ff, dst_gscale_dev + 1);
-    const int64_t total = (int64_t)rows * (int64_t)(n_ff >> 4);
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * (int64_t)(n_ff >> 4);
     const int64_t qblocks = (total + 255) / 256;
     k_lt_swiglu_quant_bf16<<<(unsigned)qblocks, 256, 0, s>>>(
         gu, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+int32_t barbatos_glimmer_lt_rmsnorm_quant_f32(
+    const float* x_f32,
+    const float* norm_w_f32,
+    float eps,
+    float static_a_gscale,
+    float* x_norm_scratch_opt,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_a_gscale_dev,
+    int32_t rows,
+    int32_t k,
+    void* stream) {
+    if (!x_f32 || !norm_w_f32 || !dst_codes || !dst_swizzled_scales || !dst_a_gscale_dev) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows < 0 || k <= 0 || (k & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (k > BARBATOS_GLIMMER_LT_MAX_DIM || rows > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    cudaStream_t s = (cudaStream_t)stream;
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const bool use_smem = ((int64_t)k * 4 <= 48 * 1024);
+    const size_t smem_bytes = use_smem ? (size_t)k * sizeof(float) : 0u;
+
+    if (static_a_gscale > 0.0f) {
+        // ONE LAUNCH: RMSNorm + quantize from shared memory (single global read of x),
+        // inline padded-row scale zeroing, no x_norm traffic, no amax pass, no memset.
+        if (use_smem) {
+            k_lt_rmsnorm_quant_f32_static<true><<<(unsigned)rows_pad, 256, smem_bytes, s>>>(
+                x_f32, norm_w_f32, eps, static_a_gscale, dst_codes, dst_swizzled_scales,
+                dst_a_gscale_dev, rows, k);
+        } else {
+            k_lt_rmsnorm_quant_f32_static<false><<<(unsigned)rows_pad, 256, 0, s>>>(
+                x_f32, norm_w_f32, eps, static_a_gscale, dst_codes, dst_swizzled_scales,
+                dst_a_gscale_dev, rows, k);
+        }
+        cudaError_t e = cudaGetLastError();
+        return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+    }
+
+    // Dynamic tensor amax path (requires x_norm_scratch_opt).
+    if (!x_norm_scratch_opt) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    k_lt_reset_pair<<<1, 1, 0, s>>>(dst_a_gscale_dev);
+    if (use_smem) {
+        k_lt_rmsnorm_amax_f32<true><<<(unsigned)rows, 256, smem_bytes, s>>>(
+            x_f32, norm_w_f32, eps, x_norm_scratch_opt, dst_a_gscale_dev + 1, rows, k);
+    } else {
+        k_lt_rmsnorm_amax_f32<false><<<(unsigned)rows, 256, 0, s>>>(
+            x_f32, norm_w_f32, eps, x_norm_scratch_opt, dst_a_gscale_dev + 1, rows, k);
+    }
+    const int64_t total = (int64_t)rows_pad * (int64_t)(k >> 4);
+    const int64_t qblocks = (total + 255) / 256;
+    k_lt_quant_f32<<<(unsigned)qblocks, 256, 0, s>>>(
+        x_norm_scratch_opt, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k);
+    cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
+int32_t barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+    const void* gate_up_bf16,
+    float static_a_gscale,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_gscale_dev,
+    int32_t rows,
+    int32_t n_ff,
+    void* stream) {
+    if (!gate_up_bf16 || !dst_codes || !dst_swizzled_scales || !dst_gscale_dev) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (rows < 0 || n_ff <= 0 || (n_ff & 63) != 0) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
+    if (!(static_a_gscale > 0.0f)) {
+        // Dynamic amax path (memset-free).
+        return barbatos_glimmer_lt_swiglu_quant_bf16(
+            gate_up_bf16, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff, stream);
+    }
+    // ONE LAUNCH static-scale path: read gate_up once, quantize with calibrated input_scale,
+    // zero padded-row scales inline, write dst_gscale_dev[0] = static_a_gscale.
+    cudaStream_t s = (cudaStream_t)stream;
+    const uint16_t* gu = reinterpret_cast<const uint16_t*>(gate_up_bf16);
+    const int32_t rows_pad = lt_round_up_i32(rows, 128);
+    const int64_t total = (int64_t)rows_pad * (int64_t)(n_ff >> 4);
+    const int64_t qblocks = (total + 255) / 256;
+    k_lt_swiglu_quant_bf16_static<<<(unsigned)qblocks, 256, 0, s>>>(
+        gu, dst_codes, dst_swizzled_scales, dst_gscale_dev, static_a_gscale, rows, n_ff);
     cudaError_t e = cudaGetLastError();
     return (e == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
 }

@@ -39,8 +39,8 @@ use super::weights::GlimmerGeometry;
 pub const GLIMMER_MAX_ROWS: usize = 2048;
 /// Default maximum concurrent sessions per KV pool / scratch.
 pub const GLIMMER_MAX_SLOTS: usize = 64;
-/// Hard upper bound on sessions (`GlimmerKvLayout` allows up to 256).
-pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 256;
+/// Hard upper bound on sessions (`GlimmerKvLayout` allows up to 512).
+pub const GLIMMER_MAX_SLOTS_LIMIT: usize = 512;
 /// Default chunked-prefill chunk size (tokens per step for one prompt).
 pub const GLIMMER_DEFAULT_PREFILL_CHUNK: usize = 512;
 /// Environment override for the prefill chunk (`1..=GLIMMER_MAX_ROWS`).
@@ -49,9 +49,9 @@ pub const GLIMMER_PREFILL_CHUNK_ENV: &str = "BARBATOS_GLIMMER_PREFILL_CHUNK";
 pub const GLIMMER_SAMPLE_CHUNK_ROWS: usize = 32;
 /// Number of DFlash-2 hidden-state taps.
 pub const GLIMMER_TAP_COUNT: usize = 5;
-/// Largest decode batch eligible for CUDA graph replay (covers `B=256` decode
-/// and `B=32 * K=8 = 256` batched DFlash-2 verification).
-pub const GLIMMER_GRAPH_MAX_ROWS: usize = 256;
+/// Largest decode batch eligible for CUDA graph replay (covers `B=512` decode
+/// and `B=32 * K=16 = 512` batched DFlash-2 verification).
+pub const GLIMMER_GRAPH_MAX_ROWS: usize = 512;
 /// Widest `in_dim` sharing the cublasLt activation-quantization scratch.
 pub const GLIMMER_LT_MAX_K: usize = 19968;
 /// Max Split-K splits requested from the FlashDecoding GQA kernel.
@@ -830,8 +830,8 @@ mod tests {
         // NVFP4 global KV advantage at 4K x 64 slots: 3.49 - 0.98 GB
         assert_eq!(bf - nv, (64 * 4096 * (512u64 - 144) * 13 * 2) as u64);
         let gib = nv as f64 / GIB;
-        // 14.56 GiB weights + 11.45 GB KV (10.66 GiB) + ~0.5 GiB scratch
-        assert!(gib > 25.0 && gib < 28.0, "estimated {gib:.2} GiB");
+        // 14.56 GiB weights + compact 2560-ring SWA KV (~6.0 GiB effective) + scratch
+        assert!(gib > 20.0 && gib < 25.5, "estimated {gib:.2} GiB");
         // More context / more slots => strictly more VRAM
         let bigger = estimated_vram_bytes(&g, 64, 8192, GlimmerKvFormat::Nvfp4);
         assert!(bigger > nv);

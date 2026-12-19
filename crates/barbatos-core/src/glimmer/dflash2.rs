@@ -30,11 +30,15 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use barbatos_cuda_sys::{CudaGraphExec, CudaStream, DeviceBuf, StreamCaptureGuard};
+use barbatos_cuda_sys::{ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard};
 use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
 
-use super::weights::{glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerWeights};
+use super::scratch::check_rc;
+use super::weights::{
+    glimmer_meta_json, glimmer_nvfp4_scales_from_meta, parse_bool_env_var, GlimmerLtWeight,
+    GlimmerWeights,
+};
 
 // ---------------------------------------------------------------------------
 // Constants (must match cuda/include/barbatos_glimmer_dflash2.h)
@@ -69,6 +73,21 @@ pub const DF2_ROPE_THETA: f32 = 500000.0;
 pub const DF2_PACK_PATH: &str =
     "/data/packs/Muse-Glimmer-1.5-30B-DFlash2-NVFP4.basalt";
 pub const DF2_FAST_ENV: &str = "BARBATOS_GLIMMER_DF2_FAST";
+/// `1` (default) routes every DFlash-2 GEMM (rows >= 4) through the native
+/// Blackwell cublasLt NVFP4 W4A4 engine (`barbatos_glimmer_lt_*`); `0` forces
+/// the legacy `qwen4_nvfp4_dense` path for exact A/B comparison.
+pub const DF2_CUBLASLT_ENV: &str = "BARBATOS_GLIMMER_DF2_CUBLASLT";
+/// Minimum rows for the DFlash-2 cublasLt path (block-16 forward always has
+/// rows = 16*B >= 16; commit with n_tokens <= 3 stays on qwen4_nvfp4_dense).
+pub const DF2_CUBLASLT_MIN_ROWS: usize = 4;
+
+/// True when the DFlash-2 cublasLt NVFP4 path is enabled (default ON).
+pub fn df2_cublaslt_by_env() -> bool {
+    parse_bool_env_var(
+        std::env::var(DF2_CUBLASLT_ENV).ok().as_deref(),
+        true,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Existing batching policy / verification helpers (kept ABI-stable)
@@ -91,6 +110,11 @@ pub fn adaptive_draft_k(b: usize, rate: f64) -> usize {
         cap
     } else if rate >= 0.55 {
         cap - 1
+    } else if b == 1 {
+        // B=1 always runs a K in 12..=15 bucket (a 16-row block draft pass is
+        // latency-dominated by fixed LM-head/5-layer cost, so shorter K does
+        // not pay off); BARBATOS_GLIMMER_DFLASH2_K still caps it.
+        cap.saturating_sub(3)
     } else {
         cap / 2
     }
@@ -669,6 +693,48 @@ fn load_bf16_raw(
     upload_bytes(&raw, stream, name)
 }
 
+/// Convert one 36-byte NVFP4 `[out_dim, in_dim]` DeviceBuf into the native
+/// cublasLt W4A4 layout (linear E2M1 codes + 128x4 swizzled UE4M3 scales).
+fn convert_df2_lt_weight(
+    w_36b: &DeviceBuf,
+    gscale: f32,
+    out_dim: usize,
+    in_dim: usize,
+    stream: &CudaStream,
+) -> Result<GlimmerLtWeight> {
+    let codes_bytes =
+        unsafe { ffi::barbatos_glimmer_lt_weight_codes_bytes(out_dim as i32, in_dim as i32) };
+    let scales_bytes =
+        unsafe { ffi::barbatos_glimmer_lt_weight_scales_bytes(out_dim as i32, in_dim as i32) };
+    if codes_bytes == 0 || scales_bytes == 0 {
+        bail!("glimmer dflash2 lt convert_weight: invalid shape {out_dim} x {in_dim}");
+    }
+    let mut codes = DeviceBuf::alloc(codes_bytes)
+        .with_context(|| format!("allocating dflash2 lt codes [{out_dim}, {in_dim}]"))?;
+    let mut scales = DeviceBuf::alloc(scales_bytes)
+        .with_context(|| format!("allocating dflash2 lt scales [{out_dim}, {in_dim}]"))?;
+    check_rc(
+        "barbatos_glimmer_lt_convert_weight",
+        unsafe {
+            ffi::barbatos_glimmer_lt_convert_weight(
+                w_36b.as_ptr(),
+                codes.as_mut_ptr() as *mut u8,
+                scales.as_mut_ptr() as *mut u8,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw(),
+            )
+        },
+    )?;
+    Ok(GlimmerLtWeight {
+        codes,
+        scales,
+        gscale,
+        out_dim,
+        in_dim,
+    })
+}
+
 /// One layer of Meta's Muse Glimmer DFlash-2 drafter in VRAM.
 pub struct GlimmerDflash2LayerWeights {
     pub layer: usize,
@@ -686,6 +752,14 @@ pub struct GlimmerDflash2LayerWeights {
     pub up_scale: f32,
     pub down: DeviceBuf,
     pub down_scale: f32,
+    /// Native cublasLt W4A4 copies of the layer projections.
+    pub lt_q: Option<GlimmerLtWeight>,
+    pub lt_k: Option<GlimmerLtWeight>,
+    pub lt_v: Option<GlimmerLtWeight>,
+    pub lt_o: Option<GlimmerLtWeight>,
+    pub lt_gate: Option<GlimmerLtWeight>,
+    pub lt_up: Option<GlimmerLtWeight>,
+    pub lt_down: Option<GlimmerLtWeight>,
     /// F32 [H] RMSNorm input weight.
     pub input_norm: DeviceBuf,
     /// F32 [H] RMSNorm post-attention weight.
@@ -705,6 +779,8 @@ pub struct GlimmerDflash2LayerWeights {
 pub struct GlimmerDflash2Weights {
     pub fc: DeviceBuf,
     pub fc_scale: f32,
+    /// Native cublasLt W4A4 copy of `fc` `[H, 5*H]` (when enabled).
+    pub lt_fc: Option<GlimmerLtWeight>,
     /// F32 [H] encoder hidden norm (after fc).
     pub hidden_norm: DeviceBuf,
     /// F32 [H] decoder final norm.
@@ -838,6 +914,13 @@ impl GlimmerDflash2Weights {
                 up_scale,
                 down,
                 down_scale,
+                lt_q: None,
+                lt_k: None,
+                lt_v: None,
+                lt_o: None,
+                lt_gate: None,
+                lt_up: None,
+                lt_down: None,
                 input_norm,
                 post_norm,
                 qn,
@@ -877,6 +960,7 @@ impl GlimmerDflash2Weights {
         Ok(Self {
             fc,
             fc_scale,
+            lt_fc: None,
             hidden_norm,
             norm,
             selector,
@@ -885,6 +969,55 @@ impl GlimmerDflash2Weights {
             layers,
             bytes_total,
         })
+    }
+
+    /// Convert fc + all 5 layer projections into the native Blackwell cublasLt
+    /// NVFP4 W4A4 layout on `stream` and sync. Idempotent no-op if already
+    /// converted.
+    pub fn convert_lt_weights(
+        &mut self,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if self.lt_fc.is_some() {
+            return Ok(());
+        }
+        let h = DF2_HIDDEN;
+        let i = DF2_INTERMEDIATE;
+        let q = DF2_Q_DIM;
+        let d = DF2_KV_DIM;
+        self.lt_fc = Some(convert_df2_lt_weight(
+            &self.fc,
+            self.fc_scale,
+            h,
+            DF2_N_LAYERS * h,
+            stream,
+        )?);
+        let mut added = self.lt_fc.as_ref().map_or(0u64, |w| w.bytes_total());
+        for lw in self.layers.iter_mut() {
+            lw.lt_q = Some(convert_df2_lt_weight(&lw.q, lw.q_scale, q, h, stream)?);
+            lw.lt_k = Some(convert_df2_lt_weight(&lw.k, lw.k_scale, d, h, stream)?);
+            lw.lt_v = Some(convert_df2_lt_weight(&lw.v, lw.v_scale, d, h, stream)?);
+            lw.lt_o = Some(convert_df2_lt_weight(&lw.o, lw.o_scale, h, q, stream)?);
+            lw.lt_gate = Some(convert_df2_lt_weight(&lw.gate, lw.gate_scale, i, h, stream)?);
+            lw.lt_up = Some(convert_df2_lt_weight(&lw.up, lw.up_scale, i, h, stream)?);
+            lw.lt_down = Some(convert_df2_lt_weight(&lw.down, lw.down_scale, h, i, stream)?);
+            for w in [
+                &lw.lt_q,
+                &lw.lt_k,
+                &lw.lt_v,
+                &lw.lt_o,
+                &lw.lt_gate,
+                &lw.lt_up,
+                &lw.lt_down,
+            ] {
+                added += w.as_ref().map_or(0, |w| w.bytes_total());
+            }
+        }
+        stream
+            .sync()
+            .context("syncing glimmer dflash2 cublasLt weight conversions")?;
+        self.bytes_total += added as usize;
+        Ok(())
     }
 }
 
@@ -910,6 +1043,32 @@ impl GdfMatrix {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct GdfLtMatrix {
+    codes: *const u8,
+    scales: *const u8,
+}
+
+impl GdfLtMatrix {
+    fn null() -> Self {
+        Self {
+            codes: std::ptr::null(),
+            scales: std::ptr::null(),
+        }
+    }
+}
+
+fn lt_matrix(w: Option<&GlimmerLtWeight>) -> GdfLtMatrix {
+    match w {
+        Some(w) => GdfLtMatrix {
+            codes: w.codes.as_ptr() as *const u8,
+            scales: w.scales.as_ptr() as *const u8,
+        },
+        None => GdfLtMatrix::null(),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct GdfLayer {
     q: GdfMatrix,
     k: GdfMatrix,
@@ -918,6 +1077,13 @@ struct GdfLayer {
     gate: GdfMatrix,
     up: GdfMatrix,
     down: GdfMatrix,
+    q_lt: GdfLtMatrix,
+    k_lt: GdfLtMatrix,
+    v_lt: GdfLtMatrix,
+    o_lt: GdfLtMatrix,
+    gate_lt: GdfLtMatrix,
+    up_lt: GdfLtMatrix,
+    down_lt: GdfLtMatrix,
     input_norm: *const f32,
     post_norm: *const f32,
     qn: *const f32,
@@ -933,6 +1099,10 @@ struct GdfDescriptor {
     fc: GdfMatrix,
     embedding: GdfMatrix,
     head: GdfMatrix,
+    fc_lt: GdfLtMatrix,
+    head_lt: GdfLtMatrix,
+    lt_ctx: *mut c_void,
+    lt: i32,
     hidden_norm: *const f32,
     norm: *const f32,
     layers: [GdfLayer; DF2_N_LAYERS],
@@ -984,14 +1154,6 @@ struct Dflash2Rings {
     values: DeviceBuf,
 }
 
-fn i32_host_bytes(v: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
 /// Loaded DFlash-2 drafter bound to a fixed stream, with per-slot SWA-2048
 /// context rings and CUDA Graph cache for the block forward pass.
 pub struct GlimmerDflash2Runtime {
@@ -1005,6 +1167,10 @@ pub struct GlimmerDflash2Runtime {
     positions_dev: DeviceBuf,
     slot_ids_dev: DeviceBuf,
     ids_dev: DeviceBuf,
+    anchors_pinned: PinnedBuf,
+    positions_pinned: PinnedBuf,
+    slot_ids_pinned: PinnedBuf,
+    ids_pinned: PinnedBuf,
     descriptor: Box<GdfDescriptor>,
     max_slots: usize,
     max_batch: usize,
@@ -1034,8 +1200,18 @@ impl GlimmerDflash2Runtime {
         }
         let pack = BasaltContainer::open(dflash2_pack_path)
             .with_context(|| format!("opening glimmer dflash2 pack {}", dflash2_pack_path.display()))?;
-        let weights = GlimmerDflash2Weights::from_pack_with_stream(&pack, stream)?;
+        let mut weights = GlimmerDflash2Weights::from_pack_with_stream(&pack, stream)?;
         drop(pack);
+
+        // Native Blackwell cublasLt NVFP4 weights: convert every drafter matrix
+        // at load time when the shared target weights expose a cublasLt context
+        // and LM head (and BARBATOS_GLIMMER_DF2_CUBLASLT != 0).
+        let lt_enabled = df2_cublaslt_by_env()
+            && target_weights.lt_ctx.is_some()
+            && target_weights.lt_output.is_some();
+        if lt_enabled {
+            weights.convert_lt_weights(stream)?;
+        }
 
         let max_batch = max_slots.min(DF2_MAX_BATCH);
         let ws_bytes = unsafe { barbatos_glimmer_df2_workspace_bytes(max_batch as i32) };
@@ -1081,6 +1257,15 @@ impl GlimmerDflash2Runtime {
         slot_ids_dev.zero_async(stream)?;
         ids_dev.zero_async(stream)?;
 
+        let anchors_pinned = PinnedBuf::alloc(max_batch * 4)
+            .context("allocating df2 pinned anchors")?;
+        let positions_pinned = PinnedBuf::alloc(max_batch * 4)
+            .context("allocating df2 pinned positions")?;
+        let slot_ids_pinned = PinnedBuf::alloc(max_batch * 4)
+            .context("allocating df2 pinned slot_ids")?;
+        let ids_pinned = PinnedBuf::alloc(max_batch * DF2_MAX_DRAFT_K * 4)
+            .context("allocating df2 pinned ids")?;
+
         let mut layer_arr = Vec::with_capacity(DF2_N_LAYERS);
         for (l, lw) in weights.layers.iter().enumerate() {
             let mat = |buf: &DeviceBuf, scale: f32| GdfMatrix {
@@ -1095,6 +1280,13 @@ impl GlimmerDflash2Runtime {
                 gate: mat(&lw.gate, lw.gate_scale),
                 up: mat(&lw.up, lw.up_scale),
                 down: mat(&lw.down, lw.down_scale),
+                q_lt: lt_matrix(lw.lt_q.as_ref()),
+                k_lt: lt_matrix(lw.lt_k.as_ref()),
+                v_lt: lt_matrix(lw.lt_v.as_ref()),
+                o_lt: lt_matrix(lw.lt_o.as_ref()),
+                gate_lt: lt_matrix(lw.lt_gate.as_ref()),
+                up_lt: lt_matrix(lw.lt_up.as_ref()),
+                down_lt: lt_matrix(lw.lt_down.as_ref()),
                 input_norm: lw.input_norm.as_ptr() as *const f32,
                 post_norm: lw.post_norm.as_ptr() as *const f32,
                 qn: lw.qn.as_ptr() as *const f32,
@@ -1139,6 +1331,21 @@ impl GlimmerDflash2Runtime {
                 data: target_weights.output.as_ptr() as *const u8,
                 scale: target_weights.output_gscale,
             },
+            fc_lt: lt_matrix(weights.lt_fc.as_ref()),
+            head_lt: if lt_enabled {
+                lt_matrix(target_weights.lt_output.as_ref())
+            } else {
+                GdfLtMatrix::null()
+            },
+            lt_ctx: if lt_enabled {
+                target_weights
+                    .lt_ctx
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |c| c.raw_void())
+            } else {
+                std::ptr::null_mut()
+            },
+            lt: i32::from(lt_enabled),
             hidden_norm: weights.hidden_norm.as_ptr() as *const f32,
             norm: weights.norm.as_ptr() as *const f32,
             layers,
@@ -1164,6 +1371,10 @@ impl GlimmerDflash2Runtime {
             positions_dev,
             slot_ids_dev,
             ids_dev,
+            anchors_pinned,
+            positions_pinned,
+            slot_ids_pinned,
+            ids_pinned,
             descriptor,
             max_slots,
             max_batch,
@@ -1425,18 +1636,25 @@ impl GlimmerDflash2Runtime {
             }
         }
 
-        let anchors_raw = i32_host_bytes(anchor_tokens);
-        let positions_raw = i32_host_bytes(positions);
-        let slot_ids: Vec<i32> = slots.iter().map(|&s| s as i32).collect();
-        let slot_ids_raw = i32_host_bytes(&slot_ids);
+        let bytes = b * 4;
+        {
+            let a = &mut self.anchors_pinned.as_mut_slice()[..bytes];
+            let p = &mut self.positions_pinned.as_mut_slice()[..bytes];
+            let s = &mut self.slot_ids_pinned.as_mut_slice()[..bytes];
+            for i in 0..b {
+                a[i * 4..i * 4 + 4].copy_from_slice(&anchor_tokens[i].to_le_bytes());
+                p[i * 4..i * 4 + 4].copy_from_slice(&positions[i].to_le_bytes());
+                s[i * 4..i * 4 + 4].copy_from_slice(&(slots[i] as i32).to_le_bytes());
+            }
+        }
         self.anchors_dev
-            .copy_from_host_async(&anchors_raw, stream)
+            .copy_from_host_async(&self.anchors_pinned.as_slice()[..bytes], stream)
             .context("uploading glimmer dflash2 anchors")?;
         self.positions_dev
-            .copy_from_host_async(&positions_raw, stream)
+            .copy_from_host_async(&self.positions_pinned.as_slice()[..bytes], stream)
             .context("uploading glimmer dflash2 positions")?;
         self.slot_ids_dev
-            .copy_from_host_async(&slot_ids_raw, stream)
+            .copy_from_host_async(&self.slot_ids_pinned.as_slice()[..bytes], stream)
             .context("uploading glimmer dflash2 slot_ids")?;
 
         let key = (b, draft_k);
@@ -1464,6 +1682,12 @@ impl GlimmerDflash2Runtime {
         }
         if self.graphs_enabled {
             if !self.graphs.contains_key(&key) {
+                // Every cublasLt bucket executed inside capture must be
+                // prewarmed BEFORE StreamCaptureGuard::begin (host-side plan
+                // build / heuristic query only outside capture).
+                if self.descriptor.lt != 0 {
+                    Self::prewarm_lt_buckets(target_weights, b, draft_k)?;
+                }
                 stream.sync().context("syncing before glimmer dflash2 graph capture")?;
                 match Self::capture_graph(&self.descriptor, b, draft_k, stream) {
                     Ok(exec) => {
@@ -1501,11 +1725,15 @@ impl GlimmerDflash2Runtime {
         }
 
         let n = b * draft_k;
-        let mut raw = vec![0u8; n * 4];
-        self.ids_dev
-            .copy_range_to_host_async(0, &mut raw, stream)
-            .context("downloading glimmer dflash2 proposals")?;
+        let bytes = n * 4;
+        {
+            let dst = &mut self.ids_pinned.as_mut_slice()[..bytes];
+            self.ids_dev
+                .copy_range_to_host_async(0, dst, stream)
+                .context("downloading glimmer dflash2 proposals")?;
+        }
         stream.sync().context("syncing glimmer dflash2 proposal download")?;
+        let raw = &self.ids_pinned.as_slice()[..bytes];
         let mut out = Vec::with_capacity(b);
         for bi in 0..b {
             let mut row = Vec::with_capacity(draft_k);
@@ -1521,6 +1749,37 @@ impl GlimmerDflash2Runtime {
             out.push(row);
         }
         Ok(out)
+    }
+
+    /// Prewarm every cublasLt GEMM bucket `forward(b, draft_k)` executes:
+    /// attention (q/k/v/o), MLP (gate/up/down) and the shared LM head.
+    fn prewarm_lt_buckets(
+        target_weights: &GlimmerWeights,
+        b: usize,
+        draft_k: usize,
+    ) -> Result<()> {
+        let Some(ctx) = target_weights.lt_ctx.as_ref() else {
+            return Ok(());
+        };
+        let rows = b * DF2_BLOCK_SIZE;
+        let out_rows = b * draft_k;
+        let mut buckets = vec![
+            (rows, DF2_Q_DIM, DF2_HIDDEN),
+            (rows, DF2_KV_DIM, DF2_HIDDEN),
+            (rows, DF2_HIDDEN, DF2_Q_DIM),
+            (rows, DF2_INTERMEDIATE, DF2_HIDDEN),
+            (rows, DF2_HIDDEN, DF2_INTERMEDIATE),
+        ];
+        if out_rows >= DF2_CUBLASLT_MIN_ROWS {
+            buckets.push((out_rows, DF2_VOCAB, DF2_HIDDEN));
+        }
+        for (r, out_dim, in_dim) in buckets {
+            ctx.prewarm(r, out_dim, in_dim, false)
+                .with_context(|| {
+                    format!("prewarming glimmer dflash2 lt bucket ({r}, {out_dim}, {in_dim})")
+                })?;
+        }
+        Ok(())
     }
 
     fn capture_graph(
@@ -1623,6 +1882,19 @@ mod tests {
             assert_eq!(adaptive_draft_k(b, 0.9), k);
             assert_eq!(adaptive_draft_k(b, 0.6), k - 1)
         }
+    }
+
+    #[test]
+    fn draft_k_b1_allows_12_to_15() {
+        for rate in [0.25, 0.4, 0.5, 0.55, 0.8, 1.0] {
+            let k = adaptive_draft_k(1, rate);
+            assert!((12..=15).contains(&k), "b=1 rate={rate} -> k={k}");
+        }
+        assert_eq!(adaptive_draft_k(1, 0.9), 15);
+        assert_eq!(adaptive_draft_k(1, 0.6), 14);
+        assert_eq!(adaptive_draft_k(1, 0.5), 12);
+        // BARBATOS_GLIMMER_DFLASH2_K caps it at <= 15; full range reachable.
+        assert_eq!(adaptive_draft_k(1, 1.0).min(15), 15);
     }
 
     #[test]
