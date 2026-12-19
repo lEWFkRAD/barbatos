@@ -231,6 +231,45 @@ int32_t barbatos_glimmer_lt_swiglu_quant_bf16_ex(
     int32_t n_ff,
     void* stream);
 
+// Fused BF16 sublayer post-processing + next-sublayer RMSNorm + NVFP4 quantize in ONE
+// shared-memory pass (pairs with a BF16 cublasLt O_proj / Down output):
+//   1. load sublayer_bf16 [rows, k] -> FP32 SMEM, apply rank-0/1/2 ablation (exact same math
+//      as barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32);
+//   2. inv_post = 1 / sqrt(mean(y^2) + post_eps);
+//      residual_inout_f32[row, j] += y[j] * inv_post * post_norm_w_f32[j]  (IN-PLACE), and
+//      the updated residual x_new is kept in SMEM (ZERO global re-read);
+//   3. inv_next = rsqrt(mean(x_new^2) + next_eps);
+//      y_next[j] = (x_new[j] * inv_next) * next_norm_w_f32[j];
+//   4. static_next_gscale > 0.0f: ONE kernel launch total, quantizes y_next directly from
+//      SMEM to dst_codes [rows, k/2] + 128x4 swizzled UE4M3 dst_swizzled_scales (padded rows
+//      zeroed inline, no cudaMemsetAsync) and writes dst_a_gscale_dev[0] = static_next_gscale
+//      ([1] = 0.0f). x_norm_scratch_opt is ignored (may be NULL).
+//      static_next_gscale <= 0.0f: dynamic tensor amax; writes y_next to x_norm_scratch_opt
+//      (REQUIRED, rows*k floats) with fused atomicMax of |y_next| into dst_a_gscale_dev[1],
+//      then quantizes via k_lt_quant_f32; dst_a_gscale_dev[0] = amax / 2688.0.
+// Ablate_rank must be 0, 1 or 2 (NULL ablate_v/s with rank > 0 is treated as rank 0).
+// Requires k % 64 == 0, k <= 12288, 8-byte aligned sublayer_bf16, 16-byte aligned norm/residual
+// vectors. Outputs (residual_inout_f32, codes, scales, gscale) are bit-identical to
+// post_ablate_rmsnorm_add_bf16_in_f32 -> lt_rmsnorm_quant_f32. Zero host sync; CUDA-Graph safe.
+int32_t barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+    const void* sublayer_bf16,
+    const float* post_norm_w_f32,
+    const float* ablate_v_f32,
+    const float* ablate_s_f32,
+    int32_t ablate_rank,
+    float post_eps,
+    float* residual_inout_f32,
+    const float* next_norm_w_f32,
+    float next_eps,
+    float static_next_gscale,
+    float* x_norm_scratch_opt,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_a_gscale_dev,
+    int32_t rows,
+    int32_t k,
+    void* stream);
+
 // ---- 4. GEMM entry points (CUDA-Graph safe) ----------------------------------------------------
 
 // C[M, N] = alpha * B[N, K] * A[K, M]^T style row-major GEMM:

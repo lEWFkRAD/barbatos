@@ -342,6 +342,43 @@ int32_t barbatos_glimmer_logits_softcap_f32(
     void* stream
 );
 
+// ---- 6b. Fused logit softcap + sample (read-only logits; BF16 or F32 input) -----------------
+
+// Fused final-logit softcap + greedy argmax / temperature+min_p+top_k+top_p sampling.
+// `sample_params_dev` is NULL (greedy) or a 16-byte-aligned array of 32-byte parameter
+// structs (binary-compatible with BarbatosTopKpParams):
+//     { float inv_temp; float min_p; float top_p; int32_t top_k;
+//       uint64_t seed; uint32_t per_row; uint32_t pad; }
+// When params[0].per_row != 0, params[row] is used; otherwise params[0] is shared by all rows.
+// Greedy when params is NULL, inv_temp <= 0, or top_k == 1.
+// Every logit is transformed in registers as v = softcap * tanhf((v * output_multiplier) /
+// softcap) (or v * output_multiplier when softcap <= 0) with strict IEEE tanhf, so logits are
+// NEVER modified in global memory and ties/saturation match the softcap_f32 path bit-for-bit.
+// `_f32` reads FP32 logits [rows, n_vocab]; `_bf16` reads BF16 logits [rows, n_vocab]
+// (same math after widening, halving LM-head read traffic: 414 MB -> 207 MB at B=512).
+// CUDA-Graph capturable, zero host sync.
+int32_t barbatos_glimmer_softcap_and_sample_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t n_vocab,
+    float output_multiplier,
+    float softcap,
+    const void* sample_params_dev,
+    void* stream
+);
+
+int32_t barbatos_glimmer_softcap_and_sample_bf16(
+    const void* logits_bf16,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t n_vocab,
+    float output_multiplier,
+    float softcap,
+    const void* sample_params_dev,
+    void* stream
+);
+
 // ---- 7. Greedy argmax ---------------------------------------------------------------------
 
 // out_ids[row] = argmax_j logits[row, j] (ties resolved to the smallest index).

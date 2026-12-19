@@ -43,7 +43,7 @@ use barbatos_cuda_sys::{check, ffi, CudaStream};
 use barbatos_loader::BasaltContainer;
 
 use super::dflash2::{
-    adaptive_draft_k, verify_drafts_greedy, GlimmerDflash2Runtime, DF2_MAX_BATCH,
+    adaptive_draft_k, ring_slots_for, verify_drafts_greedy, GlimmerDflash2Runtime, DF2_MAX_BATCH,
     DF2_MAX_DRAFT_K, DF2_PACK_PATH,
 };
 use super::forward::{
@@ -65,7 +65,11 @@ pub const GLIMMER_DEFAULT_MAX_NEW_TOKENS: usize = 1024;
 pub const GLIMMER_MIN_PREFIX_REUSE: usize = 16;
 
 /// Hard upper bound on executor slots (matches `glimmer_server::GLIMMER_MAX_SLOTS`).
-pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 512;
+pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 640;
+/// Minimum LM-head / logits sample-row capacity when a DFlash-2 drafter is
+/// loaded (covers `B=16 * (k=4 + 1) = 80` and `B=8 * (k=6 + 1) = 56` verify
+/// batches even on a small 32-slot server).
+pub const GLIMMER_DFLASH2_MIN_SAMPLE_ROWS: usize = 128;
 /// Env var selecting the DFlash-2 sidecar pack (`off`/empty disables).
 pub const GLIMMER_DFLASH2_ENV: &str = "BARBATOS_GLIMMER_DFLASH2";
 /// Env override for the maximum speculative draft length (`1..=15`).
@@ -801,6 +805,15 @@ pub struct Dflash2SpecPlan {
 /// scratch.max_slots)`), and `adaptive_draft_k` yields `k >= 1`.
 ///
 /// `committed_lens` is indexed by slot id (`df2.committed_len(slot)`).
+///
+/// `ring_slots` is the number of DFlash-2 context rings. Slots with
+/// `slot_id >= ring_slots` always run normal non-speculative target decode, so
+/// if any active decode slot is outside the ring the whole step falls back to
+/// [`GlimmerExecutor::step_normal`] (clean skip, zero drafter work).
+///
+/// `draft_k` is clamped to `floor(max_rows / n) - 1` before the zero check, so
+/// tight row budgets shorten the draft instead of disabling speculation.
+#[allow(clippy::too_many_arguments)]
 pub fn can_speculate_batch(
     dflash2_loaded: bool,
     slots: &[GlimmerSlotRuntime],
@@ -810,6 +823,7 @@ pub fn can_speculate_batch(
     max_b: usize,
     max_k: usize,
     accept_rate: f64,
+    ring_slots: usize,
 ) -> Option<Dflash2SpecPlan> {
     if !dflash2_loaded
         || slots.is_empty()
@@ -817,6 +831,7 @@ pub fn can_speculate_batch(
         || max_rows == 0
         || max_b == 0
         || max_k == 0
+        || ring_slots == 0
     {
         return None;
     }
@@ -827,7 +842,13 @@ pub fn can_speculate_batch(
     for s in slots {
         match s.state {
             GlimmerSlotState::Prefill => return None,
-            GlimmerSlotState::Decode => decode.push(s),
+            GlimmerSlotState::Decode => {
+                // Slots beyond the drafter's context rings run normal decode.
+                if s.slot_id >= ring_slots {
+                    return None;
+                }
+                decode.push(s);
+            }
             GlimmerSlotState::Free | GlimmerSlotState::Finished => {}
         }
     }
@@ -857,9 +878,11 @@ pub fn can_speculate_batch(
         min_remaining = min_remaining.min(remaining);
     }
 
+    let row_cap_k = (max_rows / n).saturating_sub(1);
     let draft_k = adaptive_draft_k(n, accept_rate)
         .min(max_k)
-        .min(min_remaining - 1);
+        .min(min_remaining - 1)
+        .min(row_cap_k);
     if draft_k == 0 {
         return None;
     }
@@ -871,9 +894,7 @@ pub fn can_speculate_batch(
         }
     }
     let rows = n * (draft_k + 1);
-    if rows > max_rows {
-        return None;
-    }
+    debug_assert!(rows <= max_rows);
 
     Some(Dflash2SpecPlan {
         slots: decode.iter().map(|s| s.slot_id).collect(),
@@ -1359,23 +1380,34 @@ impl GlimmerExecutor {
                 .with_format(config.kv_format);
         let layout = GlimmerKvLayout::compute(&geom, &kv_cfg)?;
         let kv_pool = GlimmerKvPoolGpu::new(layout, &stream)?;
+        // Verification rows are all sampled, so a DFlash-2 server needs logits
+        // for up to 128 sample rows even when it has only 32 sessions.
+        let max_sample_rows = if resolved_dflash2_path.is_some() {
+            config.max_slots.max(GLIMMER_DFLASH2_MIN_SAMPLE_ROWS)
+        } else {
+            config.max_slots
+        };
         let mut scratch = GlimmerScratch::alloc(
             &geom,
             kv_pool.max_slots,
             max_rows,
             config.max_slots,
+            max_sample_rows,
             &stream,
         )?;
         if config.capture_taps {
             scratch.ensure_taps()?;
         }
         let dflash2 = match resolved_dflash2_path.as_ref() {
-            Some(path) => Some(
-                GlimmerDflash2Runtime::load(path, &weights, config.max_slots, &stream)
-                    .with_context(|| {
-                        format!("loading glimmer dflash2 pack {}", path.display())
-                    })?,
-            ),
+            Some(path) => {
+                let ring_slots = ring_slots_for(config.max_slots, dflash2_max_b);
+                Some(
+                    GlimmerDflash2Runtime::load(path, &weights, ring_slots, &stream)
+                        .with_context(|| {
+                            format!("loading glimmer dflash2 pack {}", path.display())
+                        })?,
+                )
+            }
             None => None,
         };
         let stop = GlimmerStopConfig::from_geometry(&geom);
@@ -1453,7 +1485,29 @@ impl GlimmerExecutor {
         sampling: GlimmerSamplingParams,
         max_new_tokens: usize,
     ) -> Result<usize> {
-        let slot = self.pool.free_slot().ok_or_else(|| {
+        let ring_slots = self
+            .dflash2
+            .as_ref()
+            .map(|d| d.ring_slots())
+            .unwrap_or(0);
+        // When DFlash-2 is loaded and we have low concurrency, prefer a slot
+        // inside `0..ring_slots` (Free first, then Finished) so low-batch
+        // requests never get pushed above `ring_slots` after 16 prior turns.
+        let slot = if ring_slots > 0 && self.pool.stats().active < ring_slots {
+            self.pool.slots[..ring_slots]
+                .iter()
+                .find(|s| s.state == GlimmerSlotState::Free)
+                .or_else(|| {
+                    self.pool.slots[..ring_slots]
+                        .iter()
+                        .find(|s| s.state == GlimmerSlotState::Finished)
+                })
+                .map(|s| s.slot_id)
+                .or_else(|| self.pool.free_slot())
+        } else {
+            self.pool.free_slot()
+        }
+        .ok_or_else(|| {
             anyhow!(
                 "GlimmerExecutor: no free slots (max_slots={})",
                 self.config.max_slots
@@ -1486,13 +1540,21 @@ impl GlimmerExecutor {
         }
         self.pool
             .admit_at(slot, prompt, sampling, max_new_tokens, start_pos)?;
-        if let Some(df2) = self.dflash2.as_mut() {
-            df2.clear_slot_ring(slot, &self.stream)?;
+        let in_ring = self
+            .dflash2
+            .as_ref()
+            .map_or(false, |df2| slot < df2.ring_slots());
+        if in_ring {
+            if let Some(df2) = self.dflash2.as_mut() {
+                df2.clear_slot_ring(slot, &self.stream)?;
+            }
         }
         if slot < self.slot_df2_synced.len() {
             // A reused prefix (start_pos > 0) with a loaded drafter starts
             // unsynced; a fresh position-0 admit has an empty synced ring.
-            self.slot_df2_synced[slot] = self.dflash2.is_none() || start_pos == 0;
+            // Slots beyond the drafter's rings are always unsynced.
+            self.slot_df2_synced[slot] =
+                self.dflash2.is_none() || (in_ring && start_pos == 0);
         }
         Ok(slot)
     }
@@ -1501,7 +1563,9 @@ impl GlimmerExecutor {
     pub fn release(&mut self, slot: usize) {
         self.pool.release(slot);
         if let Some(df2) = self.dflash2.as_mut() {
-            let _ = df2.reset_slot(slot);
+            if slot < df2.ring_slots() {
+                let _ = df2.reset_slot(slot);
+            }
         }
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = true;
@@ -1533,8 +1597,13 @@ impl GlimmerExecutor {
                 .collect();
             // Every verify row is sampled, so both the flat-row and sample-row
             // capacities bound the verification batch.
-            let max_rows_budget = self.scratch.max_rows.min(self.scratch.max_slots);
+            let max_rows_budget = self.scratch.max_rows.min(self.scratch.sizes.max_sample_rows);
             let rate = self.dflash2_rolling_accept_rate();
+            let ring_slots = self
+                .dflash2
+                .as_ref()
+                .map(|d| d.ring_slots())
+                .unwrap_or(0);
             if let Some(plan) = can_speculate_batch(
                 true,
                 &self.pool.slots,
@@ -1544,6 +1613,7 @@ impl GlimmerExecutor {
                 self.dflash2_max_b,
                 self.config.dflash2_max_k,
                 rate,
+                ring_slots,
             ) {
                 return self.step_speculative(&plan);
             }
@@ -1581,11 +1651,20 @@ impl GlimmerExecutor {
         // slots unsynced so speculation skips them until re-admission.
         let (n_active_slots, n_prefill_slots) = batch_slot_counts(&batch);
         let has_df2_taps = self.dflash2.is_some() && self.scratch.tap_out.is_some();
+        let ring_slots = self
+            .dflash2
+            .as_ref()
+            .map(|d| d.ring_slots())
+            .unwrap_or(0);
+        // Slots >= ring_slots run normal target decode; if the batch has no
+        // ring-backed slot at all, skip the tap copy entirely.
+        let any_ring_slot = batch.rows.iter().any(|r| r.slot < ring_slots);
         let commit_taps = should_commit_dflash2_taps(
             has_df2_taps,
             n_active_slots,
             self.dflash2_max_b,
-        ) && n_prefill_slots <= self.dflash2_max_b;
+        ) && n_prefill_slots <= self.dflash2_max_b
+            && any_ring_slot;
         let suppress_taps = has_df2_taps && !commit_taps;
 
         let tokens = batch.tokens();
@@ -1689,7 +1768,7 @@ impl GlimmerExecutor {
         }
         fwd_result?;
 
-        // ---- Commit DFlash-2 taps (low batch only) ----
+        // ---- Commit DFlash-2 taps (low batch, ring-backed slots only) ----
         if has_df2_taps {
             if commit_taps {
                 self.commit_dflash2_taps_for_batch(&batch)?;
@@ -1764,6 +1843,15 @@ impl GlimmerExecutor {
             let n_tokens = j - i;
             let pos_start = batch.rows[i].pos as usize;
             if let Some(df2) = self.dflash2.as_mut() {
+                if slot >= df2.ring_slots() {
+                    // Out-of-ring slots run normal target decode with zero
+                    // drafter work; make sure speculation never picks them.
+                    if slot < self.slot_df2_synced.len() {
+                        self.slot_df2_synced[slot] = false;
+                    }
+                    i = j;
+                    continue;
+                }
                 let committed = df2.committed_len(slot);
                 let effective_pos = if committed == pos_start {
                     Some(pos_start)
@@ -1813,6 +1901,16 @@ impl GlimmerExecutor {
             || plan.rows != plan.slots.len() * (plan.draft_k + 1)
         {
             bail!("glimmer dflash2 step_speculative: malformed plan");
+        }
+        let ring_slots = self
+            .dflash2
+            .as_ref()
+            .map(|d| d.ring_slots())
+            .unwrap_or(0);
+        if plan.slots.iter().any(|&s| s >= ring_slots) {
+            bail!(
+                "glimmer dflash2 step_speculative: plan slot outside drafter rings (ring_slots={ring_slots})"
+            );
         }
         let k = plan.draft_k;
         let row_stride = k + 1;
@@ -1983,7 +2081,7 @@ impl GlimmerExecutor {
                 .as_mut()
                 .ok_or_else(|| anyhow!("glimmer dflash2 speculative: drafter not loaded"))?;
             for (slot, pos_start, n_commit, row0) in commits {
-                if n_commit == 0 {
+                if n_commit == 0 || slot >= df2.ring_slots() {
                     continue;
                 }
                 let committed = df2.committed_len(slot);
@@ -2620,9 +2718,9 @@ mod tests {
     #[test]
     fn executor_config_defaults_and_validation() {
         let cfg = GlimmerExecutorConfig::default();
-        assert_eq!(cfg.max_slots, 64);
+        assert_eq!(cfg.max_slots, 640);
         assert_eq!(cfg.prefill_chunk, 512);
-        assert_eq!(cfg.scratch_rows(), 512);
+        assert_eq!(cfg.scratch_rows(), 640);
         assert_eq!(cfg.kv_format, GlimmerKvFormat::Nvfp4);
         cfg.validate().unwrap();
 
@@ -2637,7 +2735,7 @@ mod tests {
         assert!(c.validate().is_err(), "prefill_chunk 4096 > scratch_rows 2048");
         let c = GlimmerExecutorConfig {
             max_rows: 128,
-            max_slots: 512 - 1,
+            max_slots: 640 - 1,
             prefill_chunk: 128,
             ..cfg.clone()
         };
@@ -2658,6 +2756,15 @@ mod tests {
             ..cfg.clone()
         };
         assert!(c.validate().is_ok());
+        // B=640 default scratch layout: 2048 rows >= 640 decode rows.
+        let c640 = GlimmerExecutorConfig {
+            max_slots: 640,
+            max_rows: 0,
+            prefill_chunk: 512,
+            ..cfg.clone()
+        };
+        assert_eq!(c640.scratch_rows(), 640);
+        c640.validate().unwrap();
         // invalid pieces
         assert!(GlimmerExecutorConfig { max_slots: 0, ..cfg.clone() }.validate().is_err());
         assert!(GlimmerExecutorConfig { max_ctx: 0, ..cfg.clone() }.validate().is_err());
@@ -2676,22 +2783,45 @@ mod tests {
             assert_eq!(cfg.dflash2_max_k, GLIMMER_DFLASH2_DEFAULT_K);
             assert_eq!(cfg.dflash2_max_k, 8);
         }
-        assert_eq!(GLIMMER_EXECUTOR_MAX_SLOTS, 512);
+        assert_eq!(GLIMMER_EXECUTOR_MAX_SLOTS, 640);
+        assert_eq!(GLIMMER_DFLASH2_MIN_SAMPLE_ROWS, 128);
         let big = GlimmerExecutorConfig {
-            max_slots: 512,
-            max_rows: 512,
-            prefill_chunk: 512,
+            max_slots: 640,
+            max_rows: 640,
+            prefill_chunk: 640,
             ..cfg.clone()
         };
         big.validate().unwrap();
         assert!(GlimmerExecutorConfig {
-            max_slots: 513,
-            max_rows: 512,
-            prefill_chunk: 512,
-            ..cfg
+            max_slots: 641,
+            max_rows: 640,
+            prefill_chunk: 640,
+            ..cfg.clone()
         }
         .validate()
         .is_err());
+        // Unified B=256 server + DFlash-2 max_b=16 allocates only 16 rings.
+        assert_eq!(ring_slots_for(256, 16), 16);
+        assert_eq!(ring_slots_for(640, 16), 16);
+        assert_eq!(ring_slots_for(640, 32), 32);
+        // DFlash-2 logits sample-row budget covers B=16 * (4+1) = 80.
+        assert!(GLIMMER_DFLASH2_MIN_SAMPLE_ROWS >= 80);
+        // Slot pool admits the lowest free slot id first (0,1,2,...), so
+        // active low-concurrency sessions always live inside the ring.
+        let mut pool = GlimmerSlotPool::new(64, 4096);
+        for expected in 0..20usize {
+            let id = pool
+                .admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 8)
+                .unwrap();
+            assert_eq!(id, expected, "lowest free slot id");
+        }
+        for id in 0..20usize {
+            pool.release(id);
+        }
+        assert_eq!(
+            pool.admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 8).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -2767,7 +2897,7 @@ mod tests {
     fn can_speculate_batch_policy_and_bounds() {
         let slots = spec_slots(1, 10, 100);
         let committed = vec![10usize; 1];
-        let plan = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9).unwrap();
+        let plan = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9, 16).unwrap();
         assert_eq!(plan.slots, vec![0]);
         assert_eq!(plan.draft_k, 8, "min(adaptive 15, max_k 8)");
         assert_eq!(plan.rows, 9);
@@ -2775,45 +2905,46 @@ mod tests {
         assert_eq!(plan.positions, vec![10]);
 
         // max_k caps adaptive (B=1 high rate adaptive cap is 15).
-        let p15 = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 100, 0.9).unwrap();
+        let p15 = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 100, 0.9, 16).unwrap();
         assert_eq!(p15.draft_k, 15);
         assert_eq!(p15.rows, 16);
 
         // Batched adaptive K (B=16 cap 4; B=4 cap 10 with rate 0.5 -> 10/2=5).
         let b16 = spec_slots(16, 10, 100);
         let c16 = vec![10usize; 16];
-        let p = can_speculate_batch(true, &b16, &c16, 4096, 512, 16, 8, 0.9).unwrap();
+        let p = can_speculate_batch(true, &b16, &c16, 4096, 512, 16, 8, 0.9, 16).unwrap();
         assert_eq!(p.draft_k, 4);
         assert_eq!(p.rows, 16 * 5);
         let b4 = spec_slots(4, 10, 100);
         let c4 = vec![10usize; 4];
-        let p = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 8, 0.5).unwrap();
+        let p = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 8, 0.5, 16).unwrap();
         assert_eq!(p.draft_k, 5);
 
         // min_remaining_budget - 1 caps k.
         let tight = spec_slots(1, 10, 3);
-        let p = can_speculate_batch(true, &tight, &[10], 4096, 64, 16, 8, 0.9).unwrap();
+        let p = can_speculate_batch(true, &tight, &[10], 4096, 64, 16, 8, 0.9, 16).unwrap();
         assert_eq!(p.draft_k, 2);
 
         // Rejections.
-        assert!(can_speculate_batch(false, &slots, &committed, 4096, 64, 16, 8, 0.9).is_none());
-        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.1).is_none());
-        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 0, 8, 0.9).is_none());
-        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 0, 0.9).is_none());
+        assert!(can_speculate_batch(false, &slots, &committed, 4096, 64, 16, 8, 0.9, 16).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.1, 16).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 0, 8, 0.9, 16).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 0, 0.9, 16).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9, 0).is_none());
         // Prefill present blocks speculation for the whole batch.
         let mut mixed = spec_slots(1, 10, 100);
         mixed.push(admitted(1, &[1, 2, 3], 100));
-        assert!(can_speculate_batch(true, &mixed, &[10, 0], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &mixed, &[10, 0], 4096, 64, 16, 8, 0.9, 16).is_none());
         // Committed length must equal pos.
-        assert!(can_speculate_batch(true, &slots, &[9], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &slots, &[9], 4096, 64, 16, 8, 0.9, 16).is_none());
         // pos >= 1.
         let at_zero = spec_slots(1, 0, 100);
-        assert!(can_speculate_batch(true, &at_zero, &[0], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &at_zero, &[0], 4096, 64, 16, 8, 0.9, 16).is_none());
         // remaining budget >= 2 both at max_new and via generated.len().
-        assert!(can_speculate_batch(true, &spec_slots(1, 10, 1), &[10], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &spec_slots(1, 10, 1), &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
         let mut used = spec_slots(1, 10, 5);
         used[0].generated = vec![1, 2, 3, 4];
-        assert!(can_speculate_batch(true, &used, &[10], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &used, &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
         // Non-greedy rejected; top_k == 1 counts as greedy.
         let mut sampled = spec_slots(1, 10, 100);
         sampled[0].sampling = GlimmerSamplingParams {
@@ -2823,19 +2954,81 @@ mod tests {
             min_p: 0.0,
             seed: 1,
         };
-        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
         sampled[0].sampling.top_k = 1;
-        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9).is_some());
+        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_some());
         // Context bound: pos + k + 1 < max_ctx (strict).
-        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 1, 64, 16, 8, 0.9).is_none());
-        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 2, 64, 16, 8, 0.9).is_some());
-        // Row budget: n * (k + 1) <= max_rows (B=4 @ rate 0.5 -> k=5, 24 rows).
+        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 1, 64, 16, 8, 0.9, 16).is_none());
+        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 2, 64, 16, 8, 0.9, 16).is_some());
+        // Row budget clamps draft_k to floor(max_rows / n) - 1 instead of
+        // rejecting: B=4 @ rate 0.5 wants k=5 (24 rows).
         let b4c = vec![10usize; 4];
-        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 23, 16, 8, 0.5).is_none());
-        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 24, 16, 8, 0.5).is_some());
+        let p = can_speculate_batch(true, &b4, &b4c, 4096, 23, 16, 8, 0.5, 16).unwrap();
+        assert_eq!(p.draft_k, 4, "floor(23/4)-1 = 4");
+        assert_eq!(p.rows, 4 * 5);
+        let p = can_speculate_batch(true, &b4, &b4c, 4096, 24, 16, 8, 0.5, 16).unwrap();
+        assert_eq!(p.draft_k, 5);
+        assert_eq!(p.rows, 24);
+        // No room for even one draft row -> None.
+        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 7, 16, 8, 0.5, 16).is_none());
+        assert!(can_speculate_batch(true, &b4, &b4c, 4096, 8, 16, 8, 0.5, 16).is_some());
         // Batch cap.
         let b2 = spec_slots(2, 10, 100);
-        assert!(can_speculate_batch(true, &b2, &[10, 10], 4096, 64, 1, 8, 0.9).is_none());
+        assert!(can_speculate_batch(true, &b2, &[10, 10], 4096, 64, 1, 8, 0.9, 16).is_none());
+    }
+
+    #[test]
+    fn can_speculate_batch_clamps_tight_b_max_slots_32() {
+        // Regression: a 32-slot DFlash-2 server with B=4 used to disable
+        // speculation entirely (`4*(8+1) = 36 > 32`). Now draft_k clamps.
+        let b4 = spec_slots(4, 10, 100);
+        let c4 = vec![10usize; 4];
+        let p = can_speculate_batch(true, &b4, &c4, 4096, 32, 16, 8, 0.9, 16).unwrap();
+        assert_eq!(p.draft_k, 7, "floor(32/4)-1 = 7");
+        assert_eq!(p.rows, 32);
+
+        // With the 128-row DFlash-2 logits budget, B=4/8/16 run full adaptive K.
+        let b4 = spec_slots(4, 10, 100);
+        let p = can_speculate_batch(true, &b4, &vec![10; 4], 4096, 128, 16, 8, 0.9, 16).unwrap();
+        assert_eq!(p.draft_k, 8, "max_k=8 caps adaptive B=4 k=10");
+        let b8 = spec_slots(8, 10, 100);
+        let p = can_speculate_batch(true, &b8, &vec![10; 8], 4096, 128, 16, 8, 0.9, 16).unwrap();
+        assert_eq!(p.draft_k, 6);
+        assert_eq!(p.rows, 8 * 7);
+        let b16 = spec_slots(16, 10, 100);
+        let p = can_speculate_batch(true, &b16, &vec![10; 16], 4096, 128, 16, 8, 0.9, 16).unwrap();
+        assert_eq!(p.draft_k, 4);
+        assert_eq!(p.rows, 16 * 5);
+    }
+
+    #[test]
+    fn can_speculate_batch_skips_slots_outside_drafter_rings() {
+        // Ring of 2: decoding slots 0,1 speculate; idle high slots are ignored.
+        let mut slots = spec_slots(2, 10, 100);
+        slots.push(GlimmerSlotRuntime::new(2));
+        let committed = vec![10usize; 3];
+        let p = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9, 2).unwrap();
+        assert_eq!(p.slots, vec![0, 1]);
+
+        // A decoding slot with id >= ring_slots forces normal non-speculative
+        // target decode for the step (clean skip, no drafter call).
+        let mut slots = spec_slots(3, 10, 100);
+        slots[0].slot_id = 0;
+        slots[1].slot_id = 1;
+        slots[2].slot_id = 2;
+        let committed = vec![10usize; 3];
+        assert!(can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 8, 0.9, 2).is_none());
+        // Ring cap smaller than batch cap is also rejected above ring_slots.
+        let rings = ring_slots_for(256, 16);
+        assert_eq!(rings, 16);
+        let b16 = spec_slots(16, 10, 100);
+        assert!(
+            can_speculate_batch(true, &b16, &vec![10; 16], 4096, 128, 16, 8, 0.9, rings).is_some()
+        );
+        let b17 = spec_slots(17, 10, 100);
+        assert!(
+            can_speculate_batch(true, &b17, &vec![10; 17], 4096, 128, 16, 8, 0.9, rings).is_none()
+        );
     }
 
     #[test]

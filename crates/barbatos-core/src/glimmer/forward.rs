@@ -417,6 +417,67 @@ fn lt_rmsnorm_quant_f32(
     )
 }
 
+/// Fused BF16 post-ablate + post-RMSNorm + in-place residual add + next
+/// sublayer RMSNorm + cublasLt NVFP4 quantize in ONE SMEM pass.
+#[allow(clippy::too_many_arguments)]
+fn lt_post_add_rmsnorm_quant_bf16(
+    sublayer_bf16: *const c_void,
+    post_norm_w: *const f32,
+    ablate_v: Option<*const f32>,
+    ablate_s: Option<*const f32>,
+    ablate_rank: usize,
+    post_eps: f32,
+    next_norm_w: *const f32,
+    next_eps: f32,
+    static_next_gscale: f32,
+    scratch: &mut GlimmerScratch,
+    rows: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let codes_need = lt_act_codes_bytes(rows, k);
+    let scales_need = lt_act_scales_bytes(rows, k);
+    if codes_need > scratch.lt_act_codes.bytes() as u64
+        || scales_need > scratch.lt_act_scales.bytes() as u64
+    {
+        bail!(
+            "glimmer cublasLt fused post_add+rmsnorm_quant scratch too small for rows={rows}, k={k}"
+        );
+    }
+    let v_ptr: *const f32 = ablate_v.unwrap_or(std::ptr::null());
+    let s_ptr: *const f32 = ablate_s.unwrap_or(std::ptr::null());
+    let x_mut = f32m(&mut scratch.x);
+    let x_norm_opt = if static_next_gscale > 0.0 {
+        std::ptr::null_mut()
+    } else {
+        f32m(&mut scratch.x_norm)
+    };
+    check_rc(
+        "barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16",
+        unsafe {
+            ffi::barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+                sublayer_bf16,
+                post_norm_w,
+                v_ptr,
+                s_ptr,
+                ablate_rank as i32,
+                post_eps,
+                x_mut,
+                next_norm_w,
+                next_eps,
+                static_next_gscale,
+                x_norm_opt,
+                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                k as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
 /// Fused SwiGLU on BF16 `[rows, 2*n_ff]` + direct NVFP4 quantize.
 /// When `static_a_gscale > 0.0`, executes in a single pass reading GateUp BF16 once.
 fn lt_swiglu_quant_bf16_ex(
@@ -880,6 +941,8 @@ fn attn_sublayer_lt(
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    prequantized_input: bool,
+    fuse_next_ffn_quant: bool,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -896,16 +959,19 @@ fn attn_sublayer_lt(
         bail!("glimmer forward: layer {layer} has no KV pointer table");
     }
 
-    // 1. Fused attn_norm + cublasLt NVFP4 activation quantize for QKVG.
-    lt_rmsnorm_quant_f32(
-        scratch,
-        f32p(&lw.attn_norm),
-        geom.rms_norm_eps,
-        0.0,
-        rows,
-        geom.n_embd,
-        stream,
-    )?;
+    // 1. Fused attn_norm + cublasLt NVFP4 activation quantize for QKVG
+    //    (skipped when the previous layer's fused Down post-add already populated it).
+    if !prequantized_input {
+        lt_rmsnorm_quant_f32(
+            scratch,
+            f32p(&lw.attn_norm),
+            geom.rms_norm_eps,
+            0.0,
+            rows,
+            geom.n_embd,
+            stream,
+        )?;
+    }
 
     // 2. ONE GEMM for Q, K, V and attn_gate -> BF16 [rows, 8704].
     let qkvg_out = scratch.lt_qkvg_bf16.as_mut_ptr();
@@ -966,8 +1032,9 @@ fn attn_sublayer_lt(
         stream,
     )?;
 
-    // 6. Fused post-ablate + post-norm + residual add from BF16.
-    let sub = scratch.lt_o_bf16.as_ptr() as *const u16;
+    // 6. Fused post-ablate + post-norm + residual add from BF16
+    //    (and when the FFN runs on cublasLt, immediately pre-quantize ffn_norm in SMEM!).
+    let sub = scratch.lt_o_bf16.as_ptr();
     let norm_w = f32p(&lw.post_attn_norm);
     let rank = lw.attn_ablation_rank();
     let (av, as_) = match (&lw.ablate_attn, rank) {
@@ -977,17 +1044,40 @@ fn attn_sublayer_lt(
         ),
         _ => (None, None),
     };
-    post_norm_add_bf16(
-        sub,
-        norm_w,
-        av,
-        as_,
-        rank,
-        scratch,
-        rows,
-        geom.post_norm_eps,
-        stream,
-    )
+    if fuse_next_ffn_quant {
+        let gate_static = if weights.static_mlp_scale {
+            lw.ffn_gate_input_scale
+        } else {
+            0.0
+        };
+        lt_post_add_rmsnorm_quant_bf16(
+            sub,
+            norm_w,
+            av,
+            as_,
+            rank,
+            geom.post_norm_eps,
+            f32p(&lw.ffn_norm),
+            geom.rms_norm_eps,
+            gate_static,
+            scratch,
+            rows,
+            geom.n_embd,
+            stream,
+        )
+    } else {
+        post_norm_add_bf16(
+            sub as *const u16,
+            norm_w,
+            av,
+            as_,
+            rank,
+            scratch,
+            rows,
+            geom.post_norm_eps,
+            stream,
+        )
+    }
 }
 
 /// Post-attention sublayer: `o_proj` then fused post-norm + residual add.
@@ -1169,6 +1259,8 @@ fn ffn_sublayer_lt(
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    prequantized_input: bool,
+    next_layer_attn_norm: Option<*const f32>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1179,21 +1271,23 @@ fn ffn_sublayer_lt(
         bail!("glimmer layer {layer}: cublasLt MLP weights missing");
     };
 
-    // 1. Fused ffn_norm + NVFP4 quantize (1-pass when static_mlp_scale enabled).
-    let gate_static = if weights.static_mlp_scale {
-        lw.ffn_gate_input_scale
-    } else {
-        0.0
-    };
-    lt_rmsnorm_quant_f32(
-        scratch,
-        f32p(&lw.ffn_norm),
-        geom.rms_norm_eps,
-        gate_static,
-        rows,
-        n_embd,
-        stream,
-    )?;
+    // 1. Fused ffn_norm + NVFP4 quantize (skipped if attn post-add already populated it).
+    if !prequantized_input {
+        let gate_static = if weights.static_mlp_scale {
+            lw.ffn_gate_input_scale
+        } else {
+            0.0
+        };
+        lt_rmsnorm_quant_f32(
+            scratch,
+            f32p(&lw.ffn_norm),
+            geom.rms_norm_eps,
+            gate_static,
+            rows,
+            n_embd,
+            stream,
+        )?;
+    }
 
     // 2. ONE GEMM for both gate and up -> BF16 [rows, 39936].
     let gu_out = scratch.lt_gate_up_bf16.as_mut_ptr();
@@ -1230,8 +1324,9 @@ fn ffn_sublayer_lt(
         stream,
     )?;
 
-    // 5. Fused post-ablate + post-norm + residual add from BF16.
-    let sub = scratch.lt_down_bf16.as_ptr() as *const u16;
+    // 5. Fused post-ablate + post-norm + residual add from BF16
+    //    (and when the next layer runs cublasLt attn, pre-quantize next_attn_norm in SMEM!).
+    let sub = scratch.lt_down_bf16.as_ptr();
     let norm_w = f32p(&lw.post_ffn_norm);
     let rank = lw.mlp_ablation_rank();
     let (av, as_) = match (&lw.ablate_mlp, rank) {
@@ -1241,17 +1336,35 @@ fn ffn_sublayer_lt(
         ),
         _ => (None, None),
     };
-    post_norm_add_bf16(
-        sub,
-        norm_w,
-        av,
-        as_,
-        rank,
-        scratch,
-        rows,
-        geom.post_norm_eps,
-        stream,
-    )
+    if let Some(next_norm) = next_layer_attn_norm {
+        lt_post_add_rmsnorm_quant_bf16(
+            sub,
+            norm_w,
+            av,
+            as_,
+            rank,
+            geom.post_norm_eps,
+            next_norm,
+            geom.rms_norm_eps,
+            0.0,
+            scratch,
+            rows,
+            n_embd,
+            stream,
+        )
+    } else {
+        post_norm_add_bf16(
+            sub as *const u16,
+            norm_w,
+            av,
+            as_,
+            rank,
+            scratch,
+            rows,
+            geom.post_norm_eps,
+            stream,
+        )
+    }
 }
 
 /// Copy the post-layer residual stream into tap `k` of `scratch.tap_out`.
@@ -1281,21 +1394,35 @@ fn copy_tap(scratch: &mut GlimmerScratch, k: usize, rows: usize, stream: &CudaSt
     .map_err(Into::into)
 }
 
-/// One full transformer layer.
+/// One full transformer layer. Returns `true` when `lt_act` already holds the
+/// quantized input for `layer + 1`'s attention sublayer.
 fn layer_forward(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
     scratch: &mut GlimmerScratch,
     layer: usize,
     rows: usize,
+    attn_prequantized: bool,
     stream: &CudaStream,
-) -> Result<()> {
+) -> Result<bool> {
     let geom = &weights.geometry;
     let lw = &weights.layers[layer];
+    let use_lt_attn = weights.lt_attn_ready(rows) && lw.has_lt_attn();
+    let use_lt_mlp = weights.lt_mlp_ready(rows) && lw.has_lt_mlp();
 
-    // 1-4. Attention sublayer (fused attn_norm+quant on cublasLt path).
-    if weights.lt_attn_ready(rows) && lw.has_lt_attn() {
-        attn_sublayer_lt(weights, kv_pool, lw, scratch, rows, stream)?;
+    // 1-4. Attention sublayer (fused attn_norm+quant & fused post-add+ffn_norm_quant).
+    let ffn_prequantized = if use_lt_attn {
+        attn_sublayer_lt(
+            weights,
+            kv_pool,
+            lw,
+            scratch,
+            rows,
+            attn_prequantized,
+            use_lt_mlp,
+            stream,
+        )?;
+        use_lt_mlp
     } else {
         check_rc(
             "barbatos_glimmer_rmsnorm_f32(attn_norm)",
@@ -1314,22 +1441,43 @@ fn layer_forward(
         qkvg_projection(lw, scratch, rows, stream)?;
         attention(weights, kv_pool, lw, scratch, rows, stream)?;
         attn_sublayer(weights, lw, scratch, rows, stream)?;
-    }
+        false
+    };
 
     // 5. FFN norm + fused gate/up/SwiGLU + down + post-ablate/norm/add.
-    if weights.lt_mlp_ready(rows) && lw.has_lt_mlp() {
-        ffn_sublayer_lt(weights, lw, scratch, rows, stream)?;
+    let next_attn_norm = if use_lt_mlp && layer + 1 < geom.n_layers {
+        let next_lw = &weights.layers[layer + 1];
+        if weights.lt_attn_ready(rows) && next_lw.has_lt_attn() {
+            Some(f32p(&next_lw.attn_norm))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let next_prequantized = if use_lt_mlp {
+        ffn_sublayer_lt(
+            weights,
+            lw,
+            scratch,
+            rows,
+            ffn_prequantized,
+            next_attn_norm,
+            stream,
+        )?;
+        next_attn_norm.is_some()
     } else {
         ffn_sublayer(weights, lw, scratch, rows, stream)?;
-    }
+        false
+    };
 
-    // 6. Optional DFlash-2 hidden tap.
+    // 6. Optional DFlash-2 hidden tap (reads updated residual `scratch.x`).
     if let Some(k) = tap_index_for_layer(layer) {
         if scratch.tap_out.is_some() {
             copy_tap(scratch, k, rows, stream)?;
         }
     }
-    Ok(())
+    Ok(next_prequantized)
 }
 
 /// Final norm (on all rows), sample-row gather, LM head, softcap, sampling.
@@ -1348,10 +1496,10 @@ fn head(
     if n_sample == 0 {
         return Ok(());
     }
-    if n_sample > scratch.max_slots {
+    if n_sample > scratch.sizes.max_sample_rows {
         bail!(
-            "glimmer head: n_sample {n_sample} exceeds max_slots {}",
-            scratch.max_slots
+            "glimmer head: n_sample {n_sample} exceeds max_sample_rows {}",
+            scratch.sizes.max_sample_rows
         );
     }
 
@@ -1401,24 +1549,46 @@ fn head(
         }
     }
 
-    // LM head over the n_sample compacted rows.
+    // LM head + softcap + sampling over the n_sample compacted rows.
     if weights.lt_head_ready(n_sample) {
         let Some(lt_head) = weights.lt_output.as_ref() else {
             bail!("glimmer head: cublasLt LM head weights missing");
         };
         let x_in = f32p(&scratch.x_norm);
         lt_quant_f32(scratch, x_in, n_sample, n_embd, stream)?;
-        let logits_out = scratch.logits.as_mut_ptr() as *mut f32;
-        lt_gemm_prequant_f32(
+        // BF16 LM head into `scratch.logits` cuts GDDR7 write+read traffic in
+        // half (-414 MB/step at B=512) with zero extra VRAM allocation.
+        let logits_bf16_out = scratch.logits.as_mut_ptr();
+        lt_gemm_prequant_bf16(
             weights,
             lt_head,
             scratch,
-            logits_out,
+            logits_bf16_out,
             n_sample,
             n_vocab,
             n_embd,
             stream,
         )?;
+        let params_ptr = match sample_mode {
+            GlimmerSampleMode::Greedy => std::ptr::null(),
+            GlimmerSampleMode::TopKp => scratch.sample_params_dev.as_ptr(),
+        };
+        check_rc(
+            "barbatos_glimmer_softcap_and_sample_bf16",
+            unsafe {
+                ffi::barbatos_glimmer_softcap_and_sample_bf16(
+                    scratch.logits.as_ptr(),
+                    i32m(&mut scratch.sampled_ids_dev),
+                    n_sample as i32,
+                    n_vocab as i32,
+                    geom.output_multiplier,
+                    geom.final_logit_softcapping,
+                    params_ptr,
+                    stream.raw(),
+                )
+            },
+        )?;
+        return Ok(());
     } else {
         let w_head = cvoidp(&weights.output);
         let gs_head = weights.output_gscale;
@@ -1517,9 +1687,19 @@ fn forward_inner(
     scratch.validate_batch(rows, n_sample)?;
 
     embed_and_norm(weights, scratch, rows, stream)?;
+    let mut prequantized = false;
     for layer in 0..weights.geometry.n_layers {
-        layer_forward(weights, kv_pool, scratch, layer, rows, stream)?;
+        prequantized = layer_forward(
+            weights,
+            kv_pool,
+            scratch,
+            layer,
+            rows,
+            prequantized,
+            stream,
+        )?;
     }
+    let _ = prequantized;
     head(
         weights,
         scratch,
@@ -1591,7 +1771,7 @@ fn prewarm_lt_buckets(weights: &GlimmerWeights, rows: usize, n_sample: usize) ->
         ctx.prewarm(r, out_dim, in_dim, out_bf16)?;
     }
     if n_sample >= weights.lt_min_m {
-        ctx.prewarm(n_sample, g.n_vocab, g.n_embd, false)?;
+        ctx.prewarm(n_sample, g.n_vocab, g.n_embd, true)?;
     }
     Ok(())
 }
