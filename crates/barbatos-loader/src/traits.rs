@@ -9,6 +9,8 @@ pub enum ModelArch {
     CustomLooped,
     #[serde(rename = "deepseek41")]
     DeepSeek41,
+    #[serde(rename = "muse_glimmer")]
+    MuseGlimmer,
 }
 
 /// One logical application of a physical layer during a single token forward pass.

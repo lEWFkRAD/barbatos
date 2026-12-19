@@ -7,6 +7,8 @@ pub mod chat_types {
 }
 pub mod dsv41;
 pub mod dsv41_tokenizer;
+pub mod glimmer;
+pub mod glimmer_tokenizer;
 pub mod platform_io;
 pub mod qwen4_tokenizer;
 pub mod rowcache;

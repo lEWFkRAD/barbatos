@@ -490,6 +490,8 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
             | "dsv41_ops"
             | "dsv41_dspark"
             | "dsv41_nvfp4_dense"
+            | "glimmer_ops"
+            | "glimmer_dflash2"
             | "device"
             | "attention"
             | "dual_ops"
