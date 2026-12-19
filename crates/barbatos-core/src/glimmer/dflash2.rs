@@ -1460,6 +1460,17 @@ impl GlimmerDflash2Runtime {
         DF2_RING_CAP
     }
 
+    #[inline]
+    pub fn sliding_window(&self) -> usize {
+        DF2_SLIDING_WINDOW
+    }
+
+    /// Logical committed lengths for every ring-backed drafter slot (`0..ring_slots()`).
+    #[inline]
+    pub fn slot_committed_slice(&self) -> &[usize] {
+        &self.slot_committed
+    }
+
     /// Logically advance `slot_committed[slot]` over prefill positions that are
     /// guaranteed to be overwritten before the prompt ends (`pos_end <= prompt_len - ring_cap`),
     /// avoiding wasted 5-layer tap copies and DFlash-2 projections on dead prefix chunks.

@@ -44,8 +44,8 @@ use barbatos_loader::glimmer_tokenizer::GLIMMER_IMAGE_TOKEN_ID;
 use barbatos_loader::BasaltContainer;
 
 use super::dflash2::{
-    adaptive_draft_k, ring_slots_for, verify_drafts_greedy, GlimmerDflash2Runtime, DF2_MAX_BATCH,
-    DF2_MAX_DRAFT_K, DF2_PACK_PATH,
+    adaptive_draft_k, df2_ring_intact, ring_slots_for, verify_drafts_greedy,
+    GlimmerDflash2Runtime, DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH,
 };
 use super::forward::{
     forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision,
@@ -71,6 +71,12 @@ const SAMPLE_PARAM_BYTES: usize = std::mem::size_of::<GlimmerSampleParamsGpu>();
 pub const GLIMMER_DEFAULT_MAX_NEW_TOKENS: usize = 1024;
 /// Minimum shared prefix (tokens) worth copying KV for.
 pub const GLIMMER_MIN_PREFIX_REUSE: usize = 16;
+/// Minimum *extra* prefix tokens an unsynced DFlash-2 donor must save before a
+/// ring-backed slot will sacrifice DFlash-2 speculation (`~330+ tok/s` -> `~82 tok/s`)
+/// to reuse its KV. Short template-header matches (`30..2047` tokens) take only
+/// milliseconds to prefill fresh and keep the drafter ring synced, preventing a
+/// single post-burst unsynced slot from poisoning all subsequent turns.
+pub const GLIMMER_DF2_UNSYNCED_REUSE_MIN: usize = 2048;
 
 /// Hard upper bound on executor slots (matches `glimmer_server::GLIMMER_MAX_SLOTS`).
 pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 640;
@@ -1303,8 +1309,39 @@ impl GlimmerSlotPool {
         sliding_window: usize,
         swa_cap: usize,
     ) -> Option<GlimmerPrefixMatch> {
+        self.find_prefix_match_bounded_vision_df2(
+            prompt,
+            dst_vision,
+            exclude_slot,
+            min_len,
+            sliding_window,
+            swa_cap,
+            None,
+        )
+    }
+
+    /// DFlash-2-aware hash-verified prefix match.
+    ///
+    /// When `df2_state` is `Some((slot_committed, ring_cap, df2_window))`,
+    /// prefers donors whose drafter ring is intact at `matched_len`, and only
+    /// falls back to an unsynced donor if it saves at least
+    /// [`GLIMMER_DF2_UNSYNCED_REUSE_MIN`] additional prefill tokens over the
+    /// best synced donor (preventing `< 2K` template-header stubs from
+    /// disabling DFlash-2 and cascading unsynced state across turns).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_prefix_match_bounded_vision_df2(
+        &self,
+        prompt: &[i32],
+        dst_vision: Option<&GlimmerVisionEmbeddings>,
+        exclude_slot: Option<usize>,
+        min_len: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+        df2_state: Option<(&[usize], usize, usize)>,
+    ) -> Option<GlimmerPrefixMatch> {
         const IMG_TOK: i32 = GLIMMER_IMAGE_TOKEN_ID as i32;
-        let mut best: Option<GlimmerPrefixMatch> = None;
+        let mut best_any: Option<GlimmerPrefixMatch> = None;
+        let mut best_synced: Option<GlimmerPrefixMatch> = None;
         for s in &self.slots {
             if Some(s.slot_id) == exclude_slot {
                 continue;
@@ -1354,14 +1391,43 @@ impl GlimmerSlotPool {
                     continue;
                 }
             }
-            if best.map_or(true, |b| capped > b.matched_len) {
-                best = Some(GlimmerPrefixMatch {
-                    slot: s.slot_id,
-                    matched_len: capped,
-                });
+            let cand = GlimmerPrefixMatch {
+                slot: s.slot_id,
+                matched_len: capped,
+            };
+            if best_any.map_or(true, |b| capped > b.matched_len) {
+                best_any = Some(cand);
+            }
+            if let Some((committed, ring_cap, df2_win)) = df2_state {
+                if s.slot_id < committed.len()
+                    && df2_ring_intact(committed[s.slot_id], capped, ring_cap, df2_win)
+                    && best_synced.map_or(true, |b| capped > b.matched_len)
+                {
+                    best_synced = Some(cand);
+                }
             }
         }
-        best
+        if df2_state.is_none() {
+            return best_any;
+        }
+        match (best_synced, best_any) {
+            (Some(bs), Some(ba)) => {
+                if ba.matched_len >= bs.matched_len.saturating_add(GLIMMER_DF2_UNSYNCED_REUSE_MIN) {
+                    Some(ba)
+                } else {
+                    Some(bs)
+                }
+            }
+            (None, Some(ba)) => {
+                if ba.matched_len >= GLIMMER_DF2_UNSYNCED_REUSE_MIN {
+                    Some(ba)
+                } else {
+                    None
+                }
+            }
+            (Some(bs), None) => Some(bs),
+            (None, None) => None,
+        }
     }
 
     pub fn stats(&self) -> GlimmerPoolStats {
@@ -1472,19 +1538,49 @@ pub fn plan_prefix_admit_vision(
     swa_cap: usize,
     min_prefix: usize,
 ) -> Result<GlimmerPrefixDecision> {
+    plan_prefix_admit_vision_df2(
+        pool,
+        prompt,
+        dst_vision,
+        reuse_prefix,
+        dflash2_ring_slots,
+        None,
+        sliding_window,
+        swa_cap,
+        min_prefix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_prefix_admit_vision_df2(
+    pool: &GlimmerSlotPool,
+    prompt: &[i32],
+    dst_vision: Option<&GlimmerVisionEmbeddings>,
+    reuse_prefix: bool,
+    dflash2_ring_slots: Option<usize>,
+    df2_state: Option<(&[usize], usize, usize)>,
+    sliding_window: usize,
+    swa_cap: usize,
+    min_prefix: usize,
+) -> Result<GlimmerPrefixDecision> {
     if prompt.is_empty() {
         bail!("GlimmerSlotPool: cannot admit an empty prompt");
     }
     let dflash2_loaded = dflash2_ring_slots.is_some();
     let ring_slots = dflash2_ring_slots.unwrap_or(0).min(pool.slots.len());
+    // Only apply DFlash-2 donor hygiene when this turn can land in a ring-backed
+    // slot; overflow turns (`active >= ring_slots`) run non-speculatively anyway.
+    let target_wants_df2 = ring_slots > 0 && pool.stats().active < ring_slots;
+    let effective_df2 = if target_wants_df2 { df2_state } else { None };
     let donor = if reuse_prefix && prompt.len() > min_prefix + 1 {
-        pool.find_prefix_match_bounded_vision(
+        pool.find_prefix_match_bounded_vision_df2(
             prompt,
             dst_vision,
             None,
             min_prefix,
             sliding_window,
             swa_cap,
+            effective_df2,
         )
     } else {
         None
@@ -1849,13 +1945,18 @@ impl GlimmerExecutor {
         // Validate the prompt/embeddings pairing before touching any slot/KV.
         validate_vision_prompt(prompt, vision.as_ref())?;
         let dflash2_ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots());
+        let df2_state = self
+            .dflash2
+            .as_ref()
+            .map(|d| (d.slot_committed_slice(), d.ring_cap(), d.sliding_window()));
         let _ = has_vision;
-        let decision = plan_prefix_admit_vision(
+        let decision = plan_prefix_admit_vision_df2(
             &self.pool,
             prompt,
             vision.as_ref(),
             self.config.reuse_prefix,
             dflash2_ring_slots,
+            df2_state,
             self.weights.geometry.sliding_window,
             self.kv_pool.swa_cap,
             GLIMMER_MIN_PREFIX_REUSE,
@@ -4092,6 +4193,85 @@ mod tests {
         assert!(validate_vision_prompt(&prompt, None).is_err());
         // Text-only prompt + no vision is a no-op.
         assert_eq!(validate_vision_prompt(&[1, 2, 3], None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn unsynced_short_donor_does_not_poison_dflash2_and_long_unsynced_still_reuses() {
+        let mut pool = GlimmerSlotPool::new(12, 16384);
+        // Slot 0: Finished at pos=150, but drafter ring is unsynced (committed=0, e.g. post-burst).
+        let short_p: Vec<i32> = (1..=150).collect();
+        pool.admit_at(0, &short_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.slots[0].pos = 150;
+        pool.slots[0].state = GlimmerSlotState::Finished;
+
+        // Fresh prompt sharing a 30-token template header: must NOT copy from unsynced slot 0
+        // (30 < GLIMMER_DF2_UNSYNCED_REUSE_MIN), so DFlash-2 stays synced and heals the pool.
+        let mut fresh_p: Vec<i32> = (1..=30).collect();
+        fresh_p.extend(500..600);
+        let committed = vec![0usize; 8];
+        let d1 = plan_prefix_admit_vision_df2(
+            &pool,
+            &fresh_p,
+            None,
+            true,
+            Some(8),
+            Some((&committed, 4096, 2048)),
+            2048,
+            6144,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d1.donor, None, "short unsynced stub must not poison DFlash-2");
+        assert_eq!(d1.start_pos, 0);
+
+        // Slot 1: synced at 100 tokens; Slot 9 (outside ring): unsynced at 150 tokens.
+        // Synced donor must win because extra_saved (50) < 2048.
+        let p100: Vec<i32> = (1..=100).collect();
+        pool.admit_at(1, &p100, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.slots[1].pos = 100;
+        pool.slots[1].state = GlimmerSlotState::Finished;
+        pool.admit_at(9, &short_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.slots[9].pos = 150;
+        pool.slots[9].state = GlimmerSlotState::Finished;
+        let mut committed2 = vec![0usize; 8];
+        committed2[1] = 100;
+        let mut q180: Vec<i32> = (1..=150).collect();
+        q180.extend(900..930);
+        let d2 = plan_prefix_admit_vision_df2(
+            &pool,
+            &q180,
+            None,
+            true,
+            Some(8),
+            Some((&committed2, 4096, 2048)),
+            2048,
+            6144,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d2.donor.map(|m| (m.slot, m.matched_len)), Some((1, 100)));
+
+        // Long warm conversation (3000 tokens >= 2048) on an unsynced donor still reuses KV
+        // cleanly (preserving MOD-735 instant TTFT on long contexts).
+        let long_p: Vec<i32> = (1000..4000).collect();
+        pool.admit_at(2, &long_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.slots[2].pos = 3000;
+        pool.slots[2].state = GlimmerSlotState::Finished;
+        let mut long_q = long_p.clone();
+        long_q.extend(9000..9050);
+        let d3 = plan_prefix_admit_vision_df2(
+            &pool,
+            &long_q,
+            None,
+            true,
+            Some(8),
+            Some((&committed2, 4096, 2048)),
+            2048,
+            6144,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d3.donor.map(|m| (m.slot, m.matched_len)), Some((2, 3000)));
     }
 
     #[test]
