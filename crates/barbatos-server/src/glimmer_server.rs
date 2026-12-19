@@ -2,7 +2,7 @@
 //!
 //! Wires `barbatos_loader::glimmer_tokenizer::{GlimmerTokenizer, GlimmerStreamParser}` and the
 //! `barbatos_core::glimmer::GlimmerExecutor` engine into an OpenAI-compatible `axum`
-//! server supporting up to 256 concurrent sessions with continuous batching, streaming
+//! server supporting up to 512 concurrent sessions with continuous batching, streaming
 //! ATEM recipient-aware deltas (`to=self` -> `reasoning_content`, `to=user` ->
 //! `content`, `to=<tool>` + `<atem:function_calls>` -> OpenAI `tool_calls`), an
 //! OpenAI shape-identical `/v1/telemetry` endpoint for Modesty, and optional native
@@ -53,7 +53,7 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const DEFAULT_MAX_TOKENS: usize = 8192;
 
 /// Concurrent session slot ceiling (`BARBATOS_GLIMMER_MAX_SLOTS`).
-pub const GLIMMER_MAX_SLOTS: usize = 256;
+pub const GLIMMER_MAX_SLOTS: usize = 512;
 /// Default concurrent session slots.
 pub const GLIMMER_DEFAULT_SLOTS: usize = 64;
 /// Default per-session context (`BARBATOS_GLIMMER_MAX_CTX`).
@@ -88,7 +88,7 @@ pub fn built_git_sha() -> &'static str {
 
 #[derive(Clone, Debug)]
 pub struct GlimmerServeConfig {
-    /// Concurrent session slots (`BARBATOS_GLIMMER_MAX_SLOTS`, default 64, clamped 1..=256).
+    /// Concurrent session slots (`BARBATOS_GLIMMER_MAX_SLOTS`, default 64, clamped 1..=512).
     pub max_slots: usize,
     /// Per-session maximum context (`BARBATOS_GLIMMER_MAX_CTX`, default 32768, up to 1048576).
     pub max_ctx: usize,
@@ -371,7 +371,7 @@ pub fn estimated_weights_bytes(geom: &GlimmerGeometry) -> u64 {
     total
 }
 
-/// VRAM fit table for B = 1, 16, 32, 48, 64, 128, 256 at 4K / 32K / 131K / 1M context.
+/// VRAM fit table for B = 1, 16, 32, 48, 64, 128, 256, 512 at 4K / 32K / 131K / 1M context.
 pub fn glimmer_fit_table(
     geom: &GlimmerGeometry,
     weights_gib: f64,
@@ -388,7 +388,7 @@ pub fn glimmer_fit_table(
     let bpt = kv_bytes_per_token(geom, kv_bf16) as f64;
     let window = geom.sliding_window.max(1) as f64;
     let mut rows = Vec::new();
-    for &sessions in &[1usize, 16, 32, 48, 64, 128, 256] {
+    for &sessions in &[1usize, 16, 32, 48, 64, 128, 256, 512] {
         for &ctx in &[4_096usize, 32_768, 131_072, 1_048_576] {
             let global_tokens = ctx as f64;
             let swa_tokens = (ctx as f64).min(window);
@@ -3199,8 +3199,8 @@ mod tests {
             }
         };
         let cfg = GlimmerServeConfig::from_lookup(0, Some("glimmer-custom"), &env);
-        assert_eq!(cfg.max_slots, GLIMMER_MAX_SLOTS, "slots clamp to 256");
-        assert_eq!(cfg.max_slots, 256);
+        assert_eq!(cfg.max_slots, GLIMMER_MAX_SLOTS, "slots clamp to 512");
+        assert_eq!(cfg.max_slots, 512);
         assert_eq!(cfg.max_ctx, GLIMMER_MAX_CTX, "ctx clamp to 1M");
         assert_eq!(cfg.prefill_chunk, 2048);
         assert!(cfg.kv_bf16);
@@ -3499,9 +3499,9 @@ mod tests {
         let geom = sample_geometry();
         let weights_gib = estimated_weights_bytes(&geom) as f64 / GIB;
         let rows = glimmer_fit_table(&geom, weights_gib, 0.0, false);
-        assert_eq!(rows.len(), 28);
+        assert_eq!(rows.len(), 32);
         let batches: Vec<usize> = rows.iter().step_by(4).map(|r| r.sessions).collect();
-        assert_eq!(batches, vec![1, 16, 32, 48, 64, 128, 256]);
+        assert_eq!(batches, vec![1, 16, 32, 48, 64, 128, 256, 512]);
         for r in &rows {
             assert!(matches!(
                 r.context_len,
@@ -3522,9 +3522,10 @@ mod tests {
             .find(|r| r.sessions == 64 && r.context_len == 1_048_576)
             .unwrap();
         assert!(!b64_1m.fits, "B=64 @ 1M must overflow 95.6 GiB: {b64_1m:?}");
-        // 128 and 256 slot rows are present in the inspect fit table.
+        // 128, 256 and 512 slot rows are present in the inspect fit table.
         assert!(rows.iter().any(|r| r.sessions == 128 && r.context_len == 4_096 && r.fits));
         assert!(rows.iter().any(|r| r.sessions == 256 && r.context_len == 4_096 && r.fits));
+        assert!(rows.iter().any(|r| r.sessions == 512 && r.context_len == 4_096 && r.fits));
         // Exactly 39 SWA (l % 4 != 3) and 13 global layers.
         assert_eq!(geom.swa_pattern.iter().filter(|&&s| s).count(), 39);
         // NVFP4 global KV is ~3.55x smaller than BF16 (288 vs 1024 B/token).

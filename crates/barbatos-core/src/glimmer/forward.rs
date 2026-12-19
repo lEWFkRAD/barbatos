@@ -366,9 +366,63 @@ fn lt_quant_f32(
 }
 
 /// Fused SwiGLU + direct NVFP4 quantize from the BF16 GateUp GEMM output.
-fn lt_swiglu_quant_bf16(
+/// Fused RMSNorm + cublasLt NVFP4 activation quantization.
+/// When `static_a_gscale > 0.0`, runs as a single 1-pass kernel (zero `x_norm`
+/// global write/read, zero amax pass, zero memset). When `<= 0.0`, fuses
+/// RMSNorm + amax into `scratch.x_norm` then quantizes.
+fn lt_rmsnorm_quant_f32(
+    scratch: &mut GlimmerScratch,
+    norm_w_f32: *const f32,
+    eps: f32,
+    static_a_gscale: f32,
+    rows: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let codes_need = lt_act_codes_bytes(rows, k);
+    let scales_need = lt_act_scales_bytes(rows, k);
+    if codes_need > scratch.lt_act_codes.bytes() as u64
+        || scales_need > scratch.lt_act_scales.bytes() as u64
+    {
+        bail!(
+            "glimmer cublasLt rmsnorm_quant scratch too small for rows={rows}, k={k} \
+             (codes {codes_need}/{}, scales {scales_need}/{})",
+            scratch.lt_act_codes.bytes(),
+            scratch.lt_act_scales.bytes()
+        );
+    }
+    let x_ptr = f32p(&scratch.x);
+    let x_norm_opt = if static_a_gscale > 0.0 {
+        std::ptr::null_mut()
+    } else {
+        f32m(&mut scratch.x_norm)
+    };
+    check_rc(
+        "barbatos_glimmer_lt_rmsnorm_quant_f32",
+        unsafe {
+            ffi::barbatos_glimmer_lt_rmsnorm_quant_f32(
+                x_ptr,
+                norm_w_f32,
+                eps,
+                static_a_gscale,
+                x_norm_opt,
+                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                k as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Fused SwiGLU on BF16 `[rows, 2*n_ff]` + direct NVFP4 quantize.
+/// When `static_a_gscale > 0.0`, executes in a single pass reading GateUp BF16 once.
+fn lt_swiglu_quant_bf16_ex(
     scratch: &mut GlimmerScratch,
     gate_up_bf16: *const c_void,
+    static_a_gscale: f32,
     rows: usize,
     n_ff: usize,
     stream: &CudaStream,
@@ -383,10 +437,11 @@ fn lt_swiglu_quant_bf16(
         );
     }
     check_rc(
-        "barbatos_glimmer_lt_swiglu_quant_bf16",
+        "barbatos_glimmer_lt_swiglu_quant_bf16_ex",
         unsafe {
-            ffi::barbatos_glimmer_lt_swiglu_quant_bf16(
+            ffi::barbatos_glimmer_lt_swiglu_quant_bf16_ex(
                 gate_up_bf16,
+                static_a_gscale,
                 scratch.lt_act_codes.as_mut_ptr() as *mut u8,
                 scratch.lt_act_scales.as_mut_ptr() as *mut u8,
                 scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
@@ -841,9 +896,16 @@ fn attn_sublayer_lt(
         bail!("glimmer forward: layer {layer} has no KV pointer table");
     }
 
-    // 1. Quantize x_norm ONCE for the fused QKVG GEMM.
-    let x_norm = f32p(&scratch.x_norm);
-    lt_quant_f32(scratch, x_norm, rows, geom.n_embd, stream)?;
+    // 1. Fused attn_norm + cublasLt NVFP4 activation quantize for QKVG.
+    lt_rmsnorm_quant_f32(
+        scratch,
+        f32p(&lw.attn_norm),
+        geom.rms_norm_eps,
+        0.0,
+        rows,
+        geom.n_embd,
+        stream,
+    )?;
 
     // 2. ONE GEMM for Q, K, V and attn_gate -> BF16 [rows, 8704].
     let qkvg_out = scratch.lt_qkvg_bf16.as_mut_ptr();
@@ -1117,24 +1179,21 @@ fn ffn_sublayer_lt(
         bail!("glimmer layer {layer}: cublasLt MLP weights missing");
     };
 
-    check_rc(
-        "barbatos_glimmer_rmsnorm_f32(ffn_norm)",
-        unsafe {
-            ffi::barbatos_glimmer_rmsnorm_f32(
-                f32p(&scratch.x),
-                f32p(&lw.ffn_norm),
-                f32m(&mut scratch.x_norm),
-                rows as i32,
-                n_embd as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
+    // 1. Fused ffn_norm + NVFP4 quantize (1-pass when static_mlp_scale enabled).
+    let gate_static = if weights.static_mlp_scale {
+        lw.ffn_gate_input_scale
+    } else {
+        0.0
+    };
+    lt_rmsnorm_quant_f32(
+        scratch,
+        f32p(&lw.ffn_norm),
+        geom.rms_norm_eps,
+        gate_static,
+        rows,
+        n_embd,
+        stream,
     )?;
-
-    // 1. Quantize x_norm ONCE for the fused GateUp GEMM.
-    let x_norm = f32p(&scratch.x_norm);
-    lt_quant_f32(scratch, x_norm, rows, n_embd, stream)?;
 
     // 2. ONE GEMM for both gate and up -> BF16 [rows, 39936].
     let gu_out = scratch.lt_gate_up_bf16.as_mut_ptr();
@@ -1149,9 +1208,14 @@ fn ffn_sublayer_lt(
         stream,
     )?;
 
-    // 3. Fused SwiGLU + direct NVFP4 quantize (no 19968-wide FP32 buffer).
+    // 3. Fused SwiGLU + direct NVFP4 quantize (1-pass when static_mlp_scale enabled).
+    let down_static = if weights.static_mlp_scale {
+        lw.ffn_down_input_scale
+    } else {
+        0.0
+    };
     let gu_in = scratch.lt_gate_up_bf16.as_ptr();
-    lt_swiglu_quant_bf16(scratch, gu_in, rows, n_ff, stream)?;
+    lt_swiglu_quant_bf16_ex(scratch, gu_in, down_static, rows, n_ff, stream)?;
 
     // 4. ONE Down GEMM with BF16 output.
     let d_out = scratch.lt_down_bf16.as_mut_ptr();
@@ -1229,28 +1293,24 @@ fn layer_forward(
     let geom = &weights.geometry;
     let lw = &weights.layers[layer];
 
-    // 1. pre-attention RMSNorm (pre-shifted 1+w).
-    check_rc(
-        "barbatos_glimmer_rmsnorm_f32(attn_norm)",
-        unsafe {
-            ffi::barbatos_glimmer_rmsnorm_f32(
-                f32p(&scratch.x),
-                f32p(&lw.attn_norm),
-                f32m(&mut scratch.x_norm),
-                rows as i32,
-                geom.n_embd as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
-    )?;
-
-    // 2. QKVG projection (fused weight matrix, single activation quant).
-    // 3. QK-norm + RoPE/NoPE + KV write, fused gated GQA.
-    // 4. O projection + fused post-ablate + post-norm + residual add.
+    // 1-4. Attention sublayer (fused attn_norm+quant on cublasLt path).
     if weights.lt_attn_ready(rows) && lw.has_lt_attn() {
         attn_sublayer_lt(weights, kv_pool, lw, scratch, rows, stream)?;
     } else {
+        check_rc(
+            "barbatos_glimmer_rmsnorm_f32(attn_norm)",
+            unsafe {
+                ffi::barbatos_glimmer_rmsnorm_f32(
+                    f32p(&scratch.x),
+                    f32p(&lw.attn_norm),
+                    f32m(&mut scratch.x_norm),
+                    rows as i32,
+                    geom.n_embd as i32,
+                    geom.rms_norm_eps,
+                    stream.raw(),
+                )
+            },
+        )?;
         qkvg_projection(lw, scratch, rows, stream)?;
         attention(weights, kv_pool, lw, scratch, rows, stream)?;
         attn_sublayer(weights, lw, scratch, rows, stream)?;

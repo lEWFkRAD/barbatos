@@ -65,7 +65,7 @@ pub const GLIMMER_DEFAULT_MAX_NEW_TOKENS: usize = 1024;
 pub const GLIMMER_MIN_PREFIX_REUSE: usize = 16;
 
 /// Hard upper bound on executor slots (matches `glimmer_server::GLIMMER_MAX_SLOTS`).
-pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 256;
+pub const GLIMMER_EXECUTOR_MAX_SLOTS: usize = 512;
 /// Env var selecting the DFlash-2 sidecar pack (`off`/empty disables).
 pub const GLIMMER_DFLASH2_ENV: &str = "BARBATOS_GLIMMER_DFLASH2";
 /// Env override for the maximum speculative draft length (`1..=15`).
@@ -112,6 +112,18 @@ pub fn dflash2_max_b_from_env() -> usize {
         1,
         DF2_MAX_BATCH,
     )
+}
+
+/// Decide whether a normal forward batch should capture/commit DFlash-2 taps.
+///
+/// Tap commit (`commit_taps_tap_major`) and the 5-layer tap D2D memcpy are pure
+/// overhead on high-concurrency decode, while only batches of at most
+/// `dflash2_max_b` active slots can ever speculate. Returns `true` only when a
+/// drafter is loaded, at least one slot is active, and the active-slot count
+/// fits the speculative batch cap.
+#[inline]
+pub fn should_commit_dflash2_taps(has_df2: bool, n_active: usize, max_b: usize) -> bool {
+    has_df2 && n_active >= 1 && max_b >= 1 && n_active <= max_b
 }
 
 // ---------------------------------------------------------------------------
@@ -508,11 +520,29 @@ impl GlimmerStepBatch {
 /// slot order, all within `max_rows` and `max_ctx`.
 ///
 /// Pure: does not mutate any slot. The caller commits with [`commit_step`].
+///
+/// This wrapper applies no per-slot SWA chunk cap (backward compatible for
+/// legacy callers/tests). The executor uses
+/// [`plan_step_batch_with_max_chunk`] so every slot's consecutive prefill
+/// rows never exceed `swa_cap - sliding_window`.
 pub fn plan_step_batch(
     slots: &[GlimmerSlotRuntime],
     max_rows: usize,
     prefill_chunk: usize,
     max_ctx: usize,
+) -> GlimmerStepBatch {
+    plan_step_batch_with_max_chunk(slots, max_rows, prefill_chunk, max_ctx, usize::MAX)
+}
+
+/// Plan one step with an explicit per-slot consecutive-row cap
+/// (`max_chunk_per_slot`), enforcing the SWA ring invariant
+/// `chunk <= swa_cap - sliding_window` for every slot in the batch.
+pub fn plan_step_batch_with_max_chunk(
+    slots: &[GlimmerSlotRuntime],
+    max_rows: usize,
+    prefill_chunk: usize,
+    max_ctx: usize,
+    max_chunk_per_slot: usize,
 ) -> GlimmerStepBatch {
     let mut rows: Vec<GlimmerBatchRow> = Vec::new();
     if max_rows == 0 || max_ctx == 0 {
@@ -540,7 +570,7 @@ pub fn plan_step_batch(
     }
 
     // Phase B: chunked prefill for Prefill slots.
-    let chunk_cap = prefill_chunk.max(1);
+    let chunk_cap = prefill_chunk.max(1).min(max_chunk_per_slot.max(1));
     for s in slots {
         if s.state != GlimmerSlotState::Prefill {
             continue;
@@ -1126,6 +1156,22 @@ impl GlimmerSlotPool {
     pub fn plan(&self, max_rows: usize, prefill_chunk: usize) -> GlimmerStepBatch {
         plan_step_batch(&self.slots, max_rows, prefill_chunk, self.max_ctx)
     }
+
+    /// Plan a step with a per-slot consecutive-row cap (SWA ring safety).
+    pub fn plan_with_max_chunk(
+        &self,
+        max_rows: usize,
+        prefill_chunk: usize,
+        max_chunk_per_slot: usize,
+    ) -> GlimmerStepBatch {
+        plan_step_batch_with_max_chunk(
+            &self.slots,
+            max_rows,
+            prefill_chunk,
+            self.max_ctx,
+            max_chunk_per_slot,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,6 +1315,11 @@ pub struct GlimmerExecutor {
     pub dflash2_accepted: u64,
     /// Number of speculative decode steps executed.
     pub dflash2_steps: u64,
+    /// Per-slot flag: true when the drafter context ring exactly matches the
+    /// slot's `pos`. High-batch steps (`n_active > dflash2_max_b`) skip tap
+    /// capture/commit and clear this flag; `can_speculate_batch` then skips
+    /// the slot until it is re-admitted.
+    pub slot_df2_synced: Vec<bool>,
 }
 
 impl GlimmerExecutor {
@@ -1329,6 +1380,7 @@ impl GlimmerExecutor {
         };
         let stop = GlimmerStopConfig::from_geometry(&geom);
         let pool = GlimmerSlotPool::new(config.max_slots, config.max_ctx);
+        let slot_df2_synced = vec![true; config.max_slots];
         Ok(Self {
             weights,
             kv_pool,
@@ -1344,6 +1396,7 @@ impl GlimmerExecutor {
             dflash2_proposed: 0,
             dflash2_accepted: 0,
             dflash2_steps: 0,
+            slot_df2_synced,
         })
     }
 
@@ -1407,10 +1460,15 @@ impl GlimmerExecutor {
             )
         })?;
         let mut start_pos = 0usize;
-        // With a DFlash-2 drafter bound, a copied prefix would desync the
-        // drafter's context ring from target KV, so prefix reuse is disabled
-        // and the slot always starts a fresh prefill from position 0.
-        if self.dflash2.is_none()
+        // With a DFlash-2 drafter bound and a small active batch (<=
+        // dflash2_max_b), a copied prefix would desync the drafter's context
+        // ring from target KV, so prefix reuse is disabled there. When the
+        // active batch is already above the speculative cap (or no drafter is
+        // loaded) speculation is disabled for the slot, so prefix reuse is
+        // safe and stays enabled.
+        let df2_blocks_prefix = self.dflash2.is_some()
+            && self.pool.stats().active <= self.dflash2_max_b;
+        if !df2_blocks_prefix
             && self.config.reuse_prefix
             && prompt.len() > GLIMMER_MIN_PREFIX_REUSE + 1
         {
@@ -1431,6 +1489,11 @@ impl GlimmerExecutor {
         if let Some(df2) = self.dflash2.as_mut() {
             df2.clear_slot_ring(slot, &self.stream)?;
         }
+        if slot < self.slot_df2_synced.len() {
+            // A reused prefix (start_pos > 0) with a loaded drafter starts
+            // unsynced; a fresh position-0 admit has an empty synced ring.
+            self.slot_df2_synced[slot] = self.dflash2.is_none() || start_pos == 0;
+        }
         Ok(slot)
     }
 
@@ -1439,6 +1502,9 @@ impl GlimmerExecutor {
         self.pool.release(slot);
         if let Some(df2) = self.dflash2.as_mut() {
             let _ = df2.reset_slot(slot);
+        }
+        if slot < self.slot_df2_synced.len() {
+            self.slot_df2_synced[slot] = true;
         }
     }
 
@@ -1453,10 +1519,16 @@ impl GlimmerExecutor {
         if self.dflash2.is_some() {
             let committed_lens: Vec<usize> = (0..self.config.max_slots)
                 .map(|s| {
-                    self.dflash2
-                        .as_ref()
-                        .map(|d| d.committed_len(s))
-                        .unwrap_or(0)
+                    if s < self.slot_df2_synced.len() && !self.slot_df2_synced[s] {
+                        // High-batch tap capture was skipped: the drafter ring
+                        // is behind the slot position, so never speculate it.
+                        usize::MAX
+                    } else {
+                        self.dflash2
+                            .as_ref()
+                            .map(|d| d.committed_len(s))
+                            .unwrap_or(0)
+                    }
                 })
                 .collect();
             // Every verify row is sampled, so both the flat-row and sample-row
@@ -1482,9 +1554,18 @@ impl GlimmerExecutor {
     /// Regular (non-speculative) continuous-batching step.
     fn step_normal(&mut self) -> Result<GlimmerStepOutput> {
         let max_rows = self.config.scratch_rows();
-        let batch = self
-            .pool
-            .plan(max_rows, self.config.prefill_chunk);
+        // Clamp every slot's prefill chunk to `swa_cap - sliding_window` so
+        // the compact SWA ring invariant is unbreakable for any env swa_cap.
+        let max_chunk_per_slot = self
+            .kv_pool
+            .swa_cap
+            .saturating_sub(self.weights.geometry.sliding_window)
+            .max(1);
+        let batch = self.pool.plan_with_max_chunk(
+            max_rows,
+            self.config.prefill_chunk,
+            max_chunk_per_slot,
+        );
         if batch.is_empty() {
             return Ok(GlimmerStepOutput::default());
         }
@@ -1493,6 +1574,19 @@ impl GlimmerExecutor {
         let n_sample = sample_rows.len();
         batch.validate(max_rows, self.config.max_ctx)?;
         self.scratch.validate_batch(rows, n_sample)?;
+
+        // DFlash-2 tap policy: only low-batch steps (<= dflash2_max_b active
+        // slots and prefill slots) capture and commit taps. High-batch steps
+        // skip the 5-layer tap memcpy and tap commit entirely, marking those
+        // slots unsynced so speculation skips them until re-admission.
+        let (n_active_slots, n_prefill_slots) = batch_slot_counts(&batch);
+        let has_df2_taps = self.dflash2.is_some() && self.scratch.tap_out.is_some();
+        let commit_taps = should_commit_dflash2_taps(
+            has_df2_taps,
+            n_active_slots,
+            self.dflash2_max_b,
+        ) && n_prefill_slots <= self.dflash2_max_b;
+        let suppress_taps = has_df2_taps && !commit_taps;
 
         let tokens = batch.tokens();
         let slot_ids = batch.slot_ids();
@@ -1562,7 +1656,15 @@ impl GlimmerExecutor {
                 Some(&sample_rows)
             },
         };
-        if self.config.cuda_graphs {
+        // Temporarily hide `tap_out` for suppressed steps: forward.rs's only
+        // tap switch is `scratch.tap_out.is_some()`, so this is exactly
+        // `capture_taps = false` without touching forward.rs.
+        let stashed_taps = if suppress_taps {
+            self.scratch.tap_out.take()
+        } else {
+            None
+        };
+        let fwd_result = if self.config.cuda_graphs {
             forward_batch_with_graph_cache(
                 &self.weights,
                 &self.kv_pool,
@@ -1571,7 +1673,7 @@ impl GlimmerExecutor {
                 mode,
                 &mut self.graph_cache,
                 &self.stream,
-            )?;
+            )
         } else {
             forward_batch(
                 &self.weights,
@@ -1580,11 +1682,25 @@ impl GlimmerExecutor {
                 &fwd_batch,
                 mode,
                 &self.stream,
-            )?;
+            )
+        };
+        if let Some(taps) = stashed_taps {
+            self.scratch.tap_out = Some(taps);
         }
+        fwd_result?;
 
-        // ---- Commit DFlash-2 taps for every slot segment in this batch ----
-        self.commit_dflash2_taps_for_batch(&batch)?;
+        // ---- Commit DFlash-2 taps (low batch only) ----
+        if has_df2_taps {
+            if commit_taps {
+                self.commit_dflash2_taps_for_batch(&batch)?;
+            } else {
+                for r in &batch.rows {
+                    if r.slot < self.slot_df2_synced.len() {
+                        self.slot_df2_synced[r.slot] = false;
+                    }
+                }
+            }
+        }
 
         // ---- Download sampled ids ----
         let sampled = if n_sample > 0 {
@@ -1677,6 +1793,11 @@ impl GlimmerExecutor {
                         i,
                         &self.stream,
                     )?;
+                    if slot < self.slot_df2_synced.len() {
+                        self.slot_df2_synced[slot] = true;
+                    }
+                } else if slot < self.slot_df2_synced.len() {
+                    self.slot_df2_synced[slot] = false;
                 }
             }
             i = j;
@@ -1942,6 +2063,26 @@ impl GlimmerExecutor {
         let _ = self.stream.sync();
         self.graph_cache.clear();
     }
+}
+
+/// Count `(distinct_slots, slots_with_multiple_rows)` in a step batch.
+fn batch_slot_counts(batch: &GlimmerStepBatch) -> (usize, usize) {
+    let mut n_slots = 0usize;
+    let mut n_prefill_slots = 0usize;
+    let mut i = 0usize;
+    while i < batch.rows.len() {
+        let slot = batch.rows[i].slot;
+        let mut j = i + 1;
+        while j < batch.rows.len() && batch.rows[j].slot == slot {
+            j += 1;
+        }
+        n_slots += 1;
+        if j - i > 1 {
+            n_prefill_slots += 1;
+        }
+        i = j;
+    }
+    (n_slots, n_prefill_slots)
 }
 
 /// Stage `values` into the pinned mirror then async-copy it to `dev`.
@@ -2496,7 +2637,8 @@ mod tests {
         assert!(c.validate().is_err(), "prefill_chunk 4096 > scratch_rows 2048");
         let c = GlimmerExecutorConfig {
             max_rows: 128,
-            max_slots: 256 - 1,
+            max_slots: 512 - 1,
+            prefill_chunk: 128,
             ..cfg.clone()
         };
         assert!(c.validate().is_err());
@@ -2534,22 +2676,85 @@ mod tests {
             assert_eq!(cfg.dflash2_max_k, GLIMMER_DFLASH2_DEFAULT_K);
             assert_eq!(cfg.dflash2_max_k, 8);
         }
-        assert_eq!(GLIMMER_EXECUTOR_MAX_SLOTS, 256);
+        assert_eq!(GLIMMER_EXECUTOR_MAX_SLOTS, 512);
         let big = GlimmerExecutorConfig {
-            max_slots: 256,
+            max_slots: 512,
             max_rows: 512,
             prefill_chunk: 512,
             ..cfg.clone()
         };
         big.validate().unwrap();
         assert!(GlimmerExecutorConfig {
-            max_slots: 257,
+            max_slots: 513,
             max_rows: 512,
             prefill_chunk: 512,
             ..cfg
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn should_commit_dflash2_taps_only_for_low_batches() {
+        assert!(!should_commit_dflash2_taps(false, 1, 16));
+        assert!(!should_commit_dflash2_taps(true, 0, 16));
+        assert!(!should_commit_dflash2_taps(true, 1, 0));
+        for n in 1..=16usize {
+            assert!(
+                should_commit_dflash2_taps(true, n, 16),
+                "n={n} <= max_b=16 must commit"
+            );
+        }
+        assert_eq!(should_commit_dflash2_taps(true, 16, 16), true);
+        assert_eq!(should_commit_dflash2_taps(true, 17, 16), false);
+        assert_eq!(should_commit_dflash2_taps(true, 64, 16), false);
+        assert_eq!(should_commit_dflash2_taps(true, 512, 16), false);
+    }
+
+    #[test]
+    fn planner_clamps_prefill_chunk_to_compact_swa_ring_headroom() {
+        use super::super::kv_pool::{swa_cap_compact, validate_swa_ring_invariant};
+        let window = 2048usize;
+        let swa_cap = swa_cap_compact(window, 512);
+        assert_eq!(swa_cap, 2560);
+        let headroom = swa_cap - window;
+        assert_eq!(headroom, 512);
+        // Two slots with long prompts, requested chunk 2048 > headroom 512.
+        let slots = vec![
+            admitted(0, &vec![5; 2048], 10),
+            admitted(1, &vec![6; 2048], 10),
+        ];
+        let b = plan_step_batch_with_max_chunk(&slots, 2048, 2048, 4096, headroom);
+        b.validate(2048, 4096).unwrap();
+        assert_eq!(b.len(), 2 * headroom, "each slot clamped to swa_cap - window");
+        assert_eq!(b.rows[0].slot, 0);
+        assert_eq!(b.rows[headroom - 1].slot, 0);
+        assert_eq!(b.rows[headroom].slot, 1);
+        assert_eq!(b.rows[2 * headroom - 1].slot, 1);
+        assert_eq!(b.n_sample(), 0, "neither chunk finishes its prompt");
+        let (n_slots, n_prefill) = batch_slot_counts(&b);
+        assert_eq!((n_slots, n_prefill), (2, 2));
+        // Prove the invariant for every per-slot segment length.
+        validate_swa_ring_invariant(swa_cap, window, headroom).unwrap();
+        let mut i = 0usize;
+        while i < b.rows.len() {
+            let slot = b.rows[i].slot;
+            let mut j = i + 1;
+            while j < b.rows.len() && b.rows[j].slot == slot {
+                j += 1;
+            }
+            validate_swa_ring_invariant(swa_cap, window, j - i).unwrap();
+            i = j;
+        }
+        // A single slot with the full 2048-row budget is still clamped to 512.
+        let one = plan_step_batch_with_max_chunk(&slots[..1], 2048, 2048, 4096, headroom);
+        assert_eq!(one.len(), headroom);
+        // Decode row + clamped prefill chunk in the same step.
+        let mixed = vec![decoding(0, 10, 99, 10), admitted(1, &vec![7; 2048], 10)];
+        let bm = plan_step_batch_with_max_chunk(&mixed, 2048, 2048, 4096, headroom);
+        assert_eq!(bm.len(), 1 + headroom);
+        assert_eq!(bm.rows[0].slot, 0);
+        assert_eq!(bm.rows[1].slot, 1);
     }
 
     fn spec_slots(n: usize, pos: i32, max_new: usize) -> Vec<GlimmerSlotRuntime> {

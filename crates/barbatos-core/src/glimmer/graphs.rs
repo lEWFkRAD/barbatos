@@ -127,7 +127,7 @@ pub fn sample_params_bytes(n_sample: usize) -> usize {
 /// Build the cache key for `batch` if it is eligible for graph replay.
 ///
 /// Eligibility (all required):
-/// * `1 <= rows <= GLIMMER_GRAPH_MAX_ROWS` (256),
+/// * `1 <= rows <= GLIMMER_GRAPH_MAX_ROWS` (512),
 /// * every row is sampled in flat order (`sample_rows` is `None` or exactly
 ///   `0..rows`), so the captured LM head + sampling tail needs no host gather,
 /// * `n_layers > 0` and all layers run.
@@ -353,7 +353,7 @@ mod tests {
         assert!(!graphs_allowed(true, true));
         assert!(!graphs_allowed(false, false));
         assert_eq!(GLIMMER_CUDA_GRAPHS_ENV, "BARBATOS_GLIMMER_CUDA_GRAPHS");
-        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 256);
+        assert_eq!(GLIMMER_GRAPH_MAX_ROWS, 512);
     }
 
     #[test]
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn graph_rows_are_bounded_at_the_decode_limit() {
-        for rows in [1usize, 2, 32, 63, 64, 128, 256] {
+        for rows in [1usize, 2, 32, 63, 64, 128, 256, 384, 512] {
             let slot: Vec<i32> = (0..rows as i32).collect();
             let pos = slot.clone();
             let tok = slot.clone();
@@ -401,7 +401,7 @@ mod tests {
             let k = graph_key_for_batch(&b, flags(), 52).expect("eligible decode");
             assert_eq!(k.rows, rows);
         }
-        let rows = 257usize;
+        let rows = 513usize;
         let slot: Vec<i32> = (0..rows as i32).collect();
         let b = batch_of(&slot, &slot, &slot, None);
         assert_eq!(graph_key_for_batch(&b, flags(), 52), None);

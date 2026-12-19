@@ -32,8 +32,16 @@
 //
 // NVFP4 global-scale convention (both weights and activations):
 //   value = E2M1(nibble) * UE4M3(block_scale) * global_scale
-//   activations: global_scale = tensor_amax / (6.0 * 448.0)
-//                block_scale   = UE4M3(block_amax / (6.0 * global_scale)) (<= 448)
+//   activations (dynamic): global_scale = tensor_amax / (6.0 * 448.0) = tensor_amax / 2688.0
+//                          block_scale   = UE4M3(clamp(block_amax / (6.0 * global_scale),
+//                                                    2^-9, 448.0))
+//   activations (static, ModelOpt calibrated): Meta's `*.input_scale` (`meta.mlp_input_scales`
+//                in the .basalt pack) IS `global_scale` directly, stored as
+//                `calibrated_amax / 2688.0` -- the same reciprocal unit as `weight_scale_2`
+//                (verified in the shipped NVFP4 safetensors + .basalt pack: e.g. layer 0
+//                gate_proj input_scale = 0.0455729179 == 122.5 / 2688 exactly; .basalt
+//                meta.mlp_input_scales matches `*.input_scale` bit-for-bit). Pass it as
+//                `static_a_gscale > 0.0f` for single-pass quantization.
 //   GEMM result = alpha * sum_k(dequant_A * dequant_B), alpha = a_gscale * w_gscale
 //                computed on the GPU into d_alpha_tmp (device pointer alpha).
 //
@@ -165,6 +173,57 @@ int32_t barbatos_glimmer_lt_swiglu_quant_f32(
 // ([rows, 2*n_ff] bfloat16) - pairs with barbatos_glimmer_lt_gemm_prequant_bf16.
 int32_t barbatos_glimmer_lt_swiglu_quant_bf16(
     const void* gate_up_bf16,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_gscale_dev,
+    int32_t rows,
+    int32_t n_ff,
+    void* stream);
+
+// Fused RMSNorm + NVFP4 quantize from raw F32 hidden states x_f32 [rows, k]:
+//     y[row, j] = (x[row, j] * rsqrt(mean_j(x[row, j]^2) + eps)) * norm_w_f32[j]
+// `norm_w_f32` is the EFFECTIVE norm weight (a pre-shifted `1.0 + w` is the caller's job);
+// it is multiplied directly. Writes dst_codes [rows, k/2], dst_swizzled_scales (128x4,
+// padded rows zeroed inline) and dst_a_gscale_dev (>= 2 device floats: [0] = a_gscale,
+// [1] = amax scratch or 0.0f).
+//   static_a_gscale > 0.0f  (Meta `input_scale` = calibrated_amax / 2688.0):
+//       ONE kernel launch, ONE global read of x (resident in SMEM for k <= 12288),
+//       NO x_norm write/read, NO amax pass, NO cudaMemsetAsync. dst_a_gscale_dev[0] is
+//       written with static_a_gscale. `x_norm_scratch_opt` is ignored (may be NULL).
+//   static_a_gscale <= 0.0f (dynamic tensor amax):
+//       Launch 0 resets the pair, Launch 1 writes RMSNorm y to `x_norm_scratch_opt`
+//       (REQUIRED, rows*k floats) while atomicMax-ing |y| into dst_a_gscale_dev[1],
+//       Launch 2 quantizes x_norm_scratch_opt (padding zero inline, NO memset);
+//       dst_a_gscale_dev[0] = amax / 2688.0.
+// k % 64 == 0. Zero host sync; fully CUDA-Graph capturable.
+int32_t barbatos_glimmer_lt_rmsnorm_quant_f32(
+    const float* x_f32,
+    const float* norm_w_f32,
+    float eps,
+    float static_a_gscale,
+    float* x_norm_scratch_opt,
+    uint8_t* dst_codes,
+    uint8_t* dst_swizzled_scales,
+    float* dst_a_gscale_dev,
+    int32_t rows,
+    int32_t k,
+    void* stream);
+
+// SwiGLU + NVFP4 quantize from BF16 GateUp output [rows, 2*n_ff] with a calibrated static
+// MLP input scale (`meta.mlp_input_scales[tensor]`, i.e. Meta `input_scale` =
+// calibrated_amax / 2688.0):
+//   static_a_gscale > 0.0f: ONE kernel launch reads gate_up EXACTLY ONCE, computes
+//       silu(gate) * up in registers, quantizes 16-element blocks with gscale =
+//       static_a_gscale (block scale clamped to [2^-9, 448.0], E2M1 clamped to [-6, 6]),
+//       zeroes padded-row scales inline, and writes dst_gscale_dev[0] = static_a_gscale
+//       (and [1] = 0.0f). No amax pass, no cudaMemsetAsync.
+//   static_a_gscale <= 0.0f: delegates to barbatos_glimmer_lt_swiglu_quant_bf16 (dynamic,
+//       memset-free).
+// dst_gscale_dev MUST point to >= 2 device floats. n_ff % 64 == 0. Zero host sync,
+// CUDA-Graph capturable.
+int32_t barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+    const void* gate_up_bf16,
+    float static_a_gscale,
     uint8_t* dst_codes,
     uint8_t* dst_swizzled_scales,
     float* dst_gscale_dev,
