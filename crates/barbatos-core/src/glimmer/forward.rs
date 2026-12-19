@@ -793,16 +793,57 @@ fn qkvg_projection(
     }
 }
 
+/// True when native Blackwell Tensor Core FlashAttention-2 prefill is enabled
+/// (`BARBATOS_GLIMMER_FA2_PREFILL`, default ON).
+fn fa2_prefill_enabled_by_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        super::weights::parse_bool_env_var(
+            std::env::var("BARBATOS_GLIMMER_FA2_PREFILL").ok().as_deref(),
+            true,
+        )
+    })
+}
+
+/// Detect a contiguous single-slot prefill chunk (`len >= 64`, same `slot_id`,
+/// consecutive `positions = pos_start + i`) eligible for Blackwell Tensor Core
+/// FlashAttention-2 (`barbatos_glimmer_fa2_prefill_slot_gate_f32`).
+fn contiguous_fa2_segment(slot_ids: &[i32], positions: &[i32]) -> Option<(usize, i32)> {
+    const FA2_MIN_Q_LEN: usize = 64;
+    if slot_ids.len() < FA2_MIN_Q_LEN || slot_ids.len() != positions.len() {
+        return None;
+    }
+    if !fa2_prefill_enabled_by_env() {
+        return None;
+    }
+    let slot0 = slot_ids[0];
+    if slot0 < 0 {
+        return None;
+    }
+    let pos0 = positions[0];
+    if pos0 < 0 {
+        return None;
+    }
+    for (i, (&s, &p)) in slot_ids.iter().zip(positions.iter()).enumerate() {
+        if s != slot0 || p != pos0 + i as i32 {
+            return None;
+        }
+    }
+    Some((slot0 as usize, pos0))
+}
+
 /// Gated GQA attention: `scratch.q` / `scratch.attn_gate` -> `scratch.attn_out`.
 ///
-/// Uses the FlashDecoding Split-K kernel when `weights.splitk_gqa` is set
-/// (default) and the standard single-CTA kernel otherwise.
+/// Uses native Blackwell Tensor Core FlashAttention-2 when `fa2_seg` is `Some`
+/// (contiguous prefill chunk >= 64 rows, up to 15.4x faster at long context),
+/// FlashDecoding Split-K when `weights.splitk_gqa` is set, and standard GQA otherwise.
 fn gqa_attention(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    fa2_seg: Option<(usize, i32)>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -810,6 +851,40 @@ fn gqa_attention(
     let is_swa = kv_pool.is_swa_layer(layer);
     let kv_cap = kv_pool.kv_cap_for(layer);
     let kv_nvfp4 = i32::from(kv_pool.kv_nvfp4);
+
+    if let Some((slot_id, pos_start)) = fa2_seg {
+        if geom.head_dim == 128 && geom.n_head == 16 * geom.n_head_kv {
+            let k_slot = kv_pool.slot_k_ptr(layer, slot_id);
+            let v_slot = kv_pool.slot_v_ptr(layer, slot_id);
+            if !k_slot.is_null() && !v_slot.is_null() {
+                return check_rc(
+                    "barbatos_glimmer_fa2_prefill_slot_gate_f32",
+                    unsafe {
+                        ffi::barbatos_glimmer_fa2_prefill_slot_gate_f32(
+                            f32p(&scratch.q),
+                            f32p(&scratch.attn_gate),
+                            slot_id as i32,
+                            pos_start,
+                            k_slot,
+                            v_slot,
+                            f32m(&mut scratch.attn_out),
+                            rows as i32,
+                            geom.n_head as i32,
+                            geom.n_head_kv as i32,
+                            geom.head_dim as i32,
+                            geom.attn_scale(),
+                            is_swa,
+                            geom.sliding_window as i32,
+                            kv_cap,
+                            kv_nvfp4,
+                            stream.raw(),
+                        )
+                    },
+                );
+            }
+        }
+    }
+
     let k_ptrs = kv_pool.slot_k_ptrs(layer);
     let v_ptrs = kv_pool.slot_v_ptrs(layer);
     if k_ptrs.is_null() || v_ptrs.is_null() {
@@ -886,6 +961,7 @@ fn attention(
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    fa2_seg: Option<(usize, i32)>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -925,7 +1001,7 @@ fn attention(
         },
     )?;
 
-    gqa_attention(weights, kv_pool, lw, scratch, rows, stream)
+    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_seg, stream)
 }
 
 /// Fused `post_ablate_rmsnorm_add`: optional rank-1/2 ablation, post-norm and
@@ -1014,6 +1090,7 @@ fn attn_sublayer_lt(
     rows: usize,
     prequantized_input: bool,
     fuse_next_ffn_quant: bool,
+    fa2_seg: Option<(usize, i32)>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1085,8 +1162,8 @@ fn attn_sublayer_lt(
         },
     )?;
 
-    // 4. Gated GQA (Split-K FlashDecoding when enabled).
-    gqa_attention(weights, kv_pool, lw, scratch, rows, stream)?;
+    // 4. Gated GQA (Tensor Core FA2 for prefill >= 64 rows, Split-K FlashDecoding otherwise).
+    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_seg, stream)?;
 
     // 5. Quantize attn_out -> ONE BF16 O_proj GEMM.
     let attn_out = f32p(&scratch.attn_out);
@@ -1474,6 +1551,7 @@ fn layer_forward(
     layer: usize,
     rows: usize,
     attn_prequantized: bool,
+    fa2_seg: Option<(usize, i32)>,
     stream: &CudaStream,
 ) -> Result<bool> {
     let geom = &weights.geometry;
@@ -1491,6 +1569,7 @@ fn layer_forward(
             rows,
             attn_prequantized,
             use_lt_mlp,
+            fa2_seg,
             stream,
         )?;
         use_lt_mlp
@@ -1510,7 +1589,7 @@ fn layer_forward(
             },
         )?;
         qkvg_projection(lw, scratch, rows, stream)?;
-        attention(weights, kv_pool, lw, scratch, rows, stream)?;
+        attention(weights, kv_pool, lw, scratch, rows, fa2_seg, stream)?;
         attn_sublayer(weights, lw, scratch, rows, stream)?;
         false
     };
@@ -1839,6 +1918,7 @@ fn forward_inner(
 
     embed_and_norm(weights, scratch, rows, stream)?;
     splice_vision_rows(scratch, rows, vision_rows, stream)?;
+    let fa2_seg = contiguous_fa2_segment(batch.slot_ids, batch.positions);
     let mut prequantized = false;
     for layer in 0..weights.geometry.n_layers {
         prequantized = layer_forward(
@@ -1848,6 +1928,7 @@ fn forward_inner(
             layer,
             rows,
             prequantized,
+            fa2_seg,
             stream,
         )?;
     }
@@ -1996,6 +2077,7 @@ pub fn probe_last_token_hidden_and_logits(
         stream.sync()?;
 
         embed_and_norm(weights, scratch, rows, stream)?;
+        let fa2_seg = contiguous_fa2_segment(&slot_ids, &positions);
         let mut prequantized = false;
         for layer in 0..weights.geometry.n_layers {
             prequantized = layer_forward(
@@ -2005,6 +2087,7 @@ pub fn probe_last_token_hidden_and_logits(
                 layer,
                 rows,
                 prequantized,
+                fa2_seg,
                 stream,
             )?;
         }

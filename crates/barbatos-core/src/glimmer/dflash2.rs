@@ -58,6 +58,28 @@ pub const DF2_SELECTOR_RANK: usize = 256;
 pub const DF2_SELECTOR_TOP_K: usize = 16;
 pub const DF2_SLIDING_WINDOW: usize = 2048;
 pub const DF2_RING_CAP: usize = 2048;
+
+/// True when a DFlash-2 context ring of capacity `ring_cap` that has committed
+/// positions `0..src_committed` still holds every entry the sliding window at
+/// position `matched_len` needs.
+///
+/// The ring is a modulo buffer (`cell = pos & (ring_cap - 1)`). Writing up to
+/// `src_committed - 1` leaves positions `p >= src_committed - ring_cap` intact.
+/// Block attention anchored at `matched_len` reads context positions
+/// `[matched_len - (window - 1), matched_len)`; using the conservative window
+/// start `matched_len - window`, reuse is safe iff
+/// `src_committed - ring_cap <= matched_len - window` (saturating).
+pub fn df2_ring_intact(
+    src_committed: usize,
+    matched_len: usize,
+    ring_cap: usize,
+    window: usize,
+) -> bool {
+    if ring_cap == 0 || matched_len > src_committed {
+        return false;
+    }
+    src_committed.saturating_sub(ring_cap) <= matched_len.saturating_sub(window)
+}
 pub const DF2_N_HEADS: usize = 32;
 pub const DF2_N_KV_HEADS: usize = 8;
 pub const DF2_HEAD_DIM: usize = 128;
@@ -1857,6 +1879,71 @@ impl GlimmerDflash2Runtime {
         self.descriptor.fast != 0
     }
 
+    /// Reuse the drafter context ring of `src_slot`'s committed context
+    /// `0..matched_len` for `dst_slot` (prefix reuse on admit).
+    ///
+    /// Returns `Ok(true)` when the destination ring is now logically synced at
+    /// `matched_len` (and, for `src_slot != dst_slot`, every layer's K and V
+    /// ring slice was D2D-copied). Returns `Ok(false)` when the source ring has
+    /// wrapped past the SWA-2048 window at `matched_len` (see
+    /// [`df2_ring_intact`]); callers should still reuse the target KV prefix but
+    /// must leave the destination marked unsynced for this turn.
+    ///
+    /// **Zero-copy self-reuse** (`src_slot == dst_slot`): when the ring entries
+    /// are intact, only the logical committed length is updated — no bytes are
+    /// copied and no GPU kernels are launched.
+    pub fn copy_slot_ring_from(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        matched_len: usize,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        self.validate_slot(src_slot)?;
+        self.validate_slot(dst_slot)?;
+        let src_committed = self.slot_committed[src_slot];
+        if src_committed < matched_len {
+            bail!(
+                "glimmer dflash2 copy_slot_ring_from: src slot {src_slot} committed length {src_committed} < matched_len {matched_len}"
+            );
+        }
+        if matched_len == 0 {
+            self.slot_committed[dst_slot] = 0;
+            return Ok(true);
+        }
+        if !df2_ring_intact(src_committed, matched_len, DF2_RING_CAP, DF2_SLIDING_WINDOW) {
+            return Ok(false);
+        }
+        if src_slot == dst_slot {
+            self.slot_committed[dst_slot] = matched_len;
+            return Ok(true);
+        }
+        let per_slot_bytes = DF2_RING_CAP * DF2_KV_DIM * std::mem::size_of::<f32>();
+        let src_off = (src_slot as u64) * per_slot_bytes as u64;
+        let dst_off = (dst_slot as u64) * per_slot_bytes as u64;
+        for (l, ring) in self.rings.iter().enumerate() {
+            for (name, buf) in [("keys", &ring.keys), ("values", &ring.values)] {
+                let base = buf.device_addr();
+                let rc = unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        (base + dst_off) as *mut c_void,
+                        (base + src_off) as *const c_void,
+                        per_slot_bytes,
+                        stream.raw(),
+                    )
+                };
+                check_rc(
+                    &format!(
+                        "barbatos_cuda_memcpy_d2d_async dflash2 ring layer {l} {name} slot {src_slot}->{dst_slot}"
+                    ),
+                    rc,
+                )?;
+            }
+        }
+        self.slot_committed[dst_slot] = matched_len;
+        Ok(true)
+    }
+
     /// Explicitly zero the slot's ring buffers (optional; not required for
     /// correctness because stale cells are overwritten by commits).
     pub fn clear_slot_ring(&mut self, slot: usize, stream: &CudaStream) -> Result<()> {
@@ -1912,6 +1999,35 @@ mod tests {
         let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 4 * 2;
         assert_eq!(ring_bytes_per_slot, 80 * 1024 * 1024);
         assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 1280 * 1024 * 1024);
+    }
+
+    #[test]
+    fn df2_ring_intact_exact_boundaries() {
+        // Ring of exactly the SWA window (2048): reuse is intact only while
+        // src_committed <= matched_len (no wrap past the live window).
+        let cap = DF2_RING_CAP;
+        let win = DF2_SLIDING_WINDOW;
+        assert_eq!(cap, 2048);
+        assert_eq!(win, 2048);
+        assert!(df2_ring_intact(2048, 2048, cap, win));
+        assert!(df2_ring_intact(1000, 900, cap, win));
+        assert!(df2_ring_intact(2048, 2040, cap, win));
+        assert!(!df2_ring_intact(2049, 2048, cap, win));
+        assert!(!df2_ring_intact(2100, 2050, cap, win));
+        assert!(!df2_ring_intact(6000, 5970, cap, win));
+        assert!(df2_ring_intact(6000, 6000, cap, win));
+        assert!(!df2_ring_intact(6000, 5995, cap, win));
+        // Higher-capacity ring (e.g. 2304 = window + 256 headroom): any turn
+        // whose matched prefix trails the committed length by <= 256 is intact.
+        assert!(df2_ring_intact(2100, 2050, 2304, win));
+        assert!(df2_ring_intact(2304, 2048, 2304, win));
+        assert!(!df2_ring_intact(2305, 2048, 2304, win));
+        assert!(!df2_ring_intact(2353, 2050, 2304, win));
+        // Reuse beyond the source's committed length is never intact.
+        assert!(!df2_ring_intact(100, 101, cap, win));
+        assert!(!df2_ring_intact(0, 1, cap, win));
+        // Degenerate capacities refuse.
+        assert!(!df2_ring_intact(10, 10, 0, win));
     }
 
     #[test]
