@@ -2018,14 +2018,32 @@ impl GlimmerExecutor {
             .unwrap_or(0);
         // Slots >= ring_slots run normal target decode; if the batch has no
         // ring-backed slot at all, skip the tap copy entirely.
+        let ring_cap = self
+            .dflash2
+            .as_ref()
+            .map(|d| d.ring_cap())
+            .unwrap_or(0);
         let any_ring_slot = batch.rows.iter().any(|r| r.slot < ring_slots);
+        // Only capture GPU tap copies when at least one ring-backed row lies within
+        // the live final `ring_cap` window of its prompt (or is already decoding).
+        let any_live_tap_row = batch.rows.iter().any(|r| {
+            if r.slot >= ring_slots {
+                return false;
+            }
+            if r.slot < self.slot_df2_synced.len() && !self.slot_df2_synced[r.slot] {
+                return false;
+            }
+            let s = &self.pool.slots[r.slot];
+            let live_from = s.prompt.len().saturating_sub(ring_cap);
+            s.state == GlimmerSlotState::Decode || (r.pos.max(0) as usize) >= live_from
+        });
         let commit_taps = should_commit_dflash2_taps(
             has_df2_taps,
             n_active_slots,
             self.dflash2_max_b,
         ) && n_prefill_slots <= self.dflash2_max_b
             && any_ring_slot;
-        let suppress_taps = has_df2_taps && !commit_taps;
+        let suppress_taps = has_df2_taps && (!commit_taps || !any_live_tap_row);
 
         let tokens = batch.tokens();
         let slot_ids = batch.slot_ids();
@@ -2355,15 +2373,42 @@ impl GlimmerExecutor {
                     None
                 };
                 if let (Some(pos0), Some(tap_out)) = (effective_pos, self.scratch.tap_out.as_ref()) {
-                    df2.commit_taps_tap_major(
-                        slot,
-                        pos0,
-                        n_tokens,
-                        tap_out,
-                        tap_stride,
-                        i,
-                        &self.stream,
-                    )?;
+                    let ring_cap = df2.ring_cap();
+                    let s = &self.pool.slots[slot];
+                    let live_from = if s.state == GlimmerSlotState::Decode {
+                        0
+                    } else {
+                        s.prompt.len().saturating_sub(ring_cap)
+                    };
+                    let seg_end = pos0 + n_tokens;
+                    if seg_end <= live_from {
+                        // Entire chunk is older than `prompt_len - ring_cap`: logically advance
+                        // without running wasted DFlash-2 projections (all entries will be overwritten).
+                        df2.advance_committed_only(slot, pos0, n_tokens)?;
+                    } else if pos0 < live_from {
+                        // Chunk straddles the live boundary: fast-forward dead head, commit live tail.
+                        let skip = live_from - pos0;
+                        df2.advance_committed_only(slot, pos0, skip)?;
+                        df2.commit_taps_tap_major(
+                            slot,
+                            live_from,
+                            n_tokens - skip,
+                            tap_out,
+                            tap_stride,
+                            i + skip,
+                            &self.stream,
+                        )?;
+                    } else {
+                        df2.commit_taps_tap_major(
+                            slot,
+                            pos0,
+                            n_tokens,
+                            tap_out,
+                            tap_stride,
+                            i,
+                            &self.stream,
+                        )?;
+                    }
                     if slot < self.slot_df2_synced.len() {
                         self.slot_df2_synced[slot] = true;
                     }
