@@ -1455,6 +1455,31 @@ impl GlimmerDflash2Runtime {
         self.slot_committed.get(slot).copied().unwrap_or(0)
     }
 
+    #[inline]
+    pub fn ring_cap(&self) -> usize {
+        DF2_RING_CAP
+    }
+
+    /// Logically advance `slot_committed[slot]` over prefill positions that are
+    /// guaranteed to be overwritten before the prompt ends (`pos_end <= prompt_len - ring_cap`),
+    /// avoiding wasted 5-layer tap copies and DFlash-2 projections on dead prefix chunks.
+    pub fn advance_committed_only(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        self.validate_slot(slot)?;
+        if self.slot_committed[slot] != pos_start {
+            bail!(
+                "glimmer dflash2 advance_committed_only: slot {slot} committed {} != pos_start {pos_start}",
+                self.slot_committed[slot]
+            );
+        }
+        self.slot_committed[slot] = pos_start + n_tokens;
+        Ok(())
+    }
+
     fn validate_slot(&self, slot: usize) -> Result<()> {
         if slot >= self.max_slots {
             bail!(
