@@ -49,7 +49,7 @@ use super::dflash2::{
 };
 use super::forward::{
     forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision,
-    forward_batch_with_vision, probe_last_token_hidden_and_logits, ForwardBatch,
+    forward_batch_with_vision, probe_last_token_hidden_and_logits_from_pos, ForwardBatch,
     GlimmerSampleMode, GlimmerVisionEmbeddings, VisionSpliceRow,
 };
 pub use super::forward::GlimmerHiddenProbeSummary;
@@ -974,10 +974,9 @@ pub fn can_speculate_batch(
 
     let mut min_remaining = usize::MAX;
     for s in &decode {
-        // Greedy: temperature <= 0 / non-finite, or top_k == 1.
-        if !(s.sampling.is_greedy() || s.sampling.top_k == 1) {
-            return None;
-        }
+        // Both greedy and sampled (temperature > 0 / top_p / top_k / penalties)
+        // slots are eligible: sampled verification uses exact lossless independent-sample
+        // coupling (draw y_j ~ p_target_j on GPU; accept d_j iff y_j == d_j, else emit y_j).
         if s.pos < 1 {
             return None;
         }
@@ -1196,11 +1195,9 @@ impl GlimmerSlotPool {
         if max_new_tokens == 0 {
             bail!("GlimmerSlotPool: max_new_tokens must be > 0");
         }
-        if vision.is_some() && start_pos != 0 {
-            bail!(
-                "GlimmerSlotPool: vision prompt cannot reuse a prefix (start_pos={start_pos} != 0)"
-            );
-        }
+        // Vision prompts may reuse a prefix when `find_prefix_match_bounded_vision`
+        // verified that every `<|patch|>` token in `0..start_pos` has a bit-identical
+        // vision embedding hash in the donor slot.
         let vision_row_map = validate_vision_prompt(prompt, vision.as_ref())?;
         let s = &mut self.slots[slot];
         if matches!(s.state, GlimmerSlotState::Prefill | GlimmerSlotState::Decode) {
@@ -1284,6 +1281,29 @@ impl GlimmerSlotPool {
         sliding_window: usize,
         swa_cap: usize,
     ) -> Option<GlimmerPrefixMatch> {
+        self.find_prefix_match_bounded_vision(
+            prompt,
+            None,
+            exclude_slot,
+            min_len,
+            sliding_window,
+            swa_cap,
+        )
+    }
+
+    /// Hash-verified prefix match supporting both text-only and multimodal
+    /// (vision) prompts: `<|patch|>` (200092) tokens only match when both
+    /// donor and target have bit-identical per-row vision embedding hashes.
+    pub fn find_prefix_match_bounded_vision(
+        &self,
+        prompt: &[i32],
+        dst_vision: Option<&GlimmerVisionEmbeddings>,
+        exclude_slot: Option<usize>,
+        min_len: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+    ) -> Option<GlimmerPrefixMatch> {
+        const IMG_TOK: i32 = GLIMMER_IMAGE_TOKEN_ID as i32;
         let mut best: Option<GlimmerPrefixMatch> = None;
         for s in &self.slots {
             if Some(s.slot_id) == exclude_slot {
@@ -1295,16 +1315,29 @@ impl GlimmerSlotPool {
             ) {
                 continue;
             }
-            // Vision prompts carry image-specific KV rows under identical
-            // 200092 token ids, so they can never seed a text/vision prefix.
-            if s.vision_embeddings.is_some() {
-                continue;
-            }
             if s.prefix_hash == 0 && s.prompt.is_empty() {
                 continue;
             }
             let src = s.kv_tokens();
-            let lcp = common_prefix_len(&src, prompt);
+            let src_vis = s.vision_embeddings.as_ref();
+            let max_cmp = src.len().min(prompt.len());
+            let mut lcp = 0usize;
+            if src_vis.is_none() && dst_vision.is_none() {
+                lcp = common_prefix_len(&src, prompt);
+            } else {
+                let mut img_row = 0usize;
+                while lcp < max_cmp && src[lcp] == prompt[lcp] {
+                    if src[lcp] == IMG_TOK {
+                        let sh = src_vis.and_then(|v| v.row_hash(img_row));
+                        let dh = dst_vision.and_then(|v| v.row_hash(img_row));
+                        if sh.is_none() || sh != dh {
+                            break;
+                        }
+                        img_row += 1;
+                    }
+                    lcp += 1;
+                }
+            }
             // Never reuse the very last prompt token's position: the new slot
             // must feed >= 1 token to produce its first logits.
             let capped = lcp.min(prompt.len().saturating_sub(1));
@@ -1416,13 +1449,43 @@ pub fn plan_prefix_admit(
     swa_cap: usize,
     min_prefix: usize,
 ) -> Result<GlimmerPrefixDecision> {
+    plan_prefix_admit_vision(
+        pool,
+        prompt,
+        None,
+        !has_vision && reuse_prefix,
+        dflash2_ring_slots,
+        sliding_window,
+        swa_cap,
+        min_prefix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_prefix_admit_vision(
+    pool: &GlimmerSlotPool,
+    prompt: &[i32],
+    dst_vision: Option<&GlimmerVisionEmbeddings>,
+    reuse_prefix: bool,
+    dflash2_ring_slots: Option<usize>,
+    sliding_window: usize,
+    swa_cap: usize,
+    min_prefix: usize,
+) -> Result<GlimmerPrefixDecision> {
     if prompt.is_empty() {
         bail!("GlimmerSlotPool: cannot admit an empty prompt");
     }
     let dflash2_loaded = dflash2_ring_slots.is_some();
     let ring_slots = dflash2_ring_slots.unwrap_or(0).min(pool.slots.len());
-    let donor = if !has_vision && reuse_prefix && prompt.len() > min_prefix + 1 {
-        pool.find_prefix_match_bounded(prompt, None, min_prefix, sliding_window, swa_cap)
+    let donor = if reuse_prefix && prompt.len() > min_prefix + 1 {
+        pool.find_prefix_match_bounded_vision(
+            prompt,
+            dst_vision,
+            None,
+            min_prefix,
+            sliding_window,
+            swa_cap,
+        )
     } else {
         None
     };
@@ -1786,10 +1849,11 @@ impl GlimmerExecutor {
         // Validate the prompt/embeddings pairing before touching any slot/KV.
         validate_vision_prompt(prompt, vision.as_ref())?;
         let dflash2_ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots());
-        let decision = plan_prefix_admit(
+        let _ = has_vision;
+        let decision = plan_prefix_admit_vision(
             &self.pool,
             prompt,
-            has_vision,
+            vision.as_ref(),
             self.config.reuse_prefix,
             dflash2_ring_slots,
             self.weights.geometry.sliding_window,
@@ -2257,6 +2321,10 @@ impl GlimmerExecutor {
             }
             let n_tokens = j - i;
             let pos_start = batch.rows[i].pos as usize;
+            if slot < self.slot_df2_synced.len() && !self.slot_df2_synced[slot] {
+                i = j;
+                continue;
+            }
             if let Some(df2) = self.dflash2.as_mut() {
                 if slot >= df2.ring_slots() {
                     // Out-of-ring slots run normal target decode with zero
@@ -2392,7 +2460,145 @@ impl GlimmerExecutor {
             &self.stream,
         )?;
 
-        // 3. One greedy forward pass over all verify rows (all rows sampled).
+        // 3. Stage per-row sampling params + exact penalties when any slot is sampled
+        //    (temperature > 0 or presence/frequency penalties active). For verify row j > 0
+        //    of slot i, the exact prefix history is `slot.generated ++ proposals[i][..j]`.
+        let all_greedy = plan.slots.iter().all(|&slot| {
+            let s = &self.pool.slots[slot];
+            s.sampling.is_greedy() || (s.sampling.top_k == 1 && !s.sampling.has_penalties())
+        });
+        let mode = if all_greedy {
+            GlimmerSampleMode::Greedy
+        } else {
+            const SPECIAL_TOKEN_START: i32 = 200_000;
+            const PENALTY_LOOKBACK: usize = 1024;
+            let mut raw = vec![0u8; total_rows * SAMPLE_PARAM_BYTES];
+            let mut pen_counts = vec![0i32; total_rows];
+            let mut pen_ids = vec![0i32; total_rows * GLIMMER_PENALTY_CAP];
+            let mut pen_vals = vec![0.0f32; total_rows * GLIMMER_PENALTY_CAP];
+            let mut any_penalty = false;
+            for (i, &slot) in plan.slots.iter().enumerate() {
+                let s = &self.pool.slots[slot];
+                let pos_i = plan.positions[i].max(0) as u64;
+                let base_gen_len = s.generated.len();
+                let has_pen = s.sampling.has_penalties();
+                let pp = s.sampling.presence_penalty;
+                let fp = s.sampling.frequency_penalty;
+                for j in 0..row_stride {
+                    let r = i * row_stride + j;
+                    let step_idx = pos_i
+                        .wrapping_add(j as u64)
+                        .wrapping_add(((base_gen_len + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let step_seed = GlimmerSamplingParams::seed_for_step(s.sampling.seed, step_idx);
+                    let p = s.sampling.to_gpu_with_seed(true, step_seed);
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(&p as *const _ as *const u8, SAMPLE_PARAM_BYTES)
+                    };
+                    raw[r * SAMPLE_PARAM_BYTES..(r + 1) * SAMPLE_PARAM_BYTES]
+                        .copy_from_slice(bytes);
+
+                    if has_pen && (base_gen_len + j) > 0 {
+                        let total_hist = base_gen_len + j;
+                        let mut counts_map: std::collections::HashMap<i32, u32> =
+                            std::collections::HashMap::with_capacity(
+                                total_hist.min(PENALTY_LOOKBACK).min(GLIMMER_PENALTY_CAP),
+                            );
+                        // Scan newest-first: proposals[i][..j] reversed, then s.generated reversed.
+                        let mut seen = 0usize;
+                        for &tok in proposals[i][..j].iter().rev() {
+                            if seen >= PENALTY_LOOKBACK {
+                                break;
+                            }
+                            seen += 1;
+                            if tok < 0 || tok >= SPECIAL_TOKEN_START {
+                                continue;
+                            }
+                            if let Some(c) = counts_map.get_mut(&tok) {
+                                *c = c.saturating_add(1);
+                            } else if counts_map.len() < GLIMMER_PENALTY_CAP {
+                                counts_map.insert(tok, 1);
+                            }
+                        }
+                        if seen < PENALTY_LOOKBACK {
+                            let rem = PENALTY_LOOKBACK - seen;
+                            let start = base_gen_len.saturating_sub(rem);
+                            for &tok in s.generated[start..].iter().rev() {
+                                if tok < 0 || tok >= SPECIAL_TOKEN_START {
+                                    continue;
+                                }
+                                if let Some(c) = counts_map.get_mut(&tok) {
+                                    *c = c.saturating_add(1);
+                                } else if counts_map.len() < GLIMMER_PENALTY_CAP {
+                                    counts_map.insert(tok, 1);
+                                }
+                            }
+                        }
+                        let base = r * GLIMMER_PENALTY_CAP;
+                        let mut n_pen = 0usize;
+                        for (tok, cnt) in counts_map {
+                            let pen = pp + fp * (cnt as f32);
+                            if pen.abs() > 1e-6 && n_pen < GLIMMER_PENALTY_CAP {
+                                pen_ids[base + n_pen] = tok;
+                                pen_vals[base + n_pen] = pen;
+                                n_pen += 1;
+                            }
+                        }
+                        pen_counts[r] = n_pen as i32;
+                        if n_pen > 0 {
+                            any_penalty = true;
+                        }
+                    }
+                }
+            }
+            let pinned = self.scratch.sample_params_pinned.as_mut_slice();
+            pinned[..raw.len()].copy_from_slice(&raw);
+            copy_pinned_h2d(
+                &mut self.scratch.sample_params_dev,
+                self.scratch.sample_params_pinned.as_ptr(),
+                raw.len(),
+                &self.stream,
+            )?;
+            let cnt_bytes = total_rows * std::mem::size_of::<i32>();
+            let cnt_src = unsafe {
+                std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes)
+            };
+            self.scratch.penalty_counts_pinned.as_mut_slice()[..cnt_bytes]
+                .copy_from_slice(cnt_src);
+            copy_pinned_h2d(
+                &mut self.scratch.penalty_counts_dev,
+                self.scratch.penalty_counts_pinned.as_ptr(),
+                cnt_bytes,
+                &self.stream,
+            )?;
+            if any_penalty {
+                let tbl_bytes = total_rows * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
+                let ids_src = unsafe {
+                    std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes)
+                };
+                self.scratch.penalty_ids_pinned.as_mut_slice()[..tbl_bytes]
+                    .copy_from_slice(ids_src);
+                copy_pinned_h2d(
+                    &mut self.scratch.penalty_ids_dev,
+                    self.scratch.penalty_ids_pinned.as_ptr(),
+                    tbl_bytes,
+                    &self.stream,
+                )?;
+                let vals_src = unsafe {
+                    std::slice::from_raw_parts(pen_vals.as_ptr() as *const u8, tbl_bytes)
+                };
+                self.scratch.penalty_vals_pinned.as_mut_slice()[..tbl_bytes]
+                    .copy_from_slice(vals_src);
+                copy_pinned_h2d(
+                    &mut self.scratch.penalty_vals_dev,
+                    self.scratch.penalty_vals_pinned.as_ptr(),
+                    tbl_bytes,
+                    &self.stream,
+                )?;
+            }
+            GlimmerSampleMode::TopKp
+        };
+
+        // 4. One target forward pass over all verify rows (all rows sampled via CUDA Graph).
         let fwd_batch = ForwardBatch {
             slot_ids: &slot_ids,
             positions: &positions,
@@ -2405,7 +2611,7 @@ impl GlimmerExecutor {
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
-                GlimmerSampleMode::Greedy,
+                mode,
                 &mut self.graph_cache,
                 &self.stream,
             )?;
@@ -2415,7 +2621,7 @@ impl GlimmerExecutor {
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
-                GlimmerSampleMode::Greedy,
+                mode,
                 &self.stream,
             )?;
         }
@@ -2565,12 +2771,30 @@ impl GlimmerExecutor {
             .find(|s| s.state == GlimmerSlotState::Free)
             .map(|s| s.slot_id)
             .ok_or_else(|| anyhow!("glimmer probe: no free slot available"))?;
-        let probe_res = probe_last_token_hidden_and_logits(
+        let start_pos = if self.config.reuse_prefix && tokens.len() > GLIMMER_MIN_PREFIX_REUSE + 1 {
+            if let Some(m) = self.pool.find_prefix_match_bounded(
+                tokens,
+                Some(slot),
+                GLIMMER_MIN_PREFIX_REUSE,
+                self.weights.geometry.sliding_window,
+                self.kv_pool.swa_cap,
+            ) {
+                self.kv_pool
+                    .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
+                m.matched_len
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let probe_res = probe_last_token_hidden_and_logits_from_pos(
             &self.weights,
             &self.kv_pool,
             &mut self.scratch,
             slot,
             tokens,
+            start_pos,
             &self.stream,
         );
         // Release the temporary slot immediately (it remains reusable).
@@ -3524,7 +3748,8 @@ mod tests {
             seed: 1,
             ..GlimmerSamplingParams::greedy()
         };
-        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
+        // Sampled slots (temperature > 0) are eligible via exact independent-sample verification.
+        assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_some());
         sampled[0].sampling.top_k = 1;
         assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_some());
         // Context bound: pos + k + 1 < max_ctx (strict).
@@ -3836,22 +4061,23 @@ mod tests {
         assert_eq!(pool.slots[0].vision_row_map[10], 0);
         assert!(pool.slots[0].vision_row_for_prompt_pos(10).is_some());
         assert!(pool.slots[0].vision_row_for_prompt_pos(11).is_none());
-        // Vision prompts must start at position 0 (no prefix copy).
-        let emb2 = GlimmerVisionEmbeddings::new(vec![0.5f32; 4], 4).unwrap();
-        assert!(pool
-            .admit_at_with_vision(
-                1,
-                &prompt,
-                GlimmerSamplingParams::greedy(),
-                8,
-                4,
-                Some(emb2),
-            )
-            .is_err());
-        // A vision slot can never seed a prefix match (identical 200092 ids).
+        // Vision prompts with identical embeddings CAN reuse the full prefix (including image KV),
+        // while different image embeddings stop matching at the differing `<|patch|>` position.
         pool.slots[0].state = GlimmerSlotState::Finished;
         pool.slots[0].pos = prompt.len() as i32;
         pool.slots[0].prompt_cursor = prompt.len();
+        let emb_same = GlimmerVisionEmbeddings::new(vec![0.25f32; 4], 4).unwrap();
+        let emb_diff = GlimmerVisionEmbeddings::new(vec![0.5f32; 4], 4).unwrap();
+        let m_same = pool
+            .find_prefix_match_bounded_vision(&prompt, Some(&emb_same), Some(2), 16, 2048, 4096)
+            .expect("identical image embeddings must match");
+        assert_eq!(m_same.slot, 0);
+        assert_eq!(m_same.matched_len, prompt.len() - 1);
+        // Different image embedding stops at pos 10 (< min_len 16) -> no reuse past mismatched image.
+        assert!(pool
+            .find_prefix_match_bounded_vision(&prompt, Some(&emb_diff), Some(2), 16, 2048, 4096)
+            .is_none());
+        // Text-only caller without vision embeddings also stops at pos 10 (< min_len 16).
         assert!(pool.find_prefix_match(&prompt, Some(2), 16).is_none());
         // Reset clears the vision state.
         pool.release(0);

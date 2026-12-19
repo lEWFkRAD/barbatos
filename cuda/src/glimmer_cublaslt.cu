@@ -5,13 +5,16 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cublasLt.h>
+#include "barbatos_pdl.cuh"
 
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <sys/stat.h>
 
 // ================================================================================================
 // Small host/device helpers
@@ -773,8 +776,217 @@ __global__ void k_lt_pad_x_codes(
     }
 }
 
+// ---- SM 12.0 Warp-Specialized Low-M (M=1..8) NVFP4 GEMV directly on GlimmerLtWeight ------------
+// Reads linear E2M1 codes [out_dim, in_dim/2] via 128-bit coalesced loads and 128x4 swizzled UE4M3
+// scales via contiguous 4-byte loads (4 consecutive subblocks = 64 elements per tile_k).
+// 4 warps/CTA = 4 output rows/CTA; each warp strides across tile_k (32 lanes x 64 elems = 2048/step)
+// and accumulates each 16-element subblock in FP16x2 via SM 12.0 __nv_cvt_fp4x2_to_halfraw2 + __hfma2,
+// scaling once per subblock in strict FP32. Single launch, PDL-enabled, CUDA-Graph safe, zero padding.
+
+__device__ __forceinline__ __half2 lt_fp4x2_to_h2(uint32_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(uint8_t)byte, __NV_E2M1);
+    return *reinterpret_cast<const __half2*>(&hr);
+#else
+    const float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint32_t lo = byte & 0x0Fu;
+    const uint32_t hi = (byte >> 4) & 0x0Fu;
+    const float a = (lo & 8u) ? -kMag[lo & 7u] : kMag[lo & 7u];
+    const float b = (hi & 8u) ? -kMag[hi & 7u] : kMag[hi & 7u];
+    return __floats2half2_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float lt_dot16_e2m1(uint32_t w0, uint32_t w1, uint32_t x0, uint32_t x1) {
+    __half2 acc = __floats2half2_rn(0.0f, 0.0f);
+    acc = __hfma2(lt_fp4x2_to_h2(w0), lt_fp4x2_to_h2(x0), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w0 >> 8), lt_fp4x2_to_h2(x0 >> 8), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w0 >> 16), lt_fp4x2_to_h2(x0 >> 16), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w0 >> 24), lt_fp4x2_to_h2(x0 >> 24), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w1), lt_fp4x2_to_h2(x1), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w1 >> 8), lt_fp4x2_to_h2(x1 >> 8), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w1 >> 16), lt_fp4x2_to_h2(x1 >> 16), acc);
+    acc = __hfma2(lt_fp4x2_to_h2(w1 >> 24), lt_fp4x2_to_h2(x1 >> 24), acc);
+    const float2 f = __half22float2(acc);
+    return f.x + f.y;
+}
+
+template <bool OUT_BF16, int MAX_M>
+__global__ void __launch_bounds__(128) k_lt_nvfp4_gemv(
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    float w_gscale,
+    const uint8_t* __restrict__ x_codes,
+    const uint8_t* __restrict__ x_scales,
+    const float* __restrict__ x_gscale_dev,
+    void* __restrict__ out_ptr,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim) {
+    barbatos_pdl_wait();
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int32_t n = (int32_t)(blockIdx.x * 4u + (uint32_t)warp);
+    if (n >= out_dim) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int32_t k_bytes = in_dim >> 1;
+    const int32_t num_k_tiles = in_dim >> 6;
+    const uint8_t* w_row = w_codes + (size_t)n * (size_t)k_bytes;
+
+    const int32_t w_tile_r = n >> 7;
+    const int32_t w_r_in = n & 127;
+    const int32_t w_r_off = (w_r_in & 31) * 16 + (w_r_in >> 5) * 4;
+    const size_t w_sc_row_base = (size_t)w_tile_r * (size_t)num_k_tiles * 512u + (size_t)w_r_off;
+
+    int32_t x_r_off[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        x_r_off[m] = (m & 31) * 16 + (m >> 5) * 4;
+    }
+
+    float acc[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int32_t tk = lane; tk < num_k_tiles; tk += 32) {
+        const size_t code_off = (size_t)tk << 5;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(w_row + code_off);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(w_row + code_off + 16u);
+        const uint32_t w_sc4 = *reinterpret_cast<const uint32_t*>(
+            w_scales + w_sc_row_base + (size_t)tk * 512u);
+        const float ws0 = lt_ue4m3_to_f32((uint8_t)(w_sc4 & 0xFFu));
+        const float ws1 = lt_ue4m3_to_f32((uint8_t)((w_sc4 >> 8) & 0xFFu));
+        const float ws2 = lt_ue4m3_to_f32((uint8_t)((w_sc4 >> 16) & 0xFFu));
+        const float ws3 = lt_ue4m3_to_f32((uint8_t)((w_sc4 >> 24) & 0xFFu));
+        const size_t x_tk_base = (size_t)tk * 512u;
+
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= rows) break;
+            const uint8_t* x_row = x_codes + (size_t)m * (size_t)k_bytes + code_off;
+            const uint4 x0 = *reinterpret_cast<const uint4*>(x_row);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(x_row + 16u);
+            const uint32_t x_sc4 = *reinterpret_cast<const uint32_t*>(
+                x_scales + x_tk_base + (size_t)x_r_off[m]);
+            const float xs0 = lt_ue4m3_to_f32((uint8_t)(x_sc4 & 0xFFu));
+            const float xs1 = lt_ue4m3_to_f32((uint8_t)((x_sc4 >> 8) & 0xFFu));
+            const float xs2 = lt_ue4m3_to_f32((uint8_t)((x_sc4 >> 16) & 0xFFu));
+            const float xs3 = lt_ue4m3_to_f32((uint8_t)((x_sc4 >> 24) & 0xFFu));
+
+            float sum = 0.0f;
+            sum = fmaf(lt_dot16_e2m1(w0.x, w0.y, x0.x, x0.y), ws0 * xs0, sum);
+            sum = fmaf(lt_dot16_e2m1(w0.z, w0.w, x0.z, x0.w), ws1 * xs1, sum);
+            sum = fmaf(lt_dot16_e2m1(w1.x, w1.y, x1.x, x1.y), ws2 * xs2, sum);
+            sum = fmaf(lt_dot16_e2m1(w1.z, w1.w, x1.z, x1.w), ws3 * xs3, sum);
+            acc[m] += sum;
+        }
+    }
+
+    const float alpha = x_gscale_dev[0] * w_gscale;
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= rows) break;
+        float v = acc[m];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) {
+            const float val = v * alpha;
+            const size_t dst_idx = (size_t)m * (size_t)out_dim + (size_t)n;
+            if constexpr (OUT_BF16) {
+                reinterpret_cast<uint16_t*>(out_ptr)[dst_idx] =
+                    __bfloat16_as_ushort(__float2bfloat16(val));
+            } else {
+                reinterpret_cast<float*>(out_ptr)[dst_idx] = val;
+            }
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+static inline int32_t lt_gemv_max_m() {
+    static int32_t cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("BARBATOS_GLIMMER_LT_GEMV_MAX_M");
+        if (!env || !*env) {
+            cached = 2;
+        } else {
+            int v = std::atoi(env);
+            if (v < 0) v = 0;
+            if (v > 8) v = 8;
+            cached = v;
+        }
+    }
+    return cached;
+}
+
+static inline bool lt_autotune_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("BARBATOS_GLIMMER_LT_AUTOTUNE");
+        if (!env || !*env) {
+            cached = 0;
+        } else {
+            cached = (std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+                      std::strcmp(env, "off") != 0 && std::strcmp(env, "no") != 0) ? 1 : 0;
+        }
+    }
+    return cached != 0;
+}
+
+static int32_t lt_launch_gemv(
+    const uint8_t* w_codes,
+    const uint8_t* w_scales,
+    float w_gscale,
+    const uint8_t* x_codes,
+    const uint8_t* x_scales,
+    const float* x_gscale_dev,
+    void* out_ptr,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t out_bf16,
+    cudaStream_t s) {
+    const unsigned blocks = (unsigned)((out_dim + 3) / 4);
+    cudaError_t err = cudaErrorInvalidValue;
+    if (out_bf16) {
+        if (rows == 1) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<true, 1>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else if (rows == 2) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<true, 2>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else if (rows <= 4) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<true, 4>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<true, 8>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        }
+    } else {
+        if (rows == 1) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<false, 1>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else if (rows == 2) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<false, 2>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else if (rows <= 4) {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<false, 4>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        } else {
+            err = barbatos_launch_pdl(k_lt_nvfp4_gemv<false, 8>, dim3(blocks), dim3(128), 0, s,
+                w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev, out_ptr, rows, out_dim, in_dim);
+        }
+    }
+    return (err == cudaSuccess) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUDA;
+}
+
 // ================================================================================================
-// Host side: plans, context, cublasLt
+// Host side: plans, context, cublasLt (with 32-algo empirical SM 12.0 autotuner + disk cache)
 // ================================================================================================
 
 struct LtPlan {
@@ -824,6 +1036,222 @@ static LtPlan* lt_plan_find(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out
         }
     }
     return nullptr;
+}
+
+// ---- 32-algo empirical SM 12.0 autotuner + disk cache ------------------------------------------
+struct LtTuneEntry {
+    uint32_t magic;
+    int32_t m_cublas;
+    int32_t out_dim;
+    int32_t in_dim;
+    int32_t actual_bf16;
+    uint32_t sm_ver;
+    cublasLtMatmulAlgo_t algo;
+};
+static constexpr uint32_t kLtTuneMagic = 0x474C5432u;  // "GLT2"
+
+static uint32_t lt_device_sm_ver() {
+    static uint32_t sm = 0;
+    if (sm == 0) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            sm = (uint32_t)(prop.major * 10 + prop.minor);
+        } else {
+            sm = 120;
+        }
+    }
+    return sm;
+}
+
+static bool lt_tune_cache_path(char* buf, size_t cap) {
+    const char* env = std::getenv("BARBATOS_GLIMMER_LT_CACHE");
+    if (env && *env) {
+        std::snprintf(buf, cap, "%s", env);
+        return true;
+    }
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return false;
+    char dir1[384], dir2[448];
+    std::snprintf(dir1, sizeof(dir1), "%s/.cache", home);
+    mkdir(dir1, 0755);
+    std::snprintf(dir2, sizeof(dir2), "%s/.cache/barbatos", home);
+    mkdir(dir2, 0755);
+    std::snprintf(buf, cap, "%s/glimmer_lt_autotune_sm%u.bin", dir2, lt_device_sm_ver());
+    return true;
+}
+
+static bool lt_tune_cache_lookup(
+    int32_t m_c, int32_t out_dim, int32_t in_dim, int32_t actual_bf16,
+    cublasLtMatmulAlgo_t* out_algo) {
+    char path[512];
+    if (!lt_tune_cache_path(path, sizeof(path))) return false;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    const uint32_t sm = lt_device_sm_ver();
+    LtTuneEntry e{};
+    bool found = false;
+    while (std::fread(&e, sizeof(e), 1, f) == 1) {
+        if (e.magic == kLtTuneMagic && e.sm_ver == sm &&
+            e.m_cublas == m_c && e.out_dim == out_dim &&
+            e.in_dim == in_dim && e.actual_bf16 == actual_bf16) {
+            *out_algo = e.algo;
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
+}
+
+static void lt_tune_cache_store(
+    int32_t m_c, int32_t out_dim, int32_t in_dim, int32_t actual_bf16,
+    const cublasLtMatmulAlgo_t& algo) {
+    char path[512];
+    if (!lt_tune_cache_path(path, sizeof(path))) return;
+    FILE* f = std::fopen(path, "ab");
+    if (!f) return;
+    LtTuneEntry e{};
+    e.magic = kLtTuneMagic;
+    e.m_cublas = m_c;
+    e.out_dim = out_dim;
+    e.in_dim = in_dim;
+    e.actual_bf16 = actual_bf16;
+    e.sm_ver = lt_device_sm_ver();
+    e.algo = algo;
+    std::fwrite(&e, sizeof(e), 1, f);
+    std::fclose(f);
+}
+
+static bool lt_select_best_algo(
+    BarbatosGlimmerLtCtx* ctx,
+    const LtPlan& tmp,
+    int32_t m_c,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t actual_bf16,
+    cublasLtMatmulHeuristicResult_t* cands,
+    int n_cands,
+    cublasLtMatmulAlgo_t* best_algo,
+    size_t* best_ws) {
+    if (n_cands <= 0) return false;
+    *best_algo = cands[0].algo;
+    *best_ws = cands[0].workspaceSize;
+    if (n_cands == 1 || !lt_autotune_enabled()) return true;
+
+    // Skip tuning for huge LMHead-sized outputs only if memory is tight; otherwise tune everything.
+    cublasLtMatmulAlgo_t cached{};
+    if (lt_tune_cache_lookup(m_c, out_dim, in_dim, actual_bf16, &cached)) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(ctx->lt, tmp.desc, tmp.lA, tmp.lB, tmp.lC, tmp.lC, &cached, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.workspaceSize <= ctx->workspace_bytes) {
+            *best_algo = cached;
+            *best_ws = chk.workspaceSize;
+            return true;
+        }
+    }
+
+    // Allocate temporary zeroed buffers for empirical timing on an isolated stream.
+    const size_t a_bytes = (size_t)out_dim * (size_t)(in_dim >> 1);
+    const size_t b_bytes = (size_t)m_c * (size_t)(in_dim >> 1);
+    const size_t c_bytes = (size_t)m_c * (size_t)out_dim * (actual_bf16 ? 2u : 4u);
+    const size_t sa_bytes = (size_t)lt_round_up_i32(out_dim, 128) * (size_t)lt_round_up_i32(in_dim >> 4, 4);
+    const size_t sb_bytes = (size_t)lt_round_up_i32(m_c, 128) * (size_t)lt_round_up_i32(in_dim >> 4, 4);
+
+    void *dA = nullptr, *dB = nullptr, *dC = nullptr, *dSA = nullptr, *dSB = nullptr;
+    float *dAlpha = nullptr, *dBeta = nullptr;
+    cudaStream_t ts = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+
+    bool alloc_ok =
+        cudaMalloc(&dA, a_bytes) == cudaSuccess &&
+        cudaMalloc(&dB, b_bytes) == cudaSuccess &&
+        cudaMalloc(&dC, c_bytes) == cudaSuccess &&
+        cudaMalloc(&dSA, sa_bytes) == cudaSuccess &&
+        cudaMalloc(&dSB, sb_bytes) == cudaSuccess &&
+        cudaMalloc(&dAlpha, 4) == cudaSuccess &&
+        cudaMalloc(&dBeta, 4) == cudaSuccess &&
+        cudaStreamCreateWithFlags(&ts, cudaStreamNonBlocking) == cudaSuccess &&
+        cudaEventCreate(&ev0) == cudaSuccess &&
+        cudaEventCreate(&ev1) == cudaSuccess;
+
+    if (!alloc_ok) {
+        if (ev1) cudaEventDestroy(ev1);
+        if (ev0) cudaEventDestroy(ev0);
+        if (ts) cudaStreamDestroy(ts);
+        if (dBeta) cudaFree(dBeta);
+        if (dAlpha) cudaFree(dAlpha);
+        if (dSB) cudaFree(dSB);
+        if (dSA) cudaFree(dSA);
+        if (dC) cudaFree(dC);
+        if (dB) cudaFree(dB);
+        if (dA) cudaFree(dA);
+        return true;  // gracefully fall back to heuristic #0
+    }
+
+    const float one = 1.0f, zero = 0.0f;
+    cudaMemsetAsync(dA, 0x35, a_bytes, ts);
+    cudaMemsetAsync(dB, 0x24, b_bytes, ts);
+    cudaMemsetAsync(dSA, 0x38, sa_bytes, ts);  // 1.0 in UE4M3
+    cudaMemsetAsync(dSB, 0x38, sb_bytes, ts);
+    cudaMemcpyAsync(dAlpha, &one, 4, cudaMemcpyHostToDevice, ts);
+    cudaMemcpyAsync(dBeta, &zero, 4, cudaMemcpyHostToDevice, ts);
+
+    cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dSA, sizeof(dSA));
+    cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dSB, sizeof(dSB));
+
+    float best_ms = 1e30f;
+    int best_idx = 0;
+    const int n_eval = (n_cands < 32) ? n_cands : 32;
+    for (int i = 0; i < n_eval; ++i) {
+        if (cands[i].workspaceSize > ctx->workspace_bytes) continue;
+        // 1 warmup + 4 timed iterations
+        cublasStatus_t st = cublasLtMatmul(
+            ctx->lt, tmp.desc, dAlpha, dA, tmp.lA, dB, tmp.lB, dBeta,
+            dC, tmp.lC, dC, tmp.lC, &cands[i].algo,
+            ctx->workspace, ctx->workspace_bytes, ts);
+        if (st != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(ev0, ts);
+        bool ok = true;
+        for (int it = 0; it < 4; ++it) {
+            if (cublasLtMatmul(
+                    ctx->lt, tmp.desc, dAlpha, dA, tmp.lA, dB, tmp.lB, dBeta,
+                    dC, tmp.lC, dC, tmp.lC, &cands[i].algo,
+                    ctx->workspace, ctx->workspace_bytes, ts) != CUBLAS_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+        }
+        cudaEventRecord(ev1, ts);
+        if (!ok || cudaEventSynchronize(ev1) != cudaSuccess) continue;
+        float ms = 1e30f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        if (ms > 0.0f && ms < best_ms) {
+            best_ms = ms;
+            best_idx = i;
+        }
+    }
+
+    // Restore dummy scale pointer before returning
+    void* dummy = ctx->workspace;
+    cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof(dummy));
+    cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof(dummy));
+
+    *best_algo = cands[best_idx].algo;
+    *best_ws = cands[best_idx].workspaceSize;
+    lt_tune_cache_store(m_c, out_dim, in_dim, actual_bf16, *best_algo);
+
+    cudaEventDestroy(ev1);
+    cudaEventDestroy(ev0);
+    cudaStreamDestroy(ts);
+    cudaFree(dBeta);
+    cudaFree(dAlpha);
+    cudaFree(dSB);
+    cudaFree(dSA);
+    cudaFree(dC);
+    cudaFree(dB);
+    cudaFree(dA);
+    return true;
 }
 
 // Tries to create a plan for (rows,out_dim,in_dim,out_bf16). Outside CUDA Graph capture only.
@@ -882,10 +1310,10 @@ static LtPlan* lt_plan_build(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t ou
             cublasLtMatmulPreferenceCreate(&pref);
             size_t ws_bytes = ctx->workspace_bytes;
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-            cublasLtMatmulHeuristicResult_t res;
-            memset(&res, 0, sizeof(res));
+            cublasLtMatmulHeuristicResult_t cands[32];
+            memset(cands, 0, sizeof(cands));
             int returned = 0;
-            st = cublasLtMatmulAlgoGetHeuristic(ctx->lt, tmp.desc, tmp.lA, tmp.lB, tmp.lC, tmp.lC, pref, 1, &res, &returned);
+            st = cublasLtMatmulAlgoGetHeuristic(ctx->lt, tmp.desc, tmp.lA, tmp.lB, tmp.lC, tmp.lC, pref, 32, cands, &returned);
             cublasLtMatmulPreferenceDestroy(pref);
             if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
                 cublasLtMatmulDescDestroy(tmp.desc);
@@ -894,6 +1322,9 @@ static LtPlan* lt_plan_build(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t ou
                 cublasLtMatrixLayoutDestroy(tmp.lC);
                 continue;
             }
+            cublasLtMatmulAlgo_t best_algo{};
+            size_t best_ws = 0;
+            lt_select_best_algo(ctx, tmp, m_c, out_dim, in_dim, actual_bf16, cands, returned, &best_algo, &best_ws);
 
             LtPlan* p = new LtPlan();
             *p = tmp;
@@ -905,8 +1336,8 @@ static LtPlan* lt_plan_build(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t ou
             p->m_cublas = m_c;
             p->need_pad = (m_c != rows) ? 1 : 0;
             p->need_convert = (actual_bf16 != out_bf16) ? 1 : 0;
-            p->algo = res.algo;
-            p->ws_used = res.workspaceSize;
+            p->algo = best_algo;
+            p->ws_used = best_ws;
             p->next = nullptr;
 
             const size_t out_elem = actual_bf16 ? 2u : 4u;
@@ -1032,6 +1463,7 @@ int32_t barbatos_glimmer_lt_prewarm(
     if (rows == 0) return BARBATOS_GLIMMER_LT_OK;
     if (rows > BARBATOS_GLIMMER_LT_MAX_DIM || out_dim > BARBATOS_GLIMMER_LT_MAX_DIM ||
         in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
+    if (rows <= lt_gemv_max_m()) return BARBATOS_GLIMMER_LT_OK;
     if (lt_plan_find(ctx, rows, out_dim, in_dim, out_bf16 ? 1 : 0)) return BARBATOS_GLIMMER_LT_OK;
     LtPlan* p = lt_plan_build(ctx, rows, out_dim, in_dim, out_bf16 ? 1 : 0);
     return p ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUBLAS;
@@ -1375,6 +1807,11 @@ static int32_t lt_gemm_prequant(
         in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) return BARBATOS_GLIMMER_LT_ERR_ARG;
 
     cudaStream_t s = (cudaStream_t)stream;
+    if (rows <= lt_gemv_max_m()) {
+        return lt_launch_gemv(
+            w_codes, w_scales, w_gscale, x_codes, x_scales, x_gscale_dev,
+            out_ptr, rows, out_dim, in_dim, out_bf16, s);
+    }
     LtPlan* p = lt_plan_find(ctx, rows, out_dim, in_dim, out_bf16);
     if (!p) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;

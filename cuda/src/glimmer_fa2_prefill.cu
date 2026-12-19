@@ -51,7 +51,7 @@ constexpr int kKvNvfp4HeadBytes = 72;
 constexpr int kPartialFloats = (int) BARBATOS_GLIMMER_FA2_PARTIAL_FLOATS;
 constexpr int kPartialOffM = 128;
 constexpr int kPartialOffL = 129;
-constexpr int kSplitTargetCtas = 376;  // 2 CTAs / SM on the 188-SM Blackwell
+constexpr int kSplitTargetCtas = 188;  // 1 CTA / SM on the 188-SM Blackwell (exact occupancy)
 constexpr int kSplitMaxHardCap = 1024;
 
 struct TileBuf {
@@ -315,55 +315,69 @@ __device__ __forceinline__ void fa2_store_nvfp4(TileBuf& buf, const NvRaw& raw, 
 // Tensor Core attention tile compute
 // ------------------------------------------------------------------------------------------------
 
-template <bool kSwa>
+constexpr float kLog2E = 1.4426950408889634074f;
+constexpr float kLn2 = 0.6931471805599453094f;
+
+template <bool kSwa, bool kMask>
 __device__ __forceinline__ void fa2_compute_tile(
     const TileBuf& buf, const uint32_t qfrag[8][4], float o[16][4],
     float& m0, float& l0, float& m1, float& l1,
-    int q_pos, int tile_base, float attn_scale, int sliding_window, int g, int t4) {
+    int q_pos, int tile_base, float attn_scale_log2, int sliding_window, int g, int t4) {
     // ---- S = Q @ K^T : [16 rows x 64 kv] FP32 --------------------------------------------
+    // Outer loop over `kb` so all 8 `nt` MMAs issue back-to-back on independent accumulators
+    // with zero RAW dependency stalls.
     float s[8][4];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        const int krow = nt * 8 + g;
+        s[nt][0] = 0.f; s[nt][1] = 0.f; s[nt][2] = 0.f; s[nt][3] = 0.f;
+    }
 #pragma unroll
-        for (int kb = 0; kb < 8; ++kb) {
-            const uint32_t* kp = reinterpret_cast<const uint32_t*>(&buf.k[krow][kb * 16 + 2 * t4]);
+    for (int kb = 0; kb < 8; ++kb) {
+        const int col_off = kb * 16 + 2 * t4;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const uint32_t* kp = reinterpret_cast<const uint32_t*>(&buf.k[nt * 8 + g][col_off]);
             const uint32_t b0 = kp[0];
             const uint32_t b1 = kp[4];  // +8 bf16 = +4 uint32
-            fa2_mma_m16n8k16(acc, qfrag[kb], b0, b1);
+            fa2_mma_m16n8k16(s[nt], qfrag[kb], b0, b1);
         }
-        s[nt][0] = acc[0];
-        s[nt][1] = acc[1];
-        s[nt][2] = acc[2];
-        s[nt][3] = acc[3];
     }
 
-    // ---- causal + SWA mask, fold in 1/sqrt(head_dim) ----------------------------------------
-    const int sw_lo = q_pos - sliding_window + 1;
+    // ---- causal + SWA mask (skipped completely on interior tiles!) + log2 scale ------------
+    if constexpr (kMask) {
+        const int sw_lo = q_pos - sliding_window + 1;
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        const int col0 = tile_base + nt * 8 + 2 * t4;
-        const int col1 = col0 + 1;
-        bool ok0, ok1;
-        if (kSwa) {
-            ok0 = (col0 <= q_pos) && (col0 >= sw_lo);
-            ok1 = (col1 <= q_pos) && (col1 >= sw_lo);
-        } else {
-            ok0 = (col0 <= q_pos);
-            ok1 = (col1 <= q_pos);
+        for (int nt = 0; nt < 8; ++nt) {
+            const int col0 = tile_base + nt * 8 + 2 * t4;
+            const int col1 = col0 + 1;
+            bool ok0, ok1;
+            if constexpr (kSwa) {
+                ok0 = (col0 <= q_pos) && (col0 >= sw_lo);
+                ok1 = (col1 <= q_pos) && (col1 >= sw_lo);
+            } else {
+                ok0 = (col0 <= q_pos);
+                ok1 = (col1 <= q_pos);
+            }
+            s[nt][0] = ok0 ? s[nt][0] * attn_scale_log2 : -1e30f;
+            s[nt][1] = ok1 ? s[nt][1] * attn_scale_log2 : -1e30f;
+            s[nt][2] = ok0 ? s[nt][2] * attn_scale_log2 : -1e30f;
+            s[nt][3] = ok1 ? s[nt][3] * attn_scale_log2 : -1e30f;
         }
-        s[nt][0] = ok0 ? s[nt][0] * attn_scale : -1e30f;
-        s[nt][1] = ok1 ? s[nt][1] * attn_scale : -1e30f;
-        s[nt][2] = ok0 ? s[nt][2] * attn_scale : -1e30f;
-        s[nt][3] = ok1 ? s[nt][3] * attn_scale : -1e30f;
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            s[nt][0] *= attn_scale_log2;
+            s[nt][1] *= attn_scale_log2;
+            s[nt][2] *= attn_scale_log2;
+            s[nt][3] *= attn_scale_log2;
+        }
     }
 
-    // ---- online FP32 softmax (2 rows per lane, reduced inside each 4-lane quad) -------------
-    float tmax0 = -1e30f;
-    float tmax1 = -1e30f;
+    // ---- online FP32 softmax using hardware MUFU.EX2 (exp2f) -------------------------------
+    float tmax0 = fmaxf(s[0][0], s[0][1]);
+    float tmax1 = fmaxf(s[0][2], s[0][3]);
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 1; nt < 8; ++nt) {
         tmax0 = fmaxf(tmax0, fmaxf(s[nt][0], s[nt][1]));
         tmax1 = fmaxf(tmax1, fmaxf(s[nt][2], s[nt][3]));
     }
@@ -374,17 +388,25 @@ __device__ __forceinline__ void fa2_compute_tile(
 
     const float mnew0 = fmaxf(m0, tmax0);
     const float mnew1 = fmaxf(m1, tmax1);
-    const float alpha0 = (m0 > -1e29f) ? __expf(m0 - mnew0) : 0.0f;
-    const float alpha1 = (m1 > -1e29f) ? __expf(m1 - mnew1) : 0.0f;
+    const float alpha0 = (m0 > -1e29f) ? exp2f(m0 - mnew0) : 0.0f;
+    const float alpha1 = (m1 > -1e29f) ? exp2f(m1 - mnew1) : 0.0f;
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
-        const float v0 = (s[nt][0] > -1e29f) ? __expf(s[nt][0] - mnew0) : 0.0f;
-        const float v1 = (s[nt][1] > -1e29f) ? __expf(s[nt][1] - mnew0) : 0.0f;
-        const float v2 = (s[nt][2] > -1e29f) ? __expf(s[nt][2] - mnew1) : 0.0f;
-        const float v3 = (s[nt][3] > -1e29f) ? __expf(s[nt][3] - mnew1) : 0.0f;
+        float v0, v1, v2, v3;
+        if constexpr (kMask) {
+            v0 = (s[nt][0] > -1e29f) ? exp2f(s[nt][0] - mnew0) : 0.0f;
+            v1 = (s[nt][1] > -1e29f) ? exp2f(s[nt][1] - mnew0) : 0.0f;
+            v2 = (s[nt][2] > -1e29f) ? exp2f(s[nt][2] - mnew1) : 0.0f;
+            v3 = (s[nt][3] > -1e29f) ? exp2f(s[nt][3] - mnew1) : 0.0f;
+        } else {
+            v0 = exp2f(s[nt][0] - mnew0);
+            v1 = exp2f(s[nt][1] - mnew0);
+            v2 = exp2f(s[nt][2] - mnew1);
+            v3 = exp2f(s[nt][3] - mnew1);
+        }
         s[nt][0] = v0;
         s[nt][1] = v1;
         s[nt][2] = v2;
@@ -458,10 +480,11 @@ __global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_prefill(
                                   : 0;
     const int kv_last = max_q_pos;
     const int cta_tiles = ((kv_last - cta_kv_start + 1) + kBc - 1) / kBc;
+    const int sp = (split_idx >= 0) ? split_idx : (int) blockIdx.z;
     int ts = 0, te = cta_tiles;
     if (kSplit) {
-        ts = (split_idx * cta_tiles) / n_splits;
-        te = ((split_idx + 1) * cta_tiles) / n_splits;
+        ts = (sp * cta_tiles) / n_splits;
+        te = ((sp + 1) * cta_tiles) / n_splits;
     }
     const int kv_base = cta_kv_start + ts * kBc;
     const int ntiles = te - ts;
@@ -518,11 +541,14 @@ __global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_prefill(
         }
     }
 
+    const float attn_scale_log2 = attn_scale * kLog2E;
+    const int sw_lo = q_pos - sliding_window + 1;
     int cur = 0;
     for (int c = 0; c < ntiles; ++c) {
         const int next = cur ^ 1;
         const bool has_next = (c + 1 < ntiles);
-        const int next_base = kv_base + (c + 1) * kBc;
+        const int cur_base = kv_base + c * kBc;
+        const int next_base = cur_base + kBc;
         NvRaw raw;
         if (has_next) {
             if (kNvfp4) {
@@ -535,8 +561,14 @@ __global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_prefill(
             }
         }
         if (active) {
-            fa2_compute_tile<kSwa>(tiles[cur], qfrag, o, m0, l0, m1, l1, q_pos,
-                                   kv_base + c * kBc, attn_scale, sliding_window, g, t4);
+            const bool interior = (cur_base + kBc - 1 <= q_pos) && (!kSwa || cur_base >= sw_lo);
+            if (interior) {
+                fa2_compute_tile<kSwa, false>(tiles[cur], qfrag, o, m0, l0, m1, l1, q_pos,
+                                              cur_base, attn_scale_log2, sliding_window, g, t4);
+            } else {
+                fa2_compute_tile<kSwa, true>(tiles[cur], qfrag, o, m0, l0, m1, l1, q_pos,
+                                             cur_base, attn_scale_log2, sliding_window, g, t4);
+            }
         }
         if (has_next) {
             if (kNvfp4) {
@@ -556,10 +588,10 @@ __global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_prefill(
         const int h1 = h0 + 8;
         const size_t pbase0 =
             (((size_t) qb * (size_t) n_head + (size_t) h0) * (size_t) n_splits +
-             (size_t) split_idx) * (size_t) kPartialFloats;
+             (size_t) sp) * (size_t) kPartialFloats;
         const size_t pbase1 =
             (((size_t) qb * (size_t) n_head + (size_t) h1) * (size_t) n_splits +
-             (size_t) split_idx) * (size_t) kPartialFloats;
+             (size_t) sp) * (size_t) kPartialFloats;
 #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
             const int dim = nt * 8 + 2 * t4;
@@ -569,9 +601,9 @@ __global__ void __launch_bounds__(kThreads, 1) k_glimmer_fa2_prefill(
                 make_float2(o[nt][2], o[nt][3]);
         }
         if (t4 == 0) {
-            partial[pbase0 + kPartialOffM] = m0;
+            partial[pbase0 + kPartialOffM] = (m0 > -1e29f) ? (m0 * kLn2) : -1e30f;
             partial[pbase0 + kPartialOffL] = l0;
-            partial[pbase1 + kPartialOffM] = m1;
+            partial[pbase1 + kPartialOffM] = (m1 > -1e29f) ? (m1 * kLn2) : -1e30f;
             partial[pbase1 + kPartialOffL] = l1;
         }
         return;
@@ -820,9 +852,9 @@ int32_t barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32(
     if ((reinterpret_cast<uintptr_t>(partial_scratch) & 15u) != 0u)
         return BARBATOS_GLIMMER_FA2_ERR_ARG;
     float* partial = reinterpret_cast<float*>(partial_scratch);
-    for (int sp = 0; sp < n_splits; ++sp) {
+    {
         const int32_t rc = glimmer_fa2::fa2_dispatch_flags<true>(
-            p, kv_nvfp4 != 0, is_swa != 0, partial, n_splits, sp, s);
+            p, kv_nvfp4 != 0, is_swa != 0, partial, n_splits, -1, s);
         if (rc != 0) return rc;
     }
     const dim3 mgrid((unsigned) q_len, (unsigned) n_head);
