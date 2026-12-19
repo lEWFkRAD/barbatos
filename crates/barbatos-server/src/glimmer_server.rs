@@ -2031,7 +2031,9 @@ fn health_payload(
 }
 
 async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
-    let t = state.engine.telemetry();
+    let mut t = state.engine.telemetry();
+    t.tir_enabled = state.tir.enabled;
+    t.tir_mode = state.tir.mode_str().to_string();
     Json(health_payload(
         &t,
         state.tir.worker_client.is_some(),
