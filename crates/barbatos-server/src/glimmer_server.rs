@@ -24,6 +24,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use barbatos_core::glimmer::forward::GlimmerHiddenProbeSummary;
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
@@ -37,8 +38,8 @@ use barbatos_loader::glimmer_tokenizer::{
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
 use barbatos_tir::glimmer_tir::GlimmerTirDetector;
 use barbatos_tir::{
-    execute_tir_batch, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode, TirSecurityGate,
-    TirSessionConfig, TirSessionFsm, TirWorkerClient, ToolCall,
+    execute_tir_batch, AuthDecision, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode,
+    TirSecurityGate, TirSessionConfig, TirSessionFsm, TirWorkerClient, TirWorkerConfig, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -829,6 +830,8 @@ pub struct GlimmerTelemetrySnapshot {
     pub graph_hit_rate: f64,
     pub tir_enabled: bool,
     pub tir_mode: String,
+    pub tir_worker_connected: bool,
+    pub jepa_probe_loaded: bool,
     pub tir_hops: u64,
     pub tir_intercepted_calls: u64,
     pub uptime_secs: u64,
@@ -885,6 +888,18 @@ pub trait GlimmerSessionEngine: Send + Sync {
 
     /// Additive TIR counters (server-owned accounting; default no-op for mocks).
     fn record_tir(&self, _hops: u64, _intercepted_calls: u64) {}
+
+    /// JEPA-style hidden-state + top-k next-token probe on a temporary slot.
+    /// Engines that cannot run a probe return `Err` (the default).
+    fn probe_hidden_tokens(
+        &self,
+        _tokens: &[i32],
+        _top_k: usize,
+    ) -> Result<GlimmerHiddenProbeSummary> {
+        Err(anyhow!(
+            "glimmer engine does not support hidden-state probing"
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -896,6 +911,7 @@ pub struct GlimmerTirRuntime {
     pub enabled: bool,
     pub mode: TirMode,
     pub tier1_authorized: bool,
+    pub cwd: Option<String>,
     pub tier0: Arc<Tier0Engine>,
     pub worker_client: Option<Arc<TirWorkerClient>>,
     pub max_hops: usize,
@@ -909,6 +925,7 @@ impl GlimmerTirRuntime {
             enabled: false,
             mode: TirMode::Off,
             tier1_authorized: false,
+            cwd: None,
             tier0: Arc::new(Tier0Engine::new(String::new())),
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
@@ -930,6 +947,7 @@ impl GlimmerTirRuntime {
             enabled: mode != TirMode::Off,
             mode,
             tier1_authorized,
+            cwd: None,
             tier0,
             worker_client,
             max_hops: MAX_TIR_HOPS_PER_TURN,
@@ -968,6 +986,7 @@ fn build_tir_session_config(tir: &GlimmerTirRuntime, req: &GlimmerChatRequest) -
     TirSessionConfig {
         mode: tir.mode,
         tier1_authorized: tir.tier1_authorized,
+        cwd: tir.cwd.clone(),
         client_tool_names,
         kv_rollback_enabled: false,
         kv_fold_enabled: false,
@@ -1349,6 +1368,9 @@ pub fn build_template_options(req: &GlimmerChatRequest) -> (GlimmerTemplateOptio
     opts.reasoning_effort =
         GlimmerReasoningEffort::parse(&effort).unwrap_or(GlimmerReasoningEffort::Low);
     opts.add_generation_prompt = true;
+    // `reasoning_effort: none|off` / `enable_thinking: false` maps to thinking=false:
+    // pre-open the `final` channel so token 0 generates directly without thought tokens.
+    opts.no_thinking = !thinking;
     (opts, effort, thinking)
 }
 
@@ -1565,6 +1587,19 @@ struct GlimmerParsedSegment {
     tool_calls: Vec<ToolCall>,
 }
 
+/// Parse a complete non-streaming segment, using `new_in_final()` when the prompt
+/// pre-opened `to=final<|message|>` (no-thinking direct mode).
+fn parse_glimmer_complete(raw: &str, in_final: bool) -> GlimmerParsedSegment {
+    let mut parser = if in_final {
+        GlimmerStreamParser::new_in_final()
+    } else {
+        GlimmerStreamParser::new()
+    };
+    let mut events = parser.feed(raw);
+    events.extend(parser.finish());
+    parse_glimmer_segment(events)
+}
+
 fn parse_glimmer_segment(events: Vec<GlimmerParseEvent>) -> GlimmerParsedSegment {
     let mut seg = GlimmerParsedSegment {
         reasoning: String::new(),
@@ -1647,6 +1682,280 @@ fn filter_glimmer_stop_piece(
 }
 
 // ---------------------------------------------------------------------------
+// JEPA hidden probe + decision gate (mirrors server/probe.rs & server/chat.rs)
+// ---------------------------------------------------------------------------
+
+/// Hidden-state width of Muse Glimmer 1.5 30B (`n_embd`).
+const GLIMMER_HIDDEN_DIM: usize = 6656;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProbeWeights {
+    pub(crate) dim: usize,
+    pub(crate) w: Vec<f32>,
+    pub(crate) b: f32,
+    pub(crate) mu: Vec<f32>,
+    pub(crate) sd: Vec<f32>,
+}
+
+fn parse_glimmer_probe_weights(raw: &str, path: &str) -> Option<ProbeWeights> {
+    let pw: ProbeWeights = serde_json::from_str(raw).ok()?;
+    if pw.dim != GLIMMER_HIDDEN_DIM
+        || pw.w.len() != pw.dim
+        || pw.mu.len() != pw.dim
+        || pw.sd.len() != pw.dim
+    {
+        tracing::warn!(
+            path = %path,
+            dim = pw.dim,
+            w_len = pw.w.len(),
+            mu_len = pw.mu.len(),
+            sd_len = pw.sd.len(),
+            "glimmer decision probe weights rejected: dimension mismatch (expected 6656)"
+        );
+        return None;
+    }
+    if !pw.b.is_finite()
+        || pw.w.iter().any(|x| !x.is_finite())
+        || pw.mu.iter().any(|x| !x.is_finite())
+        || pw.sd.iter().any(|x| !x.is_finite() || x.abs() < 1e-12)
+    {
+        tracing::warn!(
+            path = %path,
+            "glimmer decision probe weights rejected: non-finite value or near-zero sd"
+        );
+        return None;
+    }
+    Some(pw)
+}
+
+#[cfg(not(test))]
+fn load_glimmer_probe_weights() -> Option<&'static ProbeWeights> {
+    static W: std::sync::OnceLock<Option<ProbeWeights>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let path = std::env::var("BARBATOS_GLIMMER_DECISION_PROBE_FILE").unwrap_or_else(|_| {
+            format!(
+                "{}/.config/barbatos/glimmer_decision_probe.json",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let pw = parse_glimmer_probe_weights(&raw, &path)?;
+        tracing::info!(path = %path, dim = pw.dim, "glimmer decision probe weights loaded");
+        Some(pw)
+    })
+    .as_ref()
+}
+
+#[cfg(test)]
+fn load_glimmer_probe_weights() -> Option<&'static ProbeWeights> {
+    let path = std::env::var("BARBATOS_GLIMMER_DECISION_PROBE_FILE").unwrap_or_else(|_| {
+        format!(
+            "{}/.config/barbatos/glimmer_decision_probe.json",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let pw = parse_glimmer_probe_weights(&raw, &path)?;
+    Some(Box::leak(Box::new(pw)))
+}
+
+/// Score the standardized logistic probe `sigmoid((h - mu)/sd . w + b)`.
+pub(crate) fn score_probe(pw: &ProbeWeights, h: &[f32]) -> Option<f32> {
+    if h.len() != pw.dim {
+        return None;
+    }
+    let mut z = 0.0f32;
+    for i in 0..pw.dim {
+        let sd = pw.sd[i];
+        if !sd.is_finite() || sd.abs() < 1e-12 {
+            return None;
+        }
+        let hi = h[i];
+        if !hi.is_finite() {
+            return None;
+        }
+        z += ((hi - pw.mu[i]) / sd) * pw.w[i];
+    }
+    z += pw.b;
+    if !z.is_finite() {
+        return None;
+    }
+    Some(1.0 / (1.0 + (-z).exp()))
+}
+
+fn decision_probe_max_tokens(max_ctx: usize) -> usize {
+    let default_cap = 16_384usize;
+    let configured = std::env::var("BARBATOS_DECISION_PROBE_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_cap);
+    configured.min(max_ctx.saturating_sub(64))
+}
+
+fn decision_gate_mode(headers: &HeaderMap) -> Option<String> {
+    if let Some(mode) = headers
+        .get("x-barbatos-decision-gate")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|m| m == "shadow" || m == "enforce")
+    {
+        return Some(mode);
+    }
+    let env = std::env::var("BARBATOS_GLIMMER_DECISION_GATE_DEFAULT")
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    match env.as_str() {
+        "shadow" | "enforce" => Some(env),
+        _ => None,
+    }
+}
+
+fn is_security_relevant_header_name(norm: &str) -> bool {
+    norm == "host"
+        || norm == "origin"
+        || norm == "sec-fetch-site"
+        || norm.starts_with("x-basalt-")
+        || barbatos_tir::is_forwarding_header(norm)
+}
+
+/// Local replica of `server/auth.rs::extract_auth_header_pairs` (that module is
+/// private to `server`). Fails closed on non-UTF-8 security-relevant headers.
+fn extract_glimmer_auth_pairs(
+    headers: &HeaderMap,
+) -> std::result::Result<Vec<(&str, &str)>, &'static str> {
+    let mut pairs = Vec::with_capacity(headers.len());
+    for (k, v) in headers.iter() {
+        let raw_name = k.as_str();
+        let norm = raw_name.trim().to_ascii_lowercase().replace('_', "-");
+        match v.to_str() {
+            Ok(vs) => pairs.push((raw_name, vs)),
+            Err(_) => {
+                if is_security_relevant_header_name(&norm) {
+                    return Err("non-utf8 security-relevant header");
+                }
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+struct GlimmerRequestAuth {
+    tier1_authorized: bool,
+    tir_mode: TirMode,
+    cwd: Option<String>,
+    scope: String,
+}
+
+fn resolve_glimmer_request_auth(
+    state: &GlimmerRouterState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> GlimmerRequestAuth {
+    let header_mode = headers
+        .get("x-basalt-tir")
+        .and_then(|v| v.to_str().ok())
+        .and_then(TirMode::parse_str);
+    let (tier1_authorized, mut tir_mode, cwd, scope) = if state.security_gate.is_configured() {
+        match extract_glimmer_auth_pairs(headers) {
+            Ok(pairs) => match state.security_gate.authorize(peer.map(|p| p.ip()), pairs) {
+                AuthDecision::Authorized {
+                    requested_mode,
+                    cwd,
+                    scope,
+                    ..
+                } => (
+                    true,
+                    requested_mode.unwrap_or(state.tir.mode),
+                    cwd,
+                    scope,
+                ),
+                AuthDecision::Denied { .. } => {
+                    (false, TirMode::Off, None, "guest".to_string())
+                }
+            },
+            Err(reason) => {
+                tracing::warn!(peer = ?peer, reason, "denying Tier-1 auth due to invalid security header");
+                (false, TirMode::Off, None, "guest".to_string())
+            }
+        }
+    } else {
+        // No kernel token configured: env Tier-1 opt-in works only for strict
+        // loopback peers and fails closed for non-loopback clients.
+        let loopback = peer
+            .map(|p| barbatos_tir::is_strict_loopback(p.ip()))
+            .unwrap_or(false);
+        (
+            state.tir.tier1_authorized && loopback,
+            state.tir.mode,
+            None,
+            "default".to_string(),
+        )
+    };
+    if let Some(mode) = header_mode {
+        tir_mode = mode;
+    }
+    GlimmerRequestAuth {
+        tier1_authorized,
+        tir_mode,
+        cwd,
+        scope,
+    }
+}
+
+/// Score the prompt with the Glimmer decision probe. Returns `(p_direct, enforced)`.
+async fn run_glimmer_decision_probe(
+    engine: &Arc<dyn GlimmerSessionEngine>,
+    pw: &'static ProbeWeights,
+    req: &mut GlimmerChatRequest,
+    enforce: bool,
+) -> Option<(f32, bool)> {
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let mut probe_req = req.clone();
+    probe_req.reasoning_effort = Some(Value::String("none".to_string()));
+    probe_req.thinking_level = None;
+    probe_req.thinking = None;
+    probe_req.enable_thinking = None;
+    probe_req.chat_template_kwargs = None;
+    let engine_req =
+        translate_chat_request(&probe_req, engine.tokenizer(), engine.max_ctx()).ok()?.0;
+    let max_probe_toks = decision_probe_max_tokens(engine.max_ctx());
+    if engine_req.prompt_tokens.is_empty() || engine_req.prompt_tokens.len() > max_probe_toks {
+        return None;
+    }
+    let ids = engine_req.prompt_tokens;
+    let eng = Arc::clone(engine);
+    let summary = tokio::task::spawn_blocking(move || eng.probe_hidden_tokens(&ids, 1))
+        .await
+        .ok()?
+        .ok()?;
+    let p_direct = score_probe(pw, &summary.hidden_state)?;
+    let mut enforced = false;
+    if enforce && p_direct > 0.5 && has_tools {
+        req.tools = None;
+        req.reasoning_effort = Some(Value::String("none".to_string()));
+        enforced = true;
+    }
+    Some((p_direct, enforced))
+}
+
+/// Request body for `POST /v1/hidden`.
+#[derive(Debug, Default, Deserialize)]
+struct HiddenProbeReq {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    messages: Option<Vec<Value>>,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default)]
+    include_hidden: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Axum router & endpoints
 // ---------------------------------------------------------------------------
 
@@ -1682,6 +1991,7 @@ pub fn build_glimmer_router_with_gate(
         .route("/v1/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/telemetry", get(handle_telemetry))
+        .route("/v1/hidden", post(handle_hidden_probe))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
         .with_state(state);
@@ -1691,7 +2001,11 @@ pub fn build_glimmer_router_with_gate(
     router
 }
 
-fn health_payload(t: &GlimmerTelemetrySnapshot) -> Value {
+fn health_payload(
+    t: &GlimmerTelemetrySnapshot,
+    worker_connected: bool,
+    jepa_probe_loaded: bool,
+) -> Value {
     health_ok_json(
         t.ok,
         "muse_glimmer",
@@ -1710,13 +2024,19 @@ fn health_payload(t: &GlimmerTelemetrySnapshot) -> Value {
             "dflash2_loaded": t.dflash2_loaded,
             "graphs_enabled": t.graphs_enabled,
             "tir_mode": t.tir_mode,
+            "tir_worker_connected": worker_connected,
+            "jepa_probe_loaded": jepa_probe_loaded,
         }),
     )
 }
 
 async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     let t = state.engine.telemetry();
-    Json(health_payload(&t))
+    Json(health_payload(
+        &t,
+        state.tir.worker_client.is_some(),
+        load_glimmer_probe_weights().is_some(),
+    ))
 }
 
 async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
@@ -1793,14 +2113,215 @@ async fn handle_telemetry(
     let mut t = state.engine.telemetry().finalize();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
+    t.tir_worker_connected = state.tir.worker_client.is_some();
+    t.jepa_probe_loaded = load_glimmer_probe_weights().is_some();
     Ok(Json(t))
+}
+
+/// Diagnostic JEPA `/v1/hidden` endpoint: one forward pass over the prompt on a
+/// temporary slot, returning the next-token top-k and the final pre-LM-head
+/// hidden state at the last token. Control-plane auth required.
+async fn handle_hidden_probe(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<HiddenProbeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let tokens: Vec<u32> = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        state.engine.tokenizer().encode(p, true)
+    } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
+        validate_messages(msgs).map_err(|e| {
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request_error",
+                e.to_string(),
+            )
+        })?;
+        let mut glimmer_msgs: Vec<GlimmerChatMessage> = Vec::with_capacity(msgs.len());
+        for (idx, m) in msgs.iter().enumerate() {
+            glimmer_msgs.push(glimmer_message_from_value(m, idx).map_err(|e| {
+                openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_request_error",
+                    e.to_string(),
+                )
+            })?);
+        }
+        let raw_effort = req
+            .reasoning_effort
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
+        let opts =
+            GlimmerTemplateOptions::from_chat_template_options(&barbatos_loader::ChatTemplateOptions {
+                reasoning_effort: raw_effort,
+                add_generation_prompt: true,
+                preserve_thinking: false,
+            });
+        let rendered = state
+            .engine
+            .tokenizer()
+            .render_chat_prompt_ext(&glimmer_msgs, &opts)
+            .map_err(|e| {
+                openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "render_failed",
+                    format!("failed to render chat messages: {e}"),
+                )
+            })?;
+        state.engine.tokenizer().encode_prompt(&rendered)
+    } else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_prompt",
+            "provide either `prompt` (raw text) or `messages` (chat turns)",
+        ));
+    };
+    if tokens.is_empty() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "prompt tokenized to zero tokens",
+        ));
+    }
+    let limit = state.engine.max_ctx().saturating_sub(64);
+    if tokens.len() > limit {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_too_long",
+            format!(
+                "prompt is {} tokens; the probe limit is {} tokens",
+                tokens.len(),
+                limit
+            ),
+        ));
+    }
+    let k = req.k.unwrap_or(8).clamp(1, 64);
+    let include_hidden = req.include_hidden.unwrap_or(true);
+    let prompt_tokens = tokens.len();
+    let probe_ids: Vec<i32> = tokens.into_iter().map(|t| t as i32).collect();
+    let engine = Arc::clone(&state.engine);
+    let t0 = Instant::now();
+    let summary = tokio::task::spawn_blocking(move || engine.probe_hidden_tokens(&probe_ids, k))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "glimmer hidden_probe blocking task failed");
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "hidden probe task failed",
+            )
+        })?
+        .map_err(|e| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "probe_failed",
+                e.to_string(),
+            )
+        })?;
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let tokenizer = state.engine.tokenizer();
+    let top: Vec<Value> = summary
+        .token_ids
+        .iter()
+        .zip(summary.probs.iter())
+        .map(|(&id, &p)| {
+            json!({
+                "id": id,
+                "token": String::from_utf8_lossy(tokenizer.token_bytes(id as u32)).to_string(),
+                "prob": p,
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "object": "hidden_probe",
+        "prompt_tokens": prompt_tokens,
+        "prefill_ms": prefill_ms,
+        "entropy": summary.entropy,
+        "margin": summary.margin,
+        "top": top,
+    });
+    if include_hidden {
+        out["hidden_dim"] = json!(summary.hidden_state.len());
+        out["hidden"] = json!(summary.hidden_state);
+    }
+    Ok(Json(out))
 }
 
 async fn handle_chat_completions(
     State(state): State<GlimmerRouterState>,
-    Json(req): Json<GlimmerChatRequest>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(mut req): Json<GlimmerChatRequest>,
 ) -> Response {
-    let (engine_req, effort, _thinking) =
+    let peer_addr = peer.map(|c| c.0);
+    let auth = resolve_glimmer_request_auth(&state, peer_addr, &headers);
+    let mut request_tir = state.tir.clone();
+    request_tir.mode = auth.tir_mode;
+    request_tir.enabled = auth.tir_mode != TirMode::Off;
+    request_tir.tier1_authorized = auth.tier1_authorized;
+    request_tir.cwd = auth.cwd.clone();
+    let _ = &auth.scope;
+
+    // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
+    // shadow  = score the prompt and log the predicted action, behavior unchanged
+    // enforce = when the probe says "answer directly", drop tools and thinking for this turn
+    if let Some(mode) = decision_gate_mode(&headers) {
+        let allow_public_gate =
+            std::env::var("BARBATOS_ALLOW_PUBLIC_DECISION_GATE").as_deref() == Ok("1");
+        if state.security_gate.is_configured() && !auth.tier1_authorized && !allow_public_gate {
+            tracing::warn!(
+                peer = ?peer_addr,
+                mode = %mode,
+                "denying unauthenticated x-barbatos-decision-gate"
+            );
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "authentication_error",
+                "decision_gate_auth_required",
+                "x-barbatos-decision-gate requires kernel control authentication",
+            )
+            .into_response();
+        }
+        match load_glimmer_probe_weights() {
+            Some(pw) => {
+                if let Some((p_direct, enforced)) =
+                    run_glimmer_decision_probe(&state.engine, pw, &mut req, mode == "enforce").await
+                {
+                    let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
+                    tracing::info!(
+                        mode = %mode,
+                        p_direct,
+                        predicted,
+                        enforced,
+                        "glimmer decision gate"
+                    );
+                } else {
+                    tracing::warn!(
+                        mode = %mode,
+                        "glimmer decision gate skipped: probe returned no score (prompt too long or probe error)"
+                    );
+                }
+            }
+            None => {
+                tracing::warn!(
+                    mode = %mode,
+                    "glimmer decision gate skipped: glimmer decision probe weights not loaded"
+                );
+            }
+        }
+    }
+
+    let (engine_req, effort, thinking) =
         match translate_chat_request(&req, state.engine.tokenizer(), state.engine.max_ctx()) {
             Ok(v) => v,
             Err(e) => {
@@ -1827,9 +2348,9 @@ async fn handle_chat_completions(
         .unwrap_or_else(|| state.engine.model_id().to_string());
     let req_id = format!("chatcmpl-glimmer-{}", uuid::Uuid::new_v4().simple());
     let created = unix_now();
-    let tir_active = state.tir.enabled;
+    let tir_active = request_tir.enabled;
     let mut fsm = if tir_active {
-        Some(build_tir_fsm(&state.tir, &req))
+        Some(build_tir_fsm(&request_tir, &req))
     } else {
         None
     };
@@ -1918,18 +2439,18 @@ async fn handle_chat_completions(
             prompt_tokens_max = pt.max(prompt_tokens_max);
             completion_tokens_max = completion_tokens_max.max(ct);
 
-            let segment = parse_glimmer_segment(GlimmerStreamParser::parse_complete(&raw));
+            let segment = parse_glimmer_complete(&raw, !thinking);
 
             // ---- Optional native TIR interception loop --------------------------------
             if let Some(f) = fsm.as_mut() {
-                if !segment.tool_calls.is_empty() && hops < state.tir.max_hops {
+                if !segment.tool_calls.is_empty() && hops < request_tir.max_hops {
                     let decisions: Vec<TirDispatchDecision> = segment
                         .tool_calls
                         .iter()
                         .flat_map(|c| f.decide_many(c))
                         .collect();
                     if !decisions.is_empty() && decisions.iter().all(is_intercepted) {
-                        let outcomes = run_tir_batch(decisions, &state.tir, f).await;
+                        let outcomes = run_tir_batch(decisions, &request_tir, f).await;
                         let injection = build_glimmer_tool_injection(&outcomes);
                         let extra: Vec<i32> = state
                             .engine
@@ -2021,10 +2542,14 @@ async fn handle_chat_completions(
     // when native TIR interception is active.
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<String>();
     let engine = Arc::clone(&state.engine);
-    let tir_cfg = state.tir.clone();
+    let tir_cfg = request_tir.clone();
     let req_for_tir = req;
     tokio::spawn(async move {
-        let mut parser = GlimmerStreamParser::new();
+        let mut parser = if thinking {
+            GlimmerStreamParser::new()
+        } else {
+            GlimmerStreamParser::new_in_final()
+        };
         let mut emitted_role = false;
         let mut saw_tool_call = false;
         let mut next_tool_index = 0usize;
@@ -2138,7 +2663,11 @@ async fn handle_chat_completions(
                                             tir_hold.clear();
                                             saw_tool_call = false;
                                             tir = GlimmerTirDetector::new();
-                                            parser = GlimmerStreamParser::new();
+                                            parser = if thinking {
+                                                GlimmerStreamParser::new()
+                                            } else {
+                                                GlimmerStreamParser::new_in_final()
+                                            };
                                             next_tool_index = 0;
                                             rx = next_rx;
                                             continue 'turns;
@@ -2268,6 +2797,17 @@ struct LiveTurnJob {
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
 }
 
+struct LiveProbeJob {
+    tokens: Vec<i32>,
+    top_k: usize,
+    reply: std::sync::mpsc::SyncSender<Result<GlimmerHiddenProbeSummary>>,
+}
+
+enum LiveWorkerJob {
+    Turn(LiveTurnJob),
+    Probe(LiveProbeJob),
+}
+
 /// Incremental UTF-8 decoder for streamed token bytes.
 ///
 /// Each decode step appends only the new token's raw bytes (`O(1)` per token instead of
@@ -2348,7 +2888,7 @@ pub struct LiveGlimmerEngine {
     ablation_rank: u32,
     ablation_recipe: String,
     tokenizer: Arc<GlimmerTokenizer>,
-    job_tx: std::sync::mpsc::Sender<LiveTurnJob>,
+    job_tx: std::sync::mpsc::Sender<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
     started_at: Instant,
 }
@@ -2415,7 +2955,7 @@ impl LiveGlimmerEngine {
             shutdown: AtomicBool::new(false),
         });
 
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveTurnJob>();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let worker_tok = Arc::clone(&tokenizer);
         let worker_counters = Arc::clone(&counters);
@@ -2495,13 +3035,31 @@ impl LiveGlimmerEngine {
     ) -> Result<mpsc::UnboundedReceiver<GlimmerEngineEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.job_tx
-            .send(LiveTurnJob {
+            .send(LiveWorkerJob::Turn(LiveTurnJob {
                 req,
                 extra_tokens,
                 tx,
-            })
+            }))
             .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
         Ok(rx)
+    }
+
+    fn probe_job(
+        &self,
+        tokens: &[i32],
+        top_k: usize,
+    ) -> Result<GlimmerHiddenProbeSummary> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.job_tx
+            .send(LiveWorkerJob::Probe(LiveProbeJob {
+                tokens: tokens.to_vec(),
+                top_k,
+                reply: reply_tx,
+            }))
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker dropped probe reply"))?
     }
 }
 
@@ -2580,24 +3138,39 @@ fn admit_live_job(
     }
 }
 
+fn handle_live_worker_job(
+    exec: &mut GlimmerExecutor,
+    active: &mut HashMap<usize, ActiveLiveTurn>,
+    job: LiveWorkerJob,
+    counters: &Arc<GlimmerLiveCounters>,
+) {
+    match job {
+        LiveWorkerJob::Turn(turn_job) => admit_live_job(exec, active, turn_job, counters),
+        LiveWorkerJob::Probe(probe_job) => {
+            let res = exec.probe_hidden_tokens(&probe_job.tokens, probe_job.top_k);
+            let _ = probe_job.reply.send(res);
+        }
+    }
+}
+
 fn run_live_glimmer_worker(
     mut exec: GlimmerExecutor,
     tokenizer: Arc<GlimmerTokenizer>,
-    job_rx: std::sync::mpsc::Receiver<LiveTurnJob>,
+    job_rx: std::sync::mpsc::Receiver<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
 ) {
     let mut active: HashMap<usize, ActiveLiveTurn> = HashMap::new();
 
     while !counters.shutdown.load(Ordering::Relaxed) {
-        // 1. Admit queued turns; block while idle so the thread sleeps at zero cost.
+        // 1. Admit queued turns/probes; block while idle so the thread sleeps at zero cost.
         if active.is_empty() {
             match job_rx.recv() {
-                Ok(job) => admit_live_job(&mut exec, &mut active, job, &counters),
+                Ok(job) => handle_live_worker_job(&mut exec, &mut active, job, &counters),
                 Err(_) => break,
             }
         }
         while let Ok(job) = job_rx.try_recv() {
-            admit_live_job(&mut exec, &mut active, job, &counters);
+            handle_live_worker_job(&mut exec, &mut active, job, &counters);
         }
         if active.is_empty() {
             continue;
@@ -2766,6 +3339,8 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             graph_hit_rate: 0.0,
             tir_enabled: false,
             tir_mode: "off".to_string(),
+            tir_worker_connected: false,
+            jepa_probe_loaded: false,
             tir_hops: self.counters.tir_hops.load(Ordering::Relaxed),
             tir_intercepted_calls: self.counters.tir_intercepted_calls.load(Ordering::Relaxed),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -2794,6 +3369,14 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             .tir_intercepted_calls
             .fetch_add(intercepted_calls, Ordering::Relaxed);
     }
+
+    fn probe_hidden_tokens(
+        &self,
+        tokens: &[i32],
+        top_k: usize,
+    ) -> Result<GlimmerHiddenProbeSummary> {
+        self.probe_job(tokens, top_k)
+    }
 }
 
 /// Serve Muse Glimmer standalone on `bind` (e.g. `127.0.0.1:8012`).
@@ -2802,6 +3385,7 @@ pub async fn serve_glimmer_standalone(
     cfg: GlimmerServeConfig,
     bind: &str,
     security_gate: Arc<TirSecurityGate>,
+    worker_socket: Option<PathBuf>,
 ) -> Result<()> {
     let engine = Arc::new(LiveGlimmerEngine::load(model_path, &cfg)?);
     let t = engine.telemetry();
@@ -2818,12 +3402,20 @@ pub async fn serve_glimmer_standalone(
     );
     // Tier-0 engine + optional Tier-1 worker client are supplied by the caller's runtime
     // configuration; `BARBATOS_GLIMMER_TIR` selects off|kernel|intercept|both|kernel_merge.
-    let tir = GlimmerTirRuntime::from_env(Arc::new(Tier0Engine::new(String::new())), None);
+    let worker_client = worker_socket.map(|path| {
+        println!("Glimmer Tier-1 TIR worker attached at {}", path.display());
+        Arc::new(TirWorkerClient::new(TirWorkerConfig::new(path)))
+    });
+    let tir = GlimmerTirRuntime::from_env(
+        Arc::new(Tier0Engine::new(String::new())),
+        worker_client,
+    );
     println!(
-        "Native in-loop TIR: mode={} tier1_authorized={} max_hops={}",
+        "Native in-loop TIR: mode={} tier1_authorized={} max_hops={} tier1_worker={}",
         tir.mode_str(),
         tir.tier1_authorized,
-        tir.max_hops
+        tir.max_hops,
+        tir.worker_client.is_some()
     );
     let app = build_glimmer_router_with_gate(engine, security_gate, tir);
     let listener = tokio::net::TcpListener::bind(bind)
@@ -2914,6 +3506,7 @@ mod tests {
         /// Scripted turns: each `submit`/`submit_continuation` pops the next scripted text.
         script: std::sync::Mutex<std::collections::VecDeque<String>>,
         seen_continuations: std::sync::Mutex<Vec<String>>,
+        seen_requests: std::sync::Mutex<Vec<GlimmerEngineRequest>>,
         active: AtomicUsize,
         completed: AtomicU64,
         graphs: (u64, u64, u64),
@@ -2928,6 +3521,7 @@ mod tests {
                 tokenizer,
                 script: std::sync::Mutex::new(script.into()),
                 seen_continuations: std::sync::Mutex::new(Vec::new()),
+                seen_requests: std::sync::Mutex::new(Vec::new()),
                 active: AtomicUsize::new(0),
                 completed: AtomicU64::new(0),
                 graphs: (12, 340, 4),
@@ -3005,6 +3599,8 @@ mod tests {
                 graph_hit_rate: 0.0,
                 tir_enabled: false,
                 tir_mode: "off".to_string(),
+                tir_worker_connected: false,
+                jepa_probe_loaded: false,
                 tir_hops: 0,
                 tir_intercepted_calls: 0,
                 uptime_secs: 7,
@@ -3033,6 +3629,25 @@ mod tests {
         }
 
         fn record_tir(&self, _hops: u64, _intercepted_calls: u64) {}
+
+        fn probe_hidden_tokens(
+            &self,
+            _tokens: &[i32],
+            top_k: usize,
+        ) -> Result<GlimmerHiddenProbeSummary> {
+            let k = top_k.clamp(1, 64).min(2);
+            let mut token_ids = vec![11i32, 22i32];
+            let mut probs = vec![0.7f32, 0.3f32];
+            token_ids.truncate(k);
+            probs.truncate(k);
+            Ok(GlimmerHiddenProbeSummary {
+                hidden_state: vec![0.25f32; 6656],
+                token_ids,
+                probs,
+                entropy: 0.6109,
+                margin: 0.4,
+            })
+        }
     }
 
     impl MockGlimmerEngine {
@@ -3043,6 +3658,7 @@ mod tests {
             let text = self.scripted_text();
             let prompt_len = req.prompt_tokens.len();
             let max_tokens = req.max_tokens;
+            self.seen_requests.lock().unwrap().push(req.clone());
             self.active.fetch_add(1, Ordering::Relaxed);
             self.completed.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::unbounded_channel();
@@ -3070,9 +3686,22 @@ mod tests {
     }
 
     async fn http_post_raw(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+        http_post_raw_with_headers(addr, path, body, &[]).await
+    }
+
+    async fn http_post_raw_with_headers(
+        addr: std::net::SocketAddr,
+        path: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> String {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -3993,6 +4622,7 @@ mod tests {
             enabled: mode != TirMode::Off,
             mode,
             tier1_authorized,
+            cwd: None,
             tier0: Arc::new(Tier0Engine::new("tir test context".to_string())),
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
@@ -4248,6 +4878,224 @@ mod tests {
         .await;
         let (status, _) = strip_http_headers_and_unchunk(&raw);
         assert_eq!(status, 403, "browser origin must be rejected");
+        srv.abort();
+    }
+
+    #[test]
+    fn probe_score_6656_dim_sign_and_nan_checks() {
+        let dim = 6656usize;
+        let pw = ProbeWeights {
+            dim,
+            w: vec![1.0; dim],
+            b: 0.0,
+            mu: vec![0.0; dim],
+            sd: vec![1.0; dim],
+        };
+        let zero = vec![0.0f32; dim];
+        assert!((score_probe(&pw, &zero).unwrap() - 0.5).abs() < 1e-6);
+        let pos = vec![1.0f32; dim];
+        assert!(score_probe(&pw, &pos).unwrap() > 0.5);
+        let neg = vec![-1.0f32; dim];
+        assert!(score_probe(&pw, &neg).unwrap() < 0.5);
+        // Wrong length rejected.
+        assert!(score_probe(&pw, &vec![0.0f32; dim - 1]).is_none());
+        // NaN / inf hidden rejected instead of producing NaN score.
+        let mut bad = zero.clone();
+        bad[17] = f32::NAN;
+        assert!(score_probe(&pw, &bad).is_none());
+        // Non-finite or near-zero sd rejected.
+        let mut bad_sd = ProbeWeights {
+            dim,
+            w: vec![1.0; dim],
+            b: 0.0,
+            mu: vec![0.0; dim],
+            sd: vec![1.0; dim],
+        };
+        bad_sd.sd[3] = 0.0;
+        assert!(score_probe(&bad_sd, &zero).is_none());
+        // Loader rejects a non-6656 probe (e.g. the Qwen4 2048-dim file).
+        let raw = serde_json::to_string(&json!({
+            "dim": 2048,
+            "w": vec![1.0f32; 2048],
+            "b": 0.0,
+            "mu": vec![0.0f32; 2048],
+            "sd": vec![1.0f32; 2048],
+        }))
+        .unwrap();
+        assert!(parse_glimmer_probe_weights(&raw, "test").is_none());
+    }
+
+    #[tokio::test]
+    async fn hidden_probe_route_requires_auth_and_returns_summary() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![], tok));
+        let gate = Arc::new(TirSecurityGate::from_token(
+            "test-glimmer-control-secret-32b!!",
+        ));
+        let app = build_glimmer_router_with_gate(
+            engine,
+            Arc::clone(&gate),
+            GlimmerTirRuntime::disabled(),
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({ "prompt": "hello", "k": 2 }).to_string();
+        // Unauthenticated request must be denied.
+        let raw = http_post_raw(addr, "/v1/hidden", &body).await;
+        let (status, _) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 403, "unauthenticated /v1/hidden must be rejected");
+        // Authenticated request returns the probe summary + 6656-dim hidden state.
+        let raw = http_post_raw_with_headers(
+            addr,
+            "/v1/hidden",
+            &body,
+            &[("X-Basalt-Kernel-Token", "test-glimmer-control-secret-32b!!")],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["object"], "hidden_probe");
+        assert_eq!(v["hidden_dim"], 6656);
+        assert_eq!(v["hidden"].as_array().unwrap().len(), 6656);
+        assert_eq!(v["top"].as_array().unwrap().len(), 2);
+        assert_eq!(v["top"][0]["id"], 11);
+        assert!((v["margin"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_gate_shadow_and_enforce_behavior() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        // Write a 6656-dim probe with b=2 => p_direct ~= 0.88 > 0.5.
+        let dim = 6656usize;
+        let dir = std::env::temp_dir().join(format!(
+            "barbatos-glimmer-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe_path = dir.join(format!(
+            "probe-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let probe = json!({
+            "dim": dim,
+            "w": vec![0.0f32; dim],
+            "b": 2.0,
+            "mu": vec![0.0f32; dim],
+            "sd": vec![1.0f32; dim],
+        });
+        std::fs::write(&probe_path, probe.to_string()).unwrap();
+        std::env::set_var("BARBATOS_GLIMMER_DECISION_PROBE_FILE", &probe_path);
+
+        let script = vec![
+            atem_final_turn("shadow answer"),
+            atem_final_turn("enforce answer"),
+        ];
+        let engine = Arc::new(MockGlimmerEngine::new(script, tok));
+        let app = build_glimmer_router(Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>);
+        let (addr, srv) = spawn_server(app);
+        let body = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{
+                "type": "function",
+                "function": { "name": "probe_tool_xyz", "parameters": { "type": "object" } }
+            }]
+        })
+        .to_string();
+
+        // Shadow mode: scores and logs, but never mutates the request.
+        let raw = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &body,
+            &[("x-barbatos-decision-gate", "shadow")],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        // Enforce mode: p_direct > 0.5 + tools => strip tools and force no-thinking.
+        let raw = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &body,
+            &[("x-barbatos-decision-gate", "enforce")],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+
+        let seen = engine.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2, "expected two submitted turns");
+        let shadow_text = engine.tokenizer().decode(
+            &seen[0].prompt_tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(),
+            false,
+        );
+        assert!(
+            shadow_text.contains("probe_tool_xyz"),
+            "shadow must keep tools in the prompt"
+        );
+        assert!(seen[0].thinking);
+        let enforce_text = engine.tokenizer().decode(
+            &seen[1].prompt_tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(),
+            false,
+        );
+        assert!(
+            !enforce_text.contains("probe_tool_xyz"),
+            "enforce must strip tools from the prompt: {enforce_text:?}"
+        );
+        assert!(!seen[1].thinking, "enforce must force no-thinking");
+        assert!(enforce_text.ends_with(
+            "<|start|>assistant to=thought<|message|><|eom|><|start|>assistant to=final<|message|>"
+        ));
+        drop(seen);
+        srv.abort();
+        let _ = std::fs::remove_file(&probe_path);
+    }
+
+    #[tokio::test]
+    async fn x_basalt_tir_off_overrides_per_request() {
+        let turn = atem_tool_turn(
+            "calc",
+            "<atem:parameter name=\"code\">1+1</atem:parameter>\n",
+        );
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![turn], tok));
+        let tir = tir_runtime(TirMode::Intercept, true);
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            tir,
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({
+            "messages": [{ "role": "user", "content": "what is 1+1?" }],
+        })
+        .to_string();
+        let raw = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &body,
+            &[("X-Basalt-TIR", "off")],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        // X-Basalt-TIR: off disables the in-loop intercept for this request, so the
+        // calc tool call is returned to the outer harness instead of executed.
+        assert!(v["choices"][0]["message"]["content"].is_null());
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        let tcs = v["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["function"]["name"], "calc");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 0);
         srv.abort();
     }
 

@@ -47,8 +47,10 @@ use super::dflash2::{
     DF2_MAX_DRAFT_K, DF2_PACK_PATH,
 };
 use super::forward::{
-    forward_batch, forward_batch_with_graph_cache, ForwardBatch, GlimmerSampleMode,
+    forward_batch, forward_batch_with_graph_cache, probe_last_token_hidden_and_logits,
+    ForwardBatch, GlimmerSampleMode,
 };
+pub use super::forward::GlimmerHiddenProbeSummary;
 use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
 use super::kv_pool::{GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu};
 use super::scratch::{
@@ -2123,6 +2125,47 @@ impl GlimmerExecutor {
         })
     }
 
+    /// Diagnostic JEPA-style probe: run one forward pass over `tokens` on a
+    /// temporary free slot and return the last-token hidden state (6656 f32,
+    /// post `output_norm`) and top-k next-token distribution. The temporary
+    /// slot is released immediately and no active chat slot's KV is touched.
+    pub fn probe_hidden_tokens(
+        &mut self,
+        tokens: &[i32],
+        top_k: usize,
+    ) -> Result<GlimmerHiddenProbeSummary> {
+        if tokens.is_empty() {
+            bail!("glimmer probe: empty token list");
+        }
+        if tokens.len() > self.config.max_ctx {
+            bail!(
+                "glimmer probe: prompt length {} exceeds max_ctx {}",
+                tokens.len(),
+                self.config.max_ctx
+            );
+        }
+        // Pick a currently-FREE slot so every active chat slot's KV stays intact.
+        let slot = self
+            .pool
+            .slots
+            .iter()
+            .find(|s| s.state == GlimmerSlotState::Free)
+            .map(|s| s.slot_id)
+            .ok_or_else(|| anyhow!("glimmer probe: no free slot available"))?;
+        let probe_res = probe_last_token_hidden_and_logits(
+            &self.weights,
+            &self.kv_pool,
+            &mut self.scratch,
+            slot,
+            tokens,
+            &self.stream,
+        );
+        // Release the temporary slot immediately (it remains reusable).
+        self.pool.release(slot);
+        let (hidden, logits) = probe_res?;
+        Ok(summarize_hidden_probe(hidden, &logits, top_k))
+    }
+
     /// Blocking convenience: admit one prompt and generate until it stops
     /// (returning the generated tokens with the terminating `<|eot|>` stripped).
     pub fn generate(
@@ -2160,6 +2203,87 @@ impl GlimmerExecutor {
     pub fn shutdown(&mut self) {
         let _ = self.stream.sync();
         self.graph_cache.clear();
+    }
+}
+
+/// Exact FP32 softmax top-k summary over `logits` for a hidden probe.
+///
+/// Returns probabilities (descending, ties broken by token id), Shannon
+/// entropy in nats (`-sum p ln p`), and top1-top2 probability margin.
+pub fn summarize_hidden_probe(
+    hidden_state: Vec<f32>,
+    logits: &[f32],
+    top_k: usize,
+) -> GlimmerHiddenProbeSummary {
+    let n = logits.len();
+    if n == 0 {
+        return GlimmerHiddenProbeSummary {
+            hidden_state,
+            ..Default::default()
+        };
+    }
+    let k = top_k.clamp(1, 64).min(n);
+    let mut max = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max {
+            max = v;
+        }
+    }
+    let mut probs = vec![0.0f32; n];
+    if max.is_finite() {
+        let mut sum = 0.0f64;
+        for (i, &v) in logits.iter().enumerate() {
+            let e = if v.is_finite() {
+                ((v - max) as f64).exp()
+            } else {
+                0.0
+            };
+            probs[i] = e as f32;
+            sum += e;
+        }
+        if sum > 0.0 {
+            for p in probs.iter_mut() {
+                *p = (*p as f64 / sum) as f32;
+            }
+        } else {
+            let u = 1.0f32 / n as f32;
+            for p in probs.iter_mut() {
+                *p = u;
+            }
+        }
+    } else {
+        let u = 1.0f32 / n as f32;
+        for p in probs.iter_mut() {
+            *p = u;
+        }
+    }
+    let mut entropy = 0.0f64;
+    for &p in &probs {
+        if p > 0.0 {
+            let pd = p as f64;
+            entropy -= pd * pd.ln();
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        probs[b]
+            .partial_cmp(&probs[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    let token_ids: Vec<i32> = order.iter().take(k).map(|&i| i as i32).collect();
+    let top_probs: Vec<f32> = order.iter().take(k).map(|&i| probs[i]).collect();
+    let margin = if top_probs.len() >= 2 {
+        top_probs[0] - top_probs[1]
+    } else {
+        top_probs.first().copied().unwrap_or(0.0)
+    };
+    GlimmerHiddenProbeSummary {
+        hidden_state,
+        token_ids,
+        probs: top_probs,
+        entropy: entropy as f32,
+        margin,
     }
 }
 
@@ -2268,6 +2392,36 @@ mod tests {
         s.pos = prompt_len as i32;
         s.next_token = next;
         s
+    }
+
+    #[test]
+    fn hidden_probe_summary_softmax_topk_entropy_and_margin() {
+        // One-hot-ish logits: token 2 wins, token 0 second.
+        let logits = vec![0.0f32, -10.0, 5.0, -10.0];
+        let s = summarize_hidden_probe(vec![1.0, 2.0, 3.0], &logits, 2);
+        assert_eq!(s.hidden_state, vec![1.0, 2.0, 3.0]);
+        assert_eq!(s.token_ids.len(), 2);
+        assert_eq!(s.token_ids[0], 2);
+        assert_eq!(s.probs.len(), 2);
+        assert!(s.probs[0] > s.probs[1]);
+        assert!((s.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(s.margin > 0.9);
+        assert!(s.entropy > 0.0);
+        // Uniform distribution: entropy == ln(n), margin == 0.
+        let u = summarize_hidden_probe(vec![], &[0.0, 0.0, 0.0, 0.0], 4);
+        assert!((u.entropy - (4.0f32).ln()).abs() < 1e-5);
+        assert!(u.margin.abs() < 1e-6);
+        assert_eq!(u.token_ids, vec![0, 1, 2, 3]);
+        // k clamps to vocab length and 1..=64.
+        let one = summarize_hidden_probe(vec![], &logits, 0);
+        assert_eq!(one.token_ids.len(), 1);
+        let broad: Vec<f32> = (0..200).map(|i| i as f32 * 0.01).collect();
+        let s64 = summarize_hidden_probe(vec![], &broad, 999);
+        assert_eq!(s64.token_ids.len(), 64);
+        // Non-finite logits never produce NaN probabilities.
+        let nan = summarize_hidden_probe(vec![], &[f32::NAN, f32::INFINITY, 1.0], 2);
+        assert!(nan.probs.iter().all(|p| p.is_finite()));
+        assert!(nan.entropy.is_finite());
     }
 
     #[test]

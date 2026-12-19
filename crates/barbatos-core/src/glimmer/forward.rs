@@ -46,7 +46,9 @@
 use std::ffi::c_void;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, StreamCaptureGuard};
+use barbatos_cuda_sys::{
+    check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard,
+};
 
 use super::graphs::{graph_key_for_batch, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey};
 use super::kv_pool::GlimmerKvPoolGpu;
@@ -84,6 +86,21 @@ impl GlimmerSampleMode {
     pub fn is_topkp(self) -> bool {
         matches!(self, Self::TopKp)
     }
+}
+
+/// Result of a diagnostic JEPA-style hidden-state + next-token probe.
+///
+/// `hidden_state` is the final pre-LM-head hidden vector (post `output_norm`
+/// RMSNorm, `[n_embd]` = 6656 f32). `token_ids` / `probs` hold the top-k
+/// next-token distribution (descending probability), with `entropy` in nats
+/// and `margin` = top1 - top2 probability.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlimmerHiddenProbeSummary {
+    pub hidden_state: Vec<f32>,
+    pub token_ids: Vec<i32>,
+    pub probs: Vec<f32>,
+    pub entropy: f32,
+    pub margin: f32,
 }
 
 /// One flat multi-session batch handed to [`forward_batch`].
@@ -1708,6 +1725,229 @@ fn forward_inner(
         sample_mode,
         stream,
     )
+}
+
+/// Upload an `i32` slice into `dev` via the pinned staging buffer.
+fn upload_i32_probe(
+    dev: &mut DeviceBuf,
+    pinned: &mut PinnedBuf,
+    values: &[i32],
+    stream: &CudaStream,
+) -> Result<()> {
+    let bytes = values.len() * 4;
+    if bytes > pinned.bytes() || bytes > dev.bytes() {
+        bail!(
+            "glimmer probe upload: {} values ({bytes} B) exceed pinned {} B / device {} B",
+            values.len(),
+            pinned.bytes(),
+            dev.bytes()
+        );
+    }
+    let dst = &mut pinned.as_mut_slice()[..bytes];
+    for (i, v) in values.iter().enumerate() {
+        dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    check(unsafe {
+        ffi::barbatos_cuda_memcpy_h2d_async(
+            dev.as_mut_ptr(),
+            pinned.as_ptr() as *const c_void,
+            bytes,
+            stream.raw(),
+        )
+    })?;
+    Ok(())
+}
+
+/// D2H copy `bytes` (multiple of 4) from `buf` at `byte_offset` into an f32 vec.
+fn download_f32_region(
+    buf: &DeviceBuf,
+    byte_offset: usize,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<Vec<f32>> {
+    if bytes % 4 != 0 {
+        bail!("glimmer probe download: byte count {bytes} is not a multiple of 4");
+    }
+    if byte_offset + bytes > buf.bytes() {
+        bail!(
+            "glimmer probe download: {} B at offset {byte_offset} exceeds device buffer {} B",
+            bytes,
+            buf.bytes()
+        );
+    }
+    let mut pinned = PinnedBuf::alloc(bytes).map_err(anyhow::Error::from)?;
+    check(unsafe {
+        ffi::barbatos_cuda_memcpy_d2h_async(
+            pinned.as_mut_ptr() as *mut c_void,
+            (buf.as_ptr() as *const u8).add(byte_offset) as *const c_void,
+            bytes,
+            stream.raw(),
+        )
+    })?;
+    stream.sync()?;
+    let raw = pinned.as_slice();
+    let mut out = Vec::with_capacity(bytes / 4);
+    for i in 0..(bytes / 4) {
+        out.push(f32::from_le_bytes([
+            raw[i * 4],
+            raw[i * 4 + 1],
+            raw[i * 4 + 2],
+            raw[i * 4 + 3],
+        ]));
+    }
+    Ok(out)
+}
+
+/// Diagnostic probe: run the 52-layer prefill chunks for `tokens` on `slot_id`
+/// (a free/recycled slot) and return `(final_hidden_state, logits)` for the
+/// LAST prompt token only.
+///
+/// The hidden vector is the post-`output_norm` RMSNorm `[n_embd]` row (6656 f32
+/// = 26.6 KB); logits are `[n_vocab]` f32 after `output_multiplier` +
+/// `final_logit_softcapping`. Does not sample, does not mutate any other
+/// slot's KV, and leaves the temporary slot reusable.
+pub fn probe_last_token_hidden_and_logits(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    slot_id: usize,
+    tokens: &[i32],
+    stream: &CudaStream,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if tokens.is_empty() {
+        bail!("glimmer probe: empty token list");
+    }
+    if slot_id >= kv_pool.max_slots {
+        bail!(
+            "glimmer probe: slot {slot_id} out of range 0..{}",
+            kv_pool.max_slots
+        );
+    }
+    let geom = &weights.geometry;
+    let n_embd = geom.n_embd;
+    let n_vocab = geom.n_vocab;
+    let chunk = scratch.max_rows.max(1);
+    let mut pos = 0usize;
+    let mut last_rows = 0usize;
+    while pos < tokens.len() {
+        let end = (pos + chunk).min(tokens.len());
+        let chunk_tokens = &tokens[pos..end];
+        let rows = chunk_tokens.len();
+        if rows > scratch.max_rows {
+            bail!("glimmer probe: chunk rows {rows} exceed max_rows {}", scratch.max_rows);
+        }
+        let slot_ids = vec![slot_id as i32; rows];
+        let positions: Vec<i32> = (pos..end).map(|i| i as i32).collect();
+        upload_i32_probe(
+            &mut scratch.tokens_dev,
+            &mut scratch.tokens_pinned,
+            chunk_tokens,
+            stream,
+        )?;
+        upload_i32_probe(
+            &mut scratch.slot_ids_dev,
+            &mut scratch.slot_ids_pinned,
+            &slot_ids,
+            stream,
+        )?;
+        upload_i32_probe(
+            &mut scratch.positions_dev,
+            &mut scratch.positions_pinned,
+            &positions,
+            stream,
+        )?;
+        // The pinned host staging buffers may be reused by the next chunk only
+        // after the async H2D copies complete; probe is off the hot path.
+        stream.sync()?;
+
+        embed_and_norm(weights, scratch, rows, stream)?;
+        let mut prequantized = false;
+        for layer in 0..weights.geometry.n_layers {
+            prequantized = layer_forward(
+                weights,
+                kv_pool,
+                scratch,
+                layer,
+                rows,
+                prequantized,
+                stream,
+            )?;
+        }
+        let _ = prequantized;
+        last_rows = rows;
+        pos = end;
+    }
+
+    // Final RMSNorm on the LAST prompt token row ONLY -> scratch.x_norm row 0.
+    let last_row = last_rows.saturating_sub(1);
+    let x_last = unsafe { (scratch.x.as_ptr() as *const f32).add(last_row * n_embd) };
+    check_rc(
+        "barbatos_glimmer_rmsnorm_f32(output_norm)",
+        unsafe {
+            ffi::barbatos_glimmer_rmsnorm_f32(
+                x_last,
+                f32p(&weights.output_norm),
+                f32m(&mut scratch.x_norm),
+                1,
+                n_embd as i32,
+                geom.rms_norm_eps,
+                stream.raw(),
+            )
+        },
+    )?;
+
+    // LM head on that single row (F32 logits).
+    if weights.lt_head_ready(1) {
+        let Some(lt_head) = weights.lt_output.as_ref() else {
+            bail!("glimmer probe: cublasLt LM head weights missing");
+        };
+        let x_in = f32p(&scratch.x_norm);
+        lt_quant_f32(scratch, x_in, 1, n_embd, stream)?;
+        let logits_out = f32m(&mut scratch.logits);
+        lt_gemm_prequant_f32(
+            weights,
+            lt_head,
+            scratch,
+            logits_out,
+            1,
+            n_vocab,
+            n_embd,
+            stream,
+        )?;
+    } else {
+        let x_in = f32p(&scratch.x_norm);
+        let logits_out = f32m(&mut scratch.logits);
+        gemm_nvfp4(
+            cvoidp(&weights.output),
+            weights.output_gscale,
+            x_in,
+            logits_out,
+            1,
+            n_vocab,
+            n_embd,
+            scratch,
+            stream,
+        )?;
+    }
+
+    check_rc(
+        "barbatos_glimmer_logits_softcap_f32",
+        unsafe {
+            ffi::barbatos_glimmer_logits_softcap_f32(
+                f32m(&mut scratch.logits),
+                1,
+                n_vocab as i32,
+                geom.output_multiplier,
+                geom.final_logit_softcapping,
+                stream.raw(),
+            )
+        },
+    )?;
+
+    // Copy the single hidden row (26.6 KB) and the [n_vocab] logits row to host.
+    let hidden = download_f32_region(&scratch.x_norm, 0, n_embd * 4, stream)?;
+    let logits = download_f32_region(&scratch.logits, 0, n_vocab * 4, stream)?;
+    Ok((hidden, logits))
 }
 
 /// Static [`GlimmerGraphFlags`] for the current weights / pool / scratch.
