@@ -2743,7 +2743,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile32_mma_kernel(
     }
 }
 
-// Direct-register SM 12.0 BF16 Tensor Core GEMM for rows=4..8 (routers, loop_v4, and Inkling BF16 lm_head!)
+// Direct-register SM 12.0 BF16 Tensor Core GEMM for rows=4..8 (routers and BF16 lm_head)
 // SPLIT_K warps collaborate on a 16M x 8N tile (SPLIT_K=4 for narrow out_dim <= 2048; SPLIT_K=1 zero-SMEM 4-warp for wide lm_head!)
 template <int SPLIT_K>
 __global__ void __launch_bounds__(SPLIT_K * 32) bf16_gemm_rows8_mma_splitk_kernel(
