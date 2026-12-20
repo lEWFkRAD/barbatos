@@ -750,16 +750,29 @@ impl KvState {
             return Err(KvError::PagePinned(page_id));
         }
 
-        // Ensure RAM tier has a free slot: first reclaim unreferenced radix leaves on RAM/NVMe
-        // (zero I/O), then cascade coldest non-pinned RAM page to NVMe if still full.
+        // Ensure RAM tier has a free slot: first reclaim unreferenced radix leaves on RAM
+        // (zero I/O), evict NVMe leaves ONLY if an unreferenced RAM radix node is blocked behind
+        // them, then cascade the coldest non-pinned RAM page to NVMe if still full.
         while self.ram.free_slots() == 0 {
             if self.evict_radix_lru_on_tier(1, Some(PageTier::HostRam), exclude_ram_evict, true)?
                 > 0
             {
                 continue;
             }
-            if self.evict_radix_lru_on_tier(1, Some(PageTier::NvmeSlab), exclude_ram_evict, true)?
-                > 0
+            let has_unreferenced_ram_radix = self.pages.values().any(|m| {
+                m.tier == PageTier::HostRam
+                    && m.refcount == 0
+                    && m.radix_node.is_some()
+                    && !m.is_pinned_hot()
+                    && !exclude_ram_evict.contains(&m.page_id)
+            });
+            if has_unreferenced_ram_radix
+                && self.evict_radix_lru_on_tier(
+                    1,
+                    Some(PageTier::NvmeSlab),
+                    exclude_ram_evict,
+                    true,
+                )? > 0
             {
                 continue;
             }
@@ -948,12 +961,23 @@ impl KvState {
                 });
             }
 
-            // Reclaim unreferenced radix leaves on RAM/NVMe before spilling live RAM pages.
+            // Reclaim unreferenced radix leaves on RAM (or NVMe leaves only when an unreferenced
+            // RAM radix node is blocked behind them) before spilling live RAM pages.
             while self.ram.free_slots() == 0 {
                 if self.evict_radix_lru_on_tier(1, Some(PageTier::HostRam), &exclude, true)? > 0 {
                     continue;
                 }
-                if self.evict_radix_lru_on_tier(1, Some(PageTier::NvmeSlab), &exclude, true)? > 0 {
+                let has_unreferenced_ram_radix = self.pages.values().any(|m| {
+                    m.tier == PageTier::HostRam
+                        && m.refcount == 0
+                        && m.radix_node.is_some()
+                        && !m.is_pinned_hot()
+                        && !exclude.contains(&m.page_id)
+                });
+                if has_unreferenced_ram_radix
+                    && self.evict_radix_lru_on_tier(1, Some(PageTier::NvmeSlab), &exclude, true)?
+                        > 0
+                {
                     continue;
                 }
                 break;

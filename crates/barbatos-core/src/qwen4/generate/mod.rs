@@ -105,6 +105,61 @@ impl Qwen4PeerRuntime {
         self.exec.lock().rollback_available(slot, keep_len)
     }
 
+    /// Atomically verify and execute mid-spec verify rollback under ONE `exec.lock()` acquisition.
+    /// Eliminates the TOCTOU window where another lane could overwrite `last_spec_slot_uid`
+    /// between checking availability and running a TIR tool / continuation prefill.
+    pub(super) fn try_apply_mid_spec_rollback_now(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        pos0: usize,
+        prev_ple_ctx: [u32; 2],
+        keep_block: &[u32],
+        passes_override: Option<usize>,
+    ) -> Result<bool> {
+        let mut exec = self.exec.lock();
+        if !exec.rollback_available(slot, keep_block.len()) {
+            return Ok(false);
+        }
+        let orig_passes = exec.loop_cfg.passes;
+        if let Some(p) = passes_override {
+            exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+        }
+        let res = exec.rollback_to_verify_step(slot, pos0, prev_ple_ctx, keep_block);
+        exec.loop_cfg.passes = orig_passes;
+        res?;
+        Ok(true)
+    }
+
+    /// Reclaim VMM pages and refresh `slot_pos_hints` on any turn exit (`Ok`, `Cancelled`, or `Err`)
+    /// for stateless vision turns or cancelled cold prefills that never populated `prefix_tokens`.
+    pub(super) fn cleanup_turn_slot_on_exit(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        slot_idx: usize,
+        stateless_vision: bool,
+        cancelled_or_errored: bool,
+    ) {
+        let orphaned_cold_prefill =
+            cancelled_or_errored && slot.vmm_paged && slot.pos > 0 && slot.prefix_tokens.is_empty();
+        if stateless_vision || orphaned_cold_prefill {
+            slot.stateless_vision = stateless_vision;
+            if let Some(exec) = self.exec.try_lock() {
+                let _ = slot.reset_for_reclaim(&exec.stream);
+            } else {
+                slot.last_used_unix = 0;
+            }
+        } else {
+            slot.stateless_vision = false;
+            slot.last_used_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(slot.last_used_unix);
+        }
+        if let Some(hint) = self.slot_pos_hints.get(slot_idx) {
+            hint.store(slot.pos, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Returns `(generated_text, tokens_generated, tok_per_sec, loop_passes_used)`.
     pub fn generate_chat_sync(
         &self,
@@ -433,6 +488,9 @@ impl Qwen4PeerRuntime {
         };
 
         let prompt_len = prepared.prompt_ids.len();
+        let stateless_vision =
+            prepared.vision.is_some() && prepared.slot.session_id.is_none() && prepared.slot.vmm_paged;
+        prepared.slot.stateless_vision = stateless_vision;
         let overlay_opt = prepared.use_overlay.then_some(&prepared.overlay_handle);
         let prefill_topk_k = prepared
             .logprobs
@@ -447,25 +505,41 @@ impl Qwen4PeerRuntime {
             })
             .flatten();
         let t_prefill = std::time::Instant::now();
-        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self
-            .prefill_turn(
-                &mut prepared.slot,
-                &prepared.prompt_ids,
-                passes_override,
-                sampling,
-                overlay_opt,
-                prepared.use_overlay,
-                prepared.is_background,
-                prefill_topk_k,
-                prepared.vision.as_ref(),
-                prefill_grammar.as_ref(),
-                &is_cancelled,
-            )? {
-            PrefillOutcome::Cancelled {
+        let prefill_res = self.prefill_turn(
+            &mut prepared.slot,
+            &prepared.prompt_ids,
+            passes_override,
+            sampling,
+            overlay_opt,
+            prepared.use_overlay,
+            prepared.is_background,
+            prefill_topk_k,
+            prepared.vision.as_ref(),
+            prefill_grammar.as_ref(),
+            &is_cancelled,
+        );
+        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match prefill_res
+        {
+            Err(e) => {
+                self.cleanup_turn_slot_on_exit(
+                    &mut prepared.slot,
+                    prepared.parent_slot_idx,
+                    stateless_vision,
+                    true,
+                );
+                return Err(e);
+            }
+            Ok(PrefillOutcome::Cancelled {
                 active_passes,
                 cached_prompt_tokens,
                 loop_mode,
-            } => {
+            }) => {
+                self.cleanup_turn_slot_on_exit(
+                    &mut prepared.slot,
+                    prepared.parent_slot_idx,
+                    stateless_vision,
+                    true,
+                );
                 return Ok((
                     0,
                     0.0,
@@ -478,13 +552,13 @@ impl Qwen4PeerRuntime {
                     false,
                 ));
             }
-            PrefillOutcome::Ready {
+            Ok(PrefillOutcome::Ready {
                 next_tok,
                 first_topk,
                 active_passes,
                 cached_prompt_tokens,
                 loop_mode,
-            } => (
+            }) => (
                 next_tok,
                 first_topk,
                 active_passes,
@@ -513,8 +587,8 @@ impl Qwen4PeerRuntime {
             }
         }
 
-        self.run_decode_loop(
-            prepared,
+        let decode_res = self.run_decode_loop(
+            &mut prepared,
             next_tok,
             first_topk,
             active_passes,
@@ -527,6 +601,13 @@ impl Qwen4PeerRuntime {
             on_tool_call,
             on_logprob,
             &is_cancelled,
-        )
+        );
+        self.cleanup_turn_slot_on_exit(
+            &mut prepared.slot,
+            prepared.parent_slot_idx,
+            stateless_vision,
+            decode_res.is_err() || is_cancelled(),
+        );
+        decode_res
     }
 }

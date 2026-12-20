@@ -15,7 +15,6 @@ clap.workspace = true
 futures-util.workspace = true
 barbatos-core = { path = "../barbatos-core" }
 barbatos-cuda-sys = { path = "../barbatos-cuda-sys" }
-barbatos-kv = { path = "../barbatos-kv" }
 barbatos-loader = { path = "../barbatos-loader" }
 barbatos-rsi = { path = "../barbatos-rsi" }
 barbatos-tir = { path = "../barbatos-tir" }

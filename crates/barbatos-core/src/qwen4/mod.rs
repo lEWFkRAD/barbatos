@@ -493,15 +493,15 @@ pub struct Qwen4Executor {
     /// keyed by `(cfg_key, k_steps, b_len, accept_mode)` where `accept_mode` encodes
     /// `(on_device_accept, use_rejection, overlap_tap_commit)`.
     batch_spec_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
+        graphs::LruGraphCache<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for packed nonuniform-lane verify (`BARBATOS_QWEN4_PACKED_VERIFY=1`),
     /// slot-UID-agnostic, keyed by `(cfg_key, b_len, total_rows, total_snaps)`.
     packed_spec_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, usize), CudaGraphExec>,
-    /// Cached Blackwell CUDA Graphs for bucketed mixed piggyback (`M = P + B ∈ {128, 256}`),
+        graphs::LruGraphCache<(Qwen4GraphConfigKey, usize, usize, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for bucketed mixed piggyback (`M = P + B ∈ {128, 256, 512}`),
     /// 100% slot-UID-agnostic for both prefill and decode slots, keyed by
     /// `(cfg_key, p_len, b_len, qsa_regime)` (`0` = exact `pos+P<=2048`, `1` = sparse 1-wave).
-    mixed_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
+    mixed_graphs: graphs::LruGraphCache<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
     /// Per-slot EMA draft acceptance rate feeding the packed lane selector.
     packed_slot_ema: std::collections::HashMap<u64, f32>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
@@ -737,9 +737,9 @@ impl Qwen4Executor {
             ple_verify_host: Vec::new(),
             batch_graphs: graphs::LruGraphCache::new(),
             last_batch_ptrs_key: BatchPtrsCacheKey::None,
-            batch_spec_graphs: std::collections::HashMap::new(),
-            packed_spec_graphs: std::collections::HashMap::new(),
-            mixed_graphs: std::collections::HashMap::new(),
+            batch_spec_graphs: graphs::LruGraphCache::new(),
+            packed_spec_graphs: graphs::LruGraphCache::new(),
+            mixed_graphs: graphs::LruGraphCache::new(),
             packed_slot_ema: std::collections::HashMap::new(),
             batch_graph_captures: 0,
             batch_graph_replays: 0,

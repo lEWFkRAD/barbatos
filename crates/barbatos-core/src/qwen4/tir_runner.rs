@@ -299,6 +299,29 @@ impl Qwen4PeerRuntime {
             return (marker, out, 1);
         }
 
+        // RAII cleanup guard: resets every acquired sibling slot (unmapping VMM pages, clearing
+        // stale `session_id`/`is_background`/`last_used_unix`, and zeroing `slot_pos_hints`) on
+        // normal exit, cancellation, or panic so `fork_think` never leaks sibling VMM pages.
+        struct ForkSiblingSlotsGuard<'a> {
+            runtime: &'a Qwen4PeerRuntime,
+            slots: Vec<(usize, parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>)>,
+        }
+        impl Drop for ForkSiblingSlotsGuard<'_> {
+            fn drop(&mut self) {
+                let exec = self.runtime.exec.lock();
+                for (idx, child_guard) in &mut self.slots {
+                    let _ = child_guard.reset_for_reclaim(&exec.stream);
+                    if let Some(hint) = self.runtime.slot_pos_hints.get(*idx) {
+                        hint.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let mut free_slots = ForkSiblingSlotsGuard {
+            runtime: self,
+            slots: free_slots,
+        };
+
         struct ChildDecodeGuard<'a> {
             decoding_turns: &'a std::sync::atomic::AtomicUsize,
             batch_cv: &'a std::sync::Condvar,
@@ -317,7 +340,7 @@ impl Qwen4PeerRuntime {
                 || tok == self.tokenizer.bos_token_id
         };
         let mut branch_outputs: Vec<(usize, String, String)> = Vec::with_capacity(tasks.len());
-        let width = free_slots.len();
+        let width = free_slots.slots.len();
         let mut parallel_waves = 0usize;
 
         for (wave_idx, chunk) in tasks.chunks(width).enumerate() {
@@ -338,7 +361,7 @@ impl Qwen4PeerRuntime {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
                 for (local_i, task) in chunk.iter().enumerate() {
-                    let child_slot = &mut *free_slots[local_i].1;
+                    let child_slot = &mut *free_slots.slots[local_i].1;
                     let branch_id = base_idx + local_i;
                     let mut suffix_ids = Vec::with_capacity(1024);
                     if !boundary_already_im_end {
@@ -391,7 +414,7 @@ impl Qwen4PeerRuntime {
 
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(wave_k);
-                let mut slot_iter = free_slots.iter_mut();
+                let mut slot_iter = free_slots.slots.iter_mut();
                 for (local_i, first_res) in first_toks.into_iter().enumerate() {
                     let (_, child_guard) = slot_iter.next().unwrap();
                     let child_slot: &mut Qwen4SlotStateGpu = child_guard;

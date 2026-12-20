@@ -74,7 +74,7 @@ pub enum RepetitionHit {
 
 /// Parameterized token-repetition detector shared by Qwen4 (`Qwen4LoopGuard`) and Inkling-2
 /// (`ReasoningLoopGuard`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RepetitionLoopGuard {
     window: usize,
     min_span: usize,

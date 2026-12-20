@@ -591,6 +591,17 @@ DISCRETE_SEARCH_SPACE: Dict[str, List[Any]] = {
     "dflash2_enabled": [True, False],
 }
 
+# Ultra V2 Blackwell knobs supported by `profile.rs` `RuntimeConfig` and `runtime_config.rs`.
+ULTRA_V2_DISCRETE_SEARCH_SPACE: Dict[str, List[Any]] = {
+    "ple_vram": [True, False],
+    "gdn_state_fp16": [True, False],
+    "nvfp4_dense": [False, True],
+    "batch64": [False, True],
+    "tree_spec": ["off", "sampled"],
+    "prewarm_graphs": [True, False],
+    "prefix_pool_max": [0, 16, 32],
+}
+
 CONTINUOUS_KNOBS: Dict[str, Tuple[float, float, float]] = {
     # knob: (min, max, step)
     "dflash2_draft_conf": (0.40, 0.75, 0.05),

@@ -132,7 +132,7 @@ fn check_unauth_loopback_request(
     Ok(())
 }
 
-pub(super) fn require_control_auth(
+pub(crate) fn require_control_auth(
     security_gate: &TirSecurityGate,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
@@ -232,12 +232,14 @@ pub(super) fn validate_overlay_path(raw: &FsPath) -> std::result::Result<PathBuf
             allowed_roots.push(p);
         }
     }
-    if let Ok(p) = std::fs::canonicalize(std::env::temp_dir()) {
-        allowed_roots.push(p);
-    }
-    if let Ok(p) = std::fs::canonicalize("/tmp") {
-        if !allowed_roots.contains(&p) {
+    if std::env::var("BARBATOS_ALLOW_TMP_OVERLAY").as_deref() == Ok("1") {
+        if let Ok(p) = std::fs::canonicalize(std::env::temp_dir()) {
             allowed_roots.push(p);
+        }
+        if let Ok(p) = std::fs::canonicalize("/tmp") {
+            if !allowed_roots.contains(&p) {
+                allowed_roots.push(p);
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {

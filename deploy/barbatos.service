@@ -34,6 +34,10 @@ Environment=BARBATOS_QWEN4_DFLASH2=%h/models/Qwen4-35B-A3B-Dflash2
 # Speculative decoding selector (dflash2 | none). Leave UNSET to derive from BARBATOS_QWEN4_DFLASH2.
 # Environment=BARBATOS_SPEC=dflash2
 Environment=BARBATOS_QWEN4_SLOTS=32
+Environment=BARBATOS_QWEN4_BATCH64=1
+Environment=BARBATOS_QWEN4_PLE_VRAM=1
+Environment=BARBATOS_QWEN4_GDN_STATE_FP16=1
+Environment=BARBATOS_QWEN4_PREWARM_GRAPHS=1
 Environment=BARBATOS_DF2_MAX_BATCH=16
 Environment=BARBATOS_QWEN4_WIDE_SPEC_BATCH=1
 Environment=BARBATOS_QWEN4_SPEC16=1

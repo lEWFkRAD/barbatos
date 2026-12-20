@@ -283,6 +283,18 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     void* stream
 );
 
+// Fused SoA Q8_0 SwiGLU directly emitting quantized Q8_1 blocks (eliminates intermediate FP32 HBM + quantize_q8_1).
+int32_t barbatos_q8_0_soa_swiglu_preq_q8_f32(
+    const void* w_gate_soa,
+    const void* w_up_soa,
+    const void* x_q8_1,
+    void* out_q8_1,
+    int32_t rows,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* stream
+);
+
 // Fused 6-way (or 4-way when d4=d5=0) SoA Q8_0 projection sharing a single pre-quantized Q8_1 activation!
 int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     const void* w0, float* out0, int32_t d0,
@@ -321,64 +333,6 @@ int32_t barbatos_f32_gemm_f32(
 
 // ---- Inkling 2 Architectural Ops (inkling_ops.cu) ----
 
-// Block-attention residual mix:
-// states[0..n_states-1] each [rows, dim]; queries[n_queries, dim]
-// out[q * out_stride + r * dim ..]
-int32_t barbatos_attnres_mix(
-    const float* const* state_ptrs_host, // host array of n_states device pointers (up to 6)
-    int32_t n_states,
-    const float* queries,
-    int32_t n_queries,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    float* out,
-    int64_t out_stride,
-    void* stream
-);
-
-// Fused loop-controller gain + forget BF16 projections + tanh blend (replaces 3 serial launches with 1!)
-int32_t barbatos_ctrl_gain_forget_blend_bf16(
-    const float* dest,
-    const float* msg,
-    const float* z_f32,
-    const uint16_t* gain_bf16,
-    const uint16_t* forget_bf16,
-    float* out,
-    int32_t rows,
-    int32_t dim,
-    int32_t rank,
-    void* stream
-);
-
-int32_t barbatos_ctrl_down_bf16(
-    const uint16_t* down0,
-    const uint16_t* down1,
-    const uint16_t* down2,
-    const float* pair_in,
-    float* z_out,
-    int32_t n_slots,
-    int32_t rows,
-    int32_t rank,
-    int32_t in_dim,
-    void* stream
-);
-
-int32_t barbatos_ctrl_gfb_3x_bf16(
-    const float* dest_base,
-    int32_t dest_is_distinct,
-    const float* msg_base,
-    const float* z_3x,
-    const uint16_t* g0, const uint16_t* f0,
-    const uint16_t* g1, const uint16_t* f1,
-    const uint16_t* g2, const uint16_t* f2,
-    float* out_3x,
-    int32_t rows,
-    int32_t dim,
-    int32_t rank,
-    void* stream
-);
-
 int32_t barbatos_rmsnorm_multi_f32(
     const float* x_base,
     const float* w0,
@@ -390,285 +344,6 @@ int32_t barbatos_rmsnorm_multi_f32(
     int32_t rows,
     int32_t dim,
     float eps,
-    void* stream
-);
-
-// Attention prep + KV cache store (supports BOTH SWA ring and Paged Full-Attention FP8 pool!):
-// If is_full == 0: writes into swa_k_ring / swa_v_ring at pos % swa_cap.
-// If is_full == 1: writes into fp8_page_pool at page_ids[pos / 16], full_visit_idx, slot (pos % 16).
-int32_t barbatos_attn_prep_and_store(
-    const float* yq,         // [rows, 3072]
-    const float* yr,         // [rows, 384]
-    const float* yk,         // [rows, 1024]
-    const float* yv,         // [rows, 1024]
-    const float* yk_taps,    // [rows, 32] (NULL if !is_full)
-    const float* yv_taps,    // [rows, 32] (NULL if !is_full)
-    const float* k_conv_w,   // [1024, 4]
-    const float* v_conv_w,   // [1024, 4]
-    const float* q_clip_w,   // [24, 128]
-    const float* r_clip_w,   // [24, 16]
-    float* k_ring,           // [16, 1024]
-    float* v_ring,           // [16, 1024]
-    const int32_t* pos,      // [rows]
-    int32_t rows,
-    int32_t is_full,
-    float qk_clip,
-    float rel_clip,
-    float log_floor,
-    float log_alpha,
-    float eps,
-    // SWA target (used when is_full == 0)
-    uint8_t* swa_k_fp8,      // [swa_cap, 8, 128]
-    uint8_t* swa_v_fp8,      // [swa_cap, 8, 128]
-    int32_t swa_cap,
-    // Paged Full target (used when is_full == 1)
-    uint8_t* fp8_page_pool,  // [num_pages, 8_full_visits, 2_kv, 16_tok, 8_heads, 128]
-    const uint32_t* page_ids,// [max_pages] device ptr
-    int32_t full_visit_idx,  // 0..7
-    // Outputs
-    float* q_out,            // [rows, 24, 128]
-    float* r_out,            // [rows, 24, 16]
-    void* stream
-);
-
-// Independent-sequence batched attention prep + KV store (continuous batching B = 2..16!)
-int32_t barbatos_attn_prep_and_store_batch(
-    const float* yq,
-    const float* yr,
-    const float* yk,
-    const float* yv,
-    const float* yk_taps,
-    const float* yv_taps,
-    const float* k_conv_w,
-    const float* v_conv_w,
-    const float* q_clip_w,
-    const float* r_clip_w,
-    const uint64_t* k_ring_tbl,
-    const uint64_t* v_ring_tbl,
-    const uint64_t* swa_k_tbl,
-    const uint64_t* swa_v_tbl,
-    const int32_t* batch_slots,
-    int32_t batch_page_stride,
-    const int32_t* pos,
-    int32_t rows,
-    int32_t is_full,
-    float qk_clip,
-    float rel_clip,
-    float log_floor,
-    float log_alpha,
-    float eps,
-    int32_t swa_cap,
-    uint8_t* fp8_page_pool,
-    const uint32_t* batch_page_ids,
-    int32_t full_visit_idx,
-    float* q_out,
-    float* r_out,
-    void* stream
-);
-
-// Post-sublayer 4-tap short conv + ring update + optional residual add:
-// out = (conv(x, taps, ring) + x) * rsqrt(5) + (add_resid ? resid : 0)
-int32_t barbatos_post_conv_resid(
-    const float* x,          // [rows, dim]
-    const float* taps,       // [dim, 4]
-    float* ring,             // [16, dim]
-    const float* resid,      // [rows, dim] or NULL
-    const int32_t* pos,      // [rows]
-    float* out,              // [rows, dim]
-    int32_t rows,
-    int32_t dim,
-    void* stream
-);
-
-int32_t barbatos_post_conv_resid_batch(
-    const float* x,
-    const float* taps,
-    const uint64_t* ring_tbl,
-    const int32_t* batch_slots,
-    const float* resid,
-    const int32_t* pos,
-    float* out,
-    int32_t rows,
-    int32_t dim,
-    void* stream
-);
-
-// Multi-row super-kernel fusing attnres_mix + rmsnorm + in-register Q8_1 quantization (for !has_msgs attention inputs!)
-int32_t barbatos_attnres_rmsnorm_q8_1row(
-    const float* const* state_ptrs_host,
-    int32_t n_states,
-    const float* queries,
-    int32_t n_queries,
-    const float* w0,
-    const float* w1,
-    const float* w2,
-    void* q8_1_out_base,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-);
-
-// Multi-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch!
-int32_t barbatos_loop_pre_ctrl_1row(
-    const float* bank0,
-    const float* bank1,
-    const float* msg_query,
-    const float* const* state_ptrs_host,
-    int32_t n_states,
-    const float* attn_res_query,
-    int32_t n_in,
-    float* msgs_out,
-    float* mix_out,
-    float* pair_out_3x,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-);
-
-// Multi-row super-kernel fusing post_conv_resid + ring_update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
-int32_t barbatos_post_conv_attnres_rmsnorm_1row(
-    const float* x,
-    const float* taps,
-    float* ring,
-    const float* resid_add,
-    const int32_t* pos,
-    float* resid_out,
-    const float* const* prior_block_ptrs_host,
-    int32_t n_prior_blocks,
-    const float* res_query,
-    const float* norm_w,
-    const float* msg3_for_pair, // optional: if non-NULL (looped FFN), fuses ctrl_pair_norm(mix, msg3) -> pair_out!
-    float* pair_out,
-    float* final_out,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-);
-
-int32_t barbatos_post_conv_attnres_rmsnorm_batch(
-    const float* x,
-    const float* taps,
-    const uint64_t* ring_tbl,
-    const int32_t* batch_slots,
-    const float* resid_add,
-    const int32_t* pos,
-    float* resid_out,
-    const float* const* prior_block_ptrs_host,
-    int32_t n_prior_blocks,
-    const float* res_query,
-    const float* norm_w,
-    const float* msg3_for_pair,
-    float* pair_out,
-    float* final_out,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-);
-
-// Logit softcapping: out[i] = cap * tanh(x[i] / cap)
-int32_t barbatos_logit_softcap_f32(float* logits, int32_t n, float cap, void* stream);
-
-// ---- Attention & Cross-Loop ResidualQuant Kernels (attention.cu) ----
-
-// SWA ring attention + fused sigmoid(gate) -> out[rows, 3072] (and optional fused Q8_1 output!)
-int32_t barbatos_swa_attn_f32(
-    const float* q,          // [rows, 24, 128]
-    const float* r,          // [rows, 24, 16]
-    const float* sink,       // [rows, 24]
-    const float* gate,       // [rows, 3072]
-    const float* rel_table,  // [1024, 16] transposed
-    const uint8_t* k_ring_fp8, // [swa_cap, 8, 128]
-    const uint8_t* v_ring_fp8, // [swa_cap, 8, 128]
-    const int32_t* pos,      // [rows]
-    int32_t rows,
-    int32_t swa_cap,
-    int32_t window,
-    float* out,              // [rows, 3072] (may be NULL if out_q8_1 is provided)
-    void* out_q8_1,          // optional [rows, 96] SmemQ8_1 output
-    float* splitk_scratch,   // optional Split-K scratch: up to 1.22 MiB (rows*24*8*132*4 B for rows=2..32; 4*24*130*4 B for rows==1)
-    void* stream
-);
-
-int32_t barbatos_swa_attn_batch_f32(
-    const float* q,
-    const float* r,
-    const float* sink,
-    const float* gate,
-    const float* rel_table,
-    const uint64_t* k_ring_tbl,
-    const uint64_t* v_ring_tbl,
-    const int32_t* batch_slots,
-    const int32_t* pos,
-    int32_t rows,
-    int32_t swa_cap,
-    int32_t window,
-    float* out,
-    void* out_q8_1,
-    float* splitk_scratch,
-    void* stream
-);
-
-// Paged full-attention decode supporting mixed Fp8Exact + LoopResidualInt2 + LoopAnchorShared pages!
-// fp8_page_pool layout: [page_id][8 full visits][2 (K=0,V=1)][16 tokens][8 kv_heads][128] (E4M3, 256 KiB/page)
-// res2_page_pool layout: [res2_page_id][4 looped non-anchor visits][2 (K=0,V=1)][16 tokens][8 kv_heads]
-//   where each 128-dim vector = 32 bytes packed INT2 + 4 bytes FP16(alpha) + FP16(scale) = 36 bytes!
-int32_t barbatos_paged_full_attn_f32(
-    const float* q,                // [rows, 24, 128]
-    const float* r,                // [rows, 24, 16]
-    const float* sink,             // [rows, 24]
-    const float* gate,             // [rows, 3072]
-    const float* rel_table,        // [1024, 16] transposed
-    const uint8_t* fp8_page_pool,
-    const uint8_t* res2_page_pool, // may be NULL if no pages use LoopResidualInt2
-    const uint32_t* page_ids,      // [num_pages] physical page index in fp8_page_pool
-    const uint32_t* res2_page_ids, // [num_pages] physical page index in res2_page_pool (or UINT32_MAX)
-    const uint8_t* page_encodings, // [num_pages] BarbatosKvEncoding
-    const int32_t* pos,            // [rows]
-    int32_t rows,
-    int32_t full_visit_idx,        // 0..7
-    int32_t anchor_visit_idx,      // pass-2 visit idx (5 or 6) or -1
-    int32_t res_slot_idx,          // 0..3 for looped non-anchor visits, or -1
-    float* out,                    // [rows, 3072] (may be NULL if out_q8_1 is provided)
-    void* out_q8_1,                // optional [rows, 96] SmemQ8_1 output
-    float* splitk_scratch,         // optional Split-K scratch: up to 1.22 MiB (rows*24*8*132*4 B for rows=2..32; 4*24*130*4 B for rows==1)
-    void* stream
-);
-
-int32_t barbatos_paged_full_attn_batch_f32(
-    const float* q,
-    const float* r,
-    const float* sink,
-    const float* gate,
-    const float* rel_table,
-    const uint8_t* fp8_page_pool,
-    const uint8_t* res2_page_pool,
-    const uint32_t* batch_page_ids,
-    const uint32_t* batch_res2_page_ids,
-    const uint8_t* batch_page_encodings,
-    int32_t batch_page_stride,
-    const int32_t* pos,
-    int32_t rows,
-    int32_t full_visit_idx,
-    int32_t anchor_visit_idx,
-    int32_t res_slot_idx,
-    float* out,
-    void* out_q8_1,
-    float* splitk_scratch,
-    void* stream
-);
-
-// Cross-loop ResidualQuant compactor:
-// Compresses a single 16-token page's 4 non-anchor looped visits (full visits 1,2,3,4 -> L11p0, L17p0, L11p1, L17p1)
-// relative to their Pass-2 FP8 anchors (full visits 5,6 -> L11p2, L17p2) using Walsh-Hadamard rotation + LS scale + INT2.
-int32_t barbatos_residual_compact_page(
-    const uint8_t* fp8_page_pool,
-    uint32_t src_fp8_page_id,
-    uint8_t* res2_page_pool,
-    uint32_t dst_res2_page_id,
     void* stream
 );
 
@@ -766,152 +441,6 @@ int32_t barbatos_moe_router_top8_forward_overlay_f32(
 
 // ---- DFlash2 Block-8 Speculative Drafter Kernels (dflash2.cu) ----
 
-int32_t barbatos_dflash2_make_mask(
-    const uint16_t* emb_bf16,
-    int32_t mask_id,
-    const float* embed_norm,
-    float eps,
-    float* mask_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_gather_q8_soa_rows(
-    const uint16_t* src_bf16,
-    const int32_t* ids,
-    void* dst_q8_soa,
-    int32_t n_short,
-    int32_t dim,
-    void* stream
-);
-
-int32_t barbatos_dflash2_pack_taps_q8_1(
-    const float* tap,
-    int32_t tap_stride_rows,
-    int32_t row0,
-    int32_t rows,
-    void* out_q8_1,
-    void* stream
-);
-
-int32_t barbatos_dflash2_kv_commit(
-    const float* kb,
-    const float* vb,
-    const float* k_norm,
-    float eps,
-    float rope_base,
-    const int32_t* pos_dev,
-    int32_t rows,
-    uint16_t* k_ring,
-    uint16_t* v_ring,
-    int32_t cap,
-    void* stream
-);
-
-int32_t barbatos_dflash2_block_inputs_norm_q8(
-    const uint16_t* emb_bf16,
-    const int32_t* meta_dev,
-    const float* embed_norm,
-    float target_eps,
-    const float* mask_vec,
-    const float* l0_attn_norm,
-    float df2_eps,
-    int32_t batch,
-    float* x_out,
-    float* xn_out,
-    void* act_q8_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_conv2_pre_q8(
-    const float* z,
-    const float* dyn,
-    const float* base,
-    int32_t batch,
-    void* act_q8_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_conv2_post_add_norm_q8(
-    const float* z,
-    const float* dyn,
-    const float* base,
-    float* x,
-    const float* norm_w,
-    float eps,
-    int32_t batch,
-    float* xn_out,
-    void* act_q8_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_block_qk_prep(
-    const float* q,
-    const float* kb,
-    const float* vb,
-    const float* q_norm,
-    const float* k_norm,
-    float eps,
-    float rope_base,
-    const int32_t* meta_dev,
-    int32_t batch,
-    float* q_rot_out,
-    const uint64_t* k_rings_dev,
-    const uint64_t* v_rings_dev,
-    int32_t cap,
-    void* stream
-);
-
-int32_t barbatos_dflash2_block_attn_q8(
-    const float* q_rot,
-    const uint64_t* k_rings_dev,
-    const uint64_t* v_rings_dev,
-    const int32_t* meta_dev,
-    int32_t batch,
-    int32_t cap,
-    int32_t window,
-    void* out_q8,
-    void* stream
-);
-
-int32_t barbatos_dflash2_norm_draft_rows(
-    const float* x,
-    const float* norm_w,
-    float eps,
-    int32_t batch,
-    int32_t n_drafts,
-    float* hd_out,
-    void* hd_q8_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_top16(
-    const float* logits,
-    int32_t n_drafts,
-    int32_t n_vocab,
-    int32_t n_cols,
-    const int32_t* col_map,
-    float cap,
-    void* scratch,
-    int32_t* cand_out,
-    float* tail_lse_out,
-    void* stream
-);
-
-int32_t barbatos_dflash2_select(
-    const int32_t* meta_dev,
-    const int32_t* cand,
-    const float* tail_lse,
-    const float* g,
-    const uint16_t* pred,
-    const uint16_t* succ,
-    int32_t batch,
-    int32_t n_drafts,
-    float cap,
-    int32_t* ids_out,
-    float* conf_out,
-    void* stream
-);
-
 // ---- Qwen4-35B-A3B & Dual-Motor Kernels (qwen4_hc.cu, qwen4_gdn.cu, qwen4_qsa.cu, qwen4_ple.cu, dual_ops.cu) ----
 
 int32_t barbatos_embed_bf16_f32(
@@ -944,18 +473,6 @@ int32_t barbatos_topk_logits_f32(
     void* stream
 );
 
-int32_t barbatos_platos_key_inject_f32(
-    float* h_inout,
-    const float* peer_proj,
-    const float* gate_logit,
-    int32_t rows,
-    int32_t dim,
-    float g_max,
-    float bias_g,
-    float lambda_div,
-    void* stream
-);
-
 int32_t barbatos_qwen4_hc_expand_f32(
     const float* x,
     float* h_out,
@@ -978,6 +495,17 @@ int32_t barbatos_qwen4_hc_group_rmsnorm_f32(
 
 int32_t barbatos_qwen4_hc_silu_div_f32(
     float* z,
+    int32_t rows,
+    int32_t lowrank,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t barbatos_qwen4_hc_silu_div_q8_f32(
+    const float* z_in,
+    void* z_q8_out,
+    const float* inj_partials,
+    float* inj_out,
     int32_t rows,
     int32_t lowrank,
     int32_t hc_count,
@@ -2090,6 +1618,20 @@ int32_t barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_hc_group_rmsnorm_q8_inj_multi_f32(
+    const float* h,
+    const float* w,
+    float* out_f32,
+    void* out_q8,
+    const uint16_t* inject_bf16,
+    float* inj_partials,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float eps,
+    void* stream
+);
+
 int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
     float* h_inout,
     const float* branch_out,
@@ -2097,6 +1639,22 @@ int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
     const float* next_norm_w,
     float* out_f32,
     void* out_q8,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_inj_multi_f32(
+    float* h_inout,
+    const float* branch_out,
+    const float* inj_logits,
+    const float* next_norm_w,
+    float* out_f32,
+    void* out_q8,
+    const uint16_t* next_inject_bf16,
+    float* inj_partials,
     int32_t rows,
     int32_t h_dim,
     int32_t hc_count,
@@ -2449,6 +2007,18 @@ int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     const void* z_q8_1,
     const float* h_norm,
     float* mixed_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t lowrank,
+    void* stream
+);
+
+int32_t barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+    const void* up_q8_soa,
+    const void* z_q8_1,
+    const float* h_norm,
+    float* mixed_out,
+    void* q8_out,
     int32_t rows,
     int32_t h_dim,
     int32_t lowrank,
@@ -4066,6 +3636,19 @@ int32_t barbatos_spec_tree_accept_greedy_i32(
     int32_t* accepted_nodes_out,
     int32_t* accepted_tokens_out,
     int32_t* keep_len_out,
+    void* stream
+);
+
+
+int32_t barbatos_platos_key_inject_f32(
+    float* h_inout,
+    const float* peer_proj,
+    const float* gate_logit,
+    int32_t rows,
+    int32_t dim,
+    float g_max,
+    float bias_g,
+    float lambda_div,
     void* stream
 );
 

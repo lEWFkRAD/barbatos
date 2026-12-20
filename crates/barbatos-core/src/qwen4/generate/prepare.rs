@@ -258,16 +258,28 @@ impl Qwen4PeerRuntime {
                 }
             }
             use sha2::{Digest, Sha256};
+            const LOW_DETAIL_MAX_PIXELS: i64 = 512 * 512;
             for msg in eff_msgs.iter_mut() {
                 for img in msg.images.iter_mut() {
+                    let mut img_pre = pre;
+                    if img.detail.as_deref() == Some("low") {
+                        img_pre.max_pixels = img_pre
+                            .max_pixels
+                            .min(LOW_DETAIL_MAX_PIXELS)
+                            .max(img_pre.min_pixels);
+                    }
                     let digest: [u8; 32] = Sha256::digest(&img.data).into();
-                    let cache_key = (digest, pre.max_pixels);
+                    let cache_key = (digest, img_pre.max_pixels);
                     let hit = self.vision_cache.lock().get(cache_key);
                     if let Some((tok_cnt, cached_emb)) = hit {
                         img.token_count = tok_cnt;
                         vision_work.push(VisionWorkItem::Cached(cached_emb));
                     } else {
-                        let pimg = pre.preprocess_image_bytes(&img.data)?;
+                        let pimg = if let Some(ref decoded) = img.decoded_rgb {
+                            img_pre.preprocess_rgb8(&decoded.2, decoded.0, decoded.1)?
+                        } else {
+                            img_pre.preprocess_image_bytes(&img.data)?
+                        };
                         let tok_cnt = pimg.num_image_tokens(vcfg.spatial_merge);
                         img.token_count = tok_cnt;
                         needs_gpu_vision = true;
