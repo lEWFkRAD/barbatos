@@ -389,142 +389,157 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
         let mut qsa_idx_k_blk = Vec::with_capacity(n_full);
         let mut shared_vmm_chunks_total = 0usize;
 
-        for i in 0..n_full {
-            let Some((k_chunks, k_shared_bytes)) =
-                slot.qsa_k[i].export_vmm_chunks_ro(kv_copy_bytes)?
-            else {
-                return Ok(None);
-            };
-            let k_tail = kv_copy_bytes.saturating_sub(k_shared_bytes);
-            debug_assert_eq!(k_tail, kv_tail_bytes);
-            if k_tail > 0 && !slot.qsa_k[i].is_range_mapped(k_shared_bytes, k_tail) {
-                return Ok(None);
-            }
-            copy_tail(
-                &mut tail_slab,
-                k_tail_offs[i],
-                slot.qsa_k[i].as_ptr(),
-                k_shared_bytes,
-                k_tail,
-            )?;
-            shared_vmm_chunks_total += k_chunks.len();
-            qsa_k.push(PooledKvSlice {
-                shared_chunks: k_chunks,
-                tail_dst_off: k_shared_bytes,
-                tail_slab_off: k_tail_offs[i],
-                tail_bytes: k_tail,
-            });
-
-            let Some((v_chunks, v_shared_bytes)) =
-                slot.qsa_v[i].export_vmm_chunks_ro(kv_copy_bytes)?
-            else {
-                return Ok(None);
-            };
-            let v_tail = kv_copy_bytes.saturating_sub(v_shared_bytes);
-            debug_assert_eq!(v_tail, kv_tail_bytes);
-            if v_tail > 0 && !slot.qsa_v[i].is_range_mapped(v_shared_bytes, v_tail) {
-                return Ok(None);
-            }
-            copy_tail(
-                &mut tail_slab,
-                v_tail_offs[i],
-                slot.qsa_v[i].as_ptr(),
-                v_shared_bytes,
-                v_tail,
-            )?;
-            shared_vmm_chunks_total += v_chunks.len();
-            qsa_v.push(PooledKvSlice {
-                shared_chunks: v_chunks,
-                tail_dst_off: v_shared_bytes,
-                tail_slab_off: v_tail_offs[i],
-                tail_bytes: v_tail,
-            });
-
-            if has_scl {
-                let Some((ks_chunks, ks_shared_bytes)) =
-                    slot.qsa_k_scl[i].export_vmm_chunks_ro(scl_copy_bytes)?
+        let capture_layers_res: Result<bool> = (|| {
+            for i in 0..n_full {
+                let Some((k_chunks, k_shared_bytes)) =
+                    slot.qsa_k[i].export_vmm_chunks_ro(kv_copy_bytes)?
                 else {
-                    return Ok(None);
+                    return Ok(false);
                 };
-                let ks_tail = scl_copy_bytes.saturating_sub(ks_shared_bytes);
-                debug_assert_eq!(ks_tail, scl_tail_bytes);
-                if ks_tail > 0 && !slot.qsa_k_scl[i].is_range_mapped(ks_shared_bytes, ks_tail) {
-                    return Ok(None);
+                let k_tail = kv_copy_bytes.saturating_sub(k_shared_bytes);
+                debug_assert_eq!(k_tail, kv_tail_bytes);
+                if k_tail > 0 && !slot.qsa_k[i].is_range_mapped(k_shared_bytes, k_tail) {
+                    return Ok(false);
                 }
                 copy_tail(
                     &mut tail_slab,
-                    ks_tail_offs[i],
-                    slot.qsa_k_scl[i].as_ptr(),
-                    ks_shared_bytes,
-                    ks_tail,
+                    k_tail_offs[i],
+                    slot.qsa_k[i].as_ptr(),
+                    k_shared_bytes,
+                    k_tail,
                 )?;
-                shared_vmm_chunks_total += ks_chunks.len();
-                qsa_k_scl.push(PooledKvSlice {
-                    shared_chunks: ks_chunks,
-                    tail_dst_off: ks_shared_bytes,
-                    tail_slab_off: ks_tail_offs[i],
-                    tail_bytes: ks_tail,
+                shared_vmm_chunks_total += k_chunks.len();
+                qsa_k.push(PooledKvSlice {
+                    shared_chunks: k_chunks,
+                    tail_dst_off: k_shared_bytes,
+                    tail_slab_off: k_tail_offs[i],
+                    tail_bytes: k_tail,
                 });
 
-                let Some((vs_chunks, vs_shared_bytes)) =
-                    slot.qsa_v_scl[i].export_vmm_chunks_ro(scl_copy_bytes)?
+                let Some((v_chunks, v_shared_bytes)) =
+                    slot.qsa_v[i].export_vmm_chunks_ro(kv_copy_bytes)?
                 else {
-                    return Ok(None);
+                    return Ok(false);
                 };
-                let vs_tail = scl_copy_bytes.saturating_sub(vs_shared_bytes);
-                debug_assert_eq!(vs_tail, scl_tail_bytes);
-                if vs_tail > 0 && !slot.qsa_v_scl[i].is_range_mapped(vs_shared_bytes, vs_tail) {
-                    return Ok(None);
+                let v_tail = kv_copy_bytes.saturating_sub(v_shared_bytes);
+                debug_assert_eq!(v_tail, kv_tail_bytes);
+                if v_tail > 0 && !slot.qsa_v[i].is_range_mapped(v_shared_bytes, v_tail) {
+                    return Ok(false);
                 }
                 copy_tail(
                     &mut tail_slab,
-                    vs_tail_offs[i],
-                    slot.qsa_v_scl[i].as_ptr(),
-                    vs_shared_bytes,
-                    vs_tail,
+                    v_tail_offs[i],
+                    slot.qsa_v[i].as_ptr(),
+                    v_shared_bytes,
+                    v_tail,
                 )?;
-                shared_vmm_chunks_total += vs_chunks.len();
-                qsa_v_scl.push(PooledKvSlice {
-                    shared_chunks: vs_chunks,
-                    tail_dst_off: vs_shared_bytes,
-                    tail_slab_off: vs_tail_offs[i],
-                    tail_bytes: vs_tail,
+                shared_vmm_chunks_total += v_chunks.len();
+                qsa_v.push(PooledKvSlice {
+                    shared_chunks: v_chunks,
+                    tail_dst_off: v_shared_bytes,
+                    tail_slab_off: v_tail_offs[i],
+                    tail_bytes: v_tail,
                 });
-            }
 
-            let Some((ib_chunks, ib_shared_bytes)) =
-                slot.qsa_idx_k_blk[i].export_vmm_chunks_ro(idx_blk_copy_bytes)?
-            else {
-                return Ok(None);
-            };
-            let ib_tail = idx_blk_copy_bytes.saturating_sub(ib_shared_bytes);
-            debug_assert_eq!(ib_tail, idx_blk_tail_bytes);
-            if ib_tail > 0 && !slot.qsa_idx_k_blk[i].is_range_mapped(ib_shared_bytes, ib_tail) {
-                return Ok(None);
-            }
-            copy_tail(
-                &mut tail_slab,
-                ib_tail_offs[i],
-                slot.qsa_idx_k_blk[i].as_ptr(),
-                ib_shared_bytes,
-                ib_tail,
-            )?;
-            shared_vmm_chunks_total += ib_chunks.len();
-            qsa_idx_k_blk.push(PooledKvSlice {
-                shared_chunks: ib_chunks,
-                tail_dst_off: ib_shared_bytes,
-                tail_slab_off: ib_tail_offs[i],
-                tail_bytes: ib_tail,
-            });
+                if has_scl {
+                    let Some((ks_chunks, ks_shared_bytes)) =
+                        slot.qsa_k_scl[i].export_vmm_chunks_ro(scl_copy_bytes)?
+                    else {
+                        return Ok(false);
+                    };
+                    let ks_tail = scl_copy_bytes.saturating_sub(ks_shared_bytes);
+                    debug_assert_eq!(ks_tail, scl_tail_bytes);
+                    if ks_tail > 0 && !slot.qsa_k_scl[i].is_range_mapped(ks_shared_bytes, ks_tail) {
+                        return Ok(false);
+                    }
+                    copy_tail(
+                        &mut tail_slab,
+                        ks_tail_offs[i],
+                        slot.qsa_k_scl[i].as_ptr(),
+                        ks_shared_bytes,
+                        ks_tail,
+                    )?;
+                    shared_vmm_chunks_total += ks_chunks.len();
+                    qsa_k_scl.push(PooledKvSlice {
+                        shared_chunks: ks_chunks,
+                        tail_dst_off: ks_shared_bytes,
+                        tail_slab_off: ks_tail_offs[i],
+                        tail_bytes: ks_tail,
+                    });
 
-            if idx_raw_bytes > 0 {
+                    let Some((vs_chunks, vs_shared_bytes)) =
+                        slot.qsa_v_scl[i].export_vmm_chunks_ro(scl_copy_bytes)?
+                    else {
+                        return Ok(false);
+                    };
+                    let vs_tail = scl_copy_bytes.saturating_sub(vs_shared_bytes);
+                    debug_assert_eq!(vs_tail, scl_tail_bytes);
+                    if vs_tail > 0 && !slot.qsa_v_scl[i].is_range_mapped(vs_shared_bytes, vs_tail) {
+                        return Ok(false);
+                    }
+                    copy_tail(
+                        &mut tail_slab,
+                        vs_tail_offs[i],
+                        slot.qsa_v_scl[i].as_ptr(),
+                        vs_shared_bytes,
+                        vs_tail,
+                    )?;
+                    shared_vmm_chunks_total += vs_chunks.len();
+                    qsa_v_scl.push(PooledKvSlice {
+                        shared_chunks: vs_chunks,
+                        tail_dst_off: vs_shared_bytes,
+                        tail_slab_off: vs_tail_offs[i],
+                        tail_bytes: vs_tail,
+                    });
+                }
+
+                let Some((ib_chunks, ib_shared_bytes)) =
+                    slot.qsa_idx_k_blk[i].export_vmm_chunks_ro(idx_blk_copy_bytes)?
+                else {
+                    return Ok(false);
+                };
+                let ib_tail = idx_blk_copy_bytes.saturating_sub(ib_shared_bytes);
+                debug_assert_eq!(ib_tail, idx_blk_tail_bytes);
+                if ib_tail > 0 && !slot.qsa_idx_k_blk[i].is_range_mapped(ib_shared_bytes, ib_tail) {
+                    return Ok(false);
+                }
                 copy_tail(
                     &mut tail_slab,
-                    ir_offs[i],
-                    slot.qsa_idx_k_raw[i].as_ptr(),
-                    0,
-                    idx_raw_bytes,
+                    ib_tail_offs[i],
+                    slot.qsa_idx_k_blk[i].as_ptr(),
+                    ib_shared_bytes,
+                    ib_tail,
                 )?;
+                shared_vmm_chunks_total += ib_chunks.len();
+                qsa_idx_k_blk.push(PooledKvSlice {
+                    shared_chunks: ib_chunks,
+                    tail_dst_off: ib_shared_bytes,
+                    tail_slab_off: ib_tail_offs[i],
+                    tail_bytes: ib_tail,
+                });
+
+                if idx_raw_bytes > 0 {
+                    copy_tail(
+                        &mut tail_slab,
+                        ir_offs[i],
+                        slot.qsa_idx_k_raw[i].as_ptr(),
+                        0,
+                        idx_raw_bytes,
+                    )?;
+                }
+            }
+            Ok(true)
+        })();
+        match capture_layers_res {
+            Ok(true) => {}
+            Ok(false) => {
+                // Drain any async D2D tail copies before dropping `tail_slab`.
+                let _ = stream.sync();
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = stream.sync();
+                return Err(e);
             }
         }
 

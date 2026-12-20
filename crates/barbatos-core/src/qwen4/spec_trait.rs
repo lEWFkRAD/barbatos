@@ -1,7 +1,7 @@
 //! Speculative decoding seam: `SpecMethod`, `SpecTapRequest`, and the `Qwen4Drafter` trait.
 //!
 //! Isolates target forward-pass tap capture and speculative draft/commit/rollback lifecycles
-//! behind a narrow trait so DFlash2, Prompt-Lookup, and MTP (`feat/spec-selector-mtp`) share
+//! behind a narrow trait so DFlash2 and Prompt-Lookup share
 //! one clean contract without editing `forward.rs` or `slot.rs` internals.
 
 use std::fmt;
@@ -212,7 +212,7 @@ impl<'a> Qwen4DraftBackend<'a> {
     }
 }
 
-/// Uniform speculative drafter interface implemented by `Qwen4Dflash2Runtime` and future MTP drafters.
+/// Uniform speculative drafter interface implemented by `Qwen4Dflash2Runtime`.
 pub trait Qwen4Drafter: Send {
     fn kind(&self) -> SpecMethod;
     fn uid(&self) -> u64;

@@ -50,13 +50,13 @@ pub(super) fn max_batch_graph_cache() -> usize {
 /// Lookups are O(1) hash hits that bump a monotonic tick; eviction selects the exact
 /// least-recently-used key so hot steady-state widths stay resident while rare tail widths
 /// age out cleanly without dummy-slot padding or unbounded CUDA Graph VRAM growth.
-pub(super) struct LruGraphCache<K, V> {
+pub(crate) struct LruGraphCache<K, V> {
     entries: std::collections::HashMap<K, (V, u64)>,
     tick: u64,
 }
 
 impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: std::collections::HashMap::new(),
             tick: 0,
@@ -64,12 +64,12 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
     }
 
     #[inline]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.tick = 0;
     }
@@ -82,7 +82,7 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
 
     /// Look up `key` and promote it to most-recently-used on hit.
     #[inline]
-    pub(super) fn get_touch(&mut self, key: &K) -> Option<&V> {
+    pub(crate) fn get_touch(&mut self, key: &K) -> Option<&V> {
         let now = self.tick.saturating_add(1);
         if let Some((val, last_used)) = self.entries.get_mut(key) {
             self.tick = now;
@@ -95,7 +95,22 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
 
     /// Evict strictly least-recently-used entries until `len() < max_entries`
     /// (or empty if `max_entries == 0`). Returns the number of evicted entries.
-    pub(super) fn evict_lru_for_insert(&mut self, key: &K, max_entries: usize) -> usize {
+    pub(crate) fn evict_lru_for_insert(&mut self, key: &K, max_entries: usize) -> usize {
+        self.evict_lru_prefer_pred(key, max_entries, |_| false)
+    }
+
+    /// Evict entries until `len() < max_entries`, preferring the least-recently-used key matching
+    /// `prefer_evict` (e.g. rare tail shapes) and falling back to the globally least-recently-used
+    /// key so hot steady-state graphs stay resident deterministically.
+    pub(crate) fn evict_lru_prefer_pred<F>(
+        &mut self,
+        key: &K,
+        max_entries: usize,
+        prefer_evict: F,
+    ) -> usize
+    where
+        F: Fn(&K) -> bool,
+    {
         if max_entries == 0 {
             let n = self.entries.len();
             self.entries.clear();
@@ -109,7 +124,13 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
             let victim = self
                 .entries
                 .iter()
+                .filter(|(k, _)| prefer_evict(k))
                 .min_by_key(|(_, (_, last_used))| *last_used)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, (_, last_used))| *last_used)
+                })
                 .map(|(k, _)| *k);
             match victim {
                 Some(k) => {
@@ -125,7 +146,7 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
     /// Insert `key` as most-recently-used (caller should run `evict_lru_for_insert` first
     /// if bounding capacity, or call `insert_bounded`).
     #[inline]
-    pub(super) fn insert_mru(&mut self, key: K, val: V, max_entries: usize) {
+    pub(crate) fn insert_mru(&mut self, key: K, val: V, max_entries: usize) {
         if max_entries == 0 {
             return;
         }
@@ -140,8 +161,8 @@ impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
         evicted
     }
 
-    #[cfg(test)]
-    pub(super) fn contains_key(&self, key: &K) -> bool {
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }
 }
@@ -1430,10 +1451,15 @@ impl Qwen4Executor {
         if !qwen4_graphs_enabled() || slots.len() < 2 {
             return 0;
         }
-        let max_b = slots
+        let max_spec_b = slots
             .len()
             .min(self.df2_max_batch)
             .min(super::qwen4_batch_spec_max_b());
+        let max_decode_b = slots
+            .len()
+            .min(super::qwen4_max_batch_decode())
+            .min(max_batch_graph_cache());
+        let max_b = max_spec_b.max(max_decode_b);
         let t0 = std::time::Instant::now();
         let before = self.batch_graph_captures;
         let min_free = graph_capture_min_free_bytes();
@@ -1442,19 +1468,19 @@ impl Qwen4Executor {
         // and DFlash2 batched verify graphs (if attached) have valid pos>=4 and tap rings.
         let seed_tokens = [1u32, 2, 3, 4];
         let want_taps = self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
-        for s in slots.iter_mut().take(max_b) {
+        for (idx, s) in slots.iter_mut().take(max_b).enumerate() {
             let _ = s.reset(&self.stream);
             if self
-                .forward_chunk_with_taps(s, &seed_tokens, false, want_taps)
+                .forward_chunk_with_taps(s, &seed_tokens, false, want_taps && idx < max_spec_b)
                 .is_err()
             {
                 break;
             }
         }
 
-        // 1. Pre-warm 1-tok slot-agnostic continuous-batching graphs for B = 2..=max_b
+        // 1. Pre-warm 1-tok slot-agnostic continuous-batching graphs for B = 2..=max_decode_b
         //    (these serve BOTH greedy and sampled modes via dynamic `sample_params_dev`).
-        for b in 2..=max_b {
+        for b in 2..=max_decode_b {
             if !has_free_vram_bytes(min_free) {
                 break;
             }
@@ -1463,12 +1489,12 @@ impl Qwen4Executor {
             let _ = self.forward_batch_1tok_sampled(&mut slots[..b], &toks, &samplings);
         }
 
-        // 2. If DFlash2 is attached, pre-warm batched verify graphs for B = 2..=max_b
+        // 2. If DFlash2 is attached, pre-warm batched verify graphs for B = 2..=max_spec_b
         //    Only capture K values that fit this width, largest first.
         if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             let hist_dummy = [1u32, 2, 3, 4];
-            for b in 2..=max_b {
-                let limit = super::batch_draft_limit(b, max_b);
+            for b in 2..=max_spec_b {
+                let limit = super::batch_draft_limit(b, max_spec_b);
                 if limit == 0 {
                     continue;
                 }

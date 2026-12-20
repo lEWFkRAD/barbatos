@@ -5083,39 +5083,7 @@ int32_t barbatos_moe_forward_nvfp4_1row_prezeroed(
         n_embd, n_ff, k);
 }
 
-extern "C" int32_t barbatos_moe_prefill_fp4_enabled(void);
-extern "C" int32_t barbatos_moe_prefill_fp4_decode_enabled(void);
-extern "C" int32_t barbatos_moe_prefill_mxf4_f32(
-    const float* x_f32,
-    const int32_t* expert_ids,
-    const float* expert_weights,
-    const uint64_t* expert_ptrs,
-    float* scratch_h_f32,
-    float* out_f32,
-    void* scratch_aux,
-    size_t scratch_bytes,
-    int32_t rows,
-    int32_t n_embd,
-    int32_t n_ff,
-    int32_t k,
-    float gate_softcap,
-    float up_softcap,
-    void* stream
-);
-extern "C" int32_t barbatos_moe_prefill_mxf4_prepped_f32(
-    const float* expert_weights,
-    const uint64_t* expert_ptrs,
-    float* out_f32,
-    void* scratch_aux,
-    size_t scratch_bytes,
-    int32_t rows,
-    int32_t n_embd,
-    int32_t n_ff,
-    int32_t k,
-    float gate_softcap,
-    float up_softcap,
-    void* stream
-);
+#include "moe_mxf4_internal.cuh"
 
 int32_t barbatos_moe_forward_overlay(
     const float* x_f32,
@@ -5587,8 +5555,9 @@ int32_t barbatos_moe_router_top8_forward_overlay_f32(
             act_f16, out_ids, out_weights, expert_ptrs, out_f32, 1, zero);
     }
 
-    if (barbatos_moe_prefill_fp4_decode_enabled()) {
-        // Opt-in MXF4 decode path: 1-launch fused router+top8+mxf4_prep + 2-launch fused-epilogue OMMA!
+    if (rows >= 4 && barbatos_moe_prefill_fp4_decode_enabled()) {
+        // Opt-in MXF4 decode path (rows 4..=64; rows 2..3 stay on lean_small vec which is 1.3x faster):
+        // 1-launch fused router+top8+mxf4_prep + 2-launch fused-epilogue OMMA!
         const int32_t rc = barbatos_moe_router_top8_prep_nvfp4_f32(
             w_router_bf16, x_f32, router_logits_scratch, out_ids, out_weights,
             out_f32, scratch_aux, rows, n_embd, n_expert, k, 2, stream);

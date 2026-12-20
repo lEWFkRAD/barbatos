@@ -499,10 +499,70 @@ fn is_simple_int_literal(expr: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn byte_in_python_string_mask(src: &str) -> Vec<bool> {
+    let mut mask = vec![false; src.len()];
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut triple = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            mask[i] = true;
+            if b == b'\\' && i + 1 < bytes.len() {
+                mask[i + 1] = true;
+                i += 2;
+                continue;
+            }
+            if triple {
+                if b == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+                    mask[i + 1] = true;
+                    mask[i + 2] = true;
+                    i += 3;
+                    quote = None;
+                    triple = false;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            mask[i] = true;
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                mask[i + 1] = true;
+                mask[i + 2] = true;
+                quote = Some(b);
+                triple = true;
+                i += 3;
+            } else {
+                quote = Some(b);
+                triple = false;
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    mask
+}
+
 fn check_readonly_open_calls(src: &str) -> std::result::Result<(), String> {
     let open_re = &python_guard_regexes().open_re;
     let bytes = src.as_bytes();
+    let in_string = byte_in_python_string_mask(src);
     for m in open_re.find_iter(src) {
+        // Ignore `open(` occurrences inside string literals / docstrings.
+        if in_string.get(m.start()).copied().unwrap_or(false)
+            || in_string
+                .get(m.end().saturating_sub(1))
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let open_paren = m.end() - 1;
         // Extract balanced argument list inside `open(...)`
         let Some(args_slice) = extract_balanced_parens(src, open_paren) else {
@@ -597,76 +657,106 @@ fn check_readonly_open_calls(src: &str) -> std::result::Result<(), String> {
 }
 
 fn extract_balanced_parens(s: &str, open_idx: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
     let mut depth = 0usize;
-    let mut in_squote = false;
-    let mut in_dquote = false;
-    let mut escaped = false;
-    for (offset, ch) in s[open_idx..].char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_squote || in_dquote) {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_dquote {
-            in_squote = !in_squote;
-            continue;
-        }
-        if ch == '"' && !in_squote {
-            in_dquote = !in_dquote;
-            continue;
-        }
-        if !in_squote && !in_dquote {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&s[open_idx + 1..open_idx + offset]);
+    let mut quote: Option<u8> = None;
+    let mut triple = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if b == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    quote = None;
+                    triple = false;
+                    continue;
                 }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                quote = Some(b);
+                triple = true;
+                i += 3;
+            } else {
+                quote = Some(b);
+                triple = false;
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[open_idx + 1..i]);
             }
         }
+        i += 1;
     }
     None
 }
 
 fn split_top_level_args(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
+    let bytes = s.as_bytes();
     let mut depth = 0usize;
-    let mut in_squote = false;
-    let mut in_dquote = false;
-    let mut escaped = false;
+    let mut quote: Option<u8> = None;
+    let mut triple = false;
     let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_squote || in_dquote) {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_dquote {
-            in_squote = !in_squote;
-            continue;
-        }
-        if ch == '"' && !in_squote {
-            in_dquote = !in_dquote;
-            continue;
-        }
-        if !in_squote && !in_dquote {
-            match ch {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    out.push(&s[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
             }
+            if triple {
+                if b == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    quote = None;
+                    triple = false;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
         }
+        if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                quote = Some(b);
+                triple = true;
+                i += 3;
+            } else {
+                quote = Some(b);
+                triple = false;
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
     }
     let tail = &s[start..];
     if !tail.trim().is_empty() {

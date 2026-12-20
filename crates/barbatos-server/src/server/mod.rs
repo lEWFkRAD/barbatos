@@ -10,25 +10,32 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use axum::extract::DefaultBodyLimit;
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::Response;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use barbatos_core::{BarbatosEngine, Qwen4PeerRuntime};
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_tir::TirSecurityGate;
+use futures_util::stream;
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use gpu_temp::GpuTempCache;
 
-use chat::{chat_completions, MAX_CHAT_BODY_BYTES};
+pub(crate) use auth::require_control_auth;
+use chat::chat_completions;
+pub(crate) use chat::MAX_CHAT_BODY_BYTES;
 use overlays::{
     list_overlays, load_overlay, pin_overlay, promote_overlay, rollback_overlay, unload_overlay,
     unpin_overlay,
@@ -38,7 +45,7 @@ use status::{exposed_model_count, health, kv_dump, kv_slots, kv_telemetry, model
 
 pub(super) const HEADER_BASALT_SESSION: &str = "x-basalt-session";
 
-fn configured_cors_layer() -> Option<CorsLayer> {
+pub(crate) fn configured_cors_layer() -> Option<CorsLayer> {
     let raw = std::env::var("BARBATOS_CORS_ORIGINS").ok()?;
     let mut saw_wildcard = false;
     let origins: Vec<HeaderValue> = raw
@@ -233,7 +240,7 @@ pub async fn serve_qwen4_standalone(state: Arc<StandaloneQwen4State>, bind: &str
     Ok(())
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -261,7 +268,7 @@ async fn shutdown_signal() {
     }
 }
 
-pub(super) fn openai_error(
+pub(crate) fn openai_error(
     status: StatusCode,
     err_type: &'static str,
     code: &str,
@@ -277,6 +284,78 @@ pub(super) fn openai_error(
             }
         })),
     )
+}
+
+/// Current Unix timestamp in seconds (shared by all model servers).
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Build one OpenAI-compatible `chat.completion.chunk` JSON frame.
+pub(crate) fn sse_chunk_json(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    delta: Value,
+    finish_reason: Option<&str>,
+) -> String {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }]
+    })
+    .to_string()
+}
+
+/// Build an OpenAI-compatible usage-only SSE chunk (`choices: []`).
+pub(crate) fn sse_usage_chunk_json(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    usage: Value,
+) -> String {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": usage,
+    })
+    .to_string()
+}
+
+/// Wrap a channel of pre-framed SSE data payloads in an axum `Sse` response.
+pub(crate) fn sse_stream_response(rx: mpsc::UnboundedReceiver<String>) -> Response {
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|payload| (Ok::<Event, Infallible>(Event::default().data(payload)), rx))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+/// Minimal shared health payload for architecture-specific servers.
+pub(crate) fn health_ok_json(ok: bool, arch: &str, model: &str, extra: Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".to_string(), json!(ok));
+    obj.insert("arch".to_string(), json!(arch));
+    obj.insert("model".to_string(), json!(model));
+    if let Value::Object(extra) = extra {
+        obj.extend(extra);
+    }
+    Value::Object(obj)
 }
 
 pub(super) fn extract_basalt_session(headers: &HeaderMap) -> Option<String> {

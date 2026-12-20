@@ -41,6 +41,17 @@ jobs:
       - name: Cargo test (CPU-safe crates)
         run: cargo test --locked -p barbatos-loader -p barbatos-tir
 
+      - name: Cargo check full workspace (cpu-stub)
+        run: cargo check --locked --workspace --lib --bins --features barbatos-cuda-sys/cpu-stub
+
+      - name: Cargo clippy full workspace (cpu-stub)
+        run: cargo clippy --locked --workspace --lib --bins --features barbatos-cuda-sys/cpu-stub -- -D warnings
+
+      - name: Cargo test CPU suites across kv, rsi, and server (cpu-stub)
+        run: |
+          cargo test --locked -p barbatos-kv -p barbatos-rsi --lib --features barbatos-cuda-sys/cpu-stub
+          cargo test --locked -p barbatos-server --bins --features barbatos-cuda-sys/cpu-stub
+
   python-and-shell:
     name: Python tests & deploy script checks
     runs-on: ubuntu-latest
@@ -54,6 +65,9 @@ jobs:
 
       - name: Run MOD-19 installer unit tests
         run: python3 -m unittest tests/test_mod19_installer.py -v
+
+      - name: Verify Metal FFI link parity
+        run: python3 scripts/check_metal_ffi_parity.py
 
       - name: Validate deploy shell scripts
         run: bash -n deploy/barbatos-start.sh deploy/verify-live.sh

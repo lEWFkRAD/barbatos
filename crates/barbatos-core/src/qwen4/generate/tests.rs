@@ -320,6 +320,27 @@ mod piggyback_tile_tests {
         assert_eq!(clip_take_before_df2_tail(508, 508, 952, true, false), 508);
         assert_eq!(clip_take_before_df2_tail(508, 508, 952, false, true), 508);
     }
+
+    #[test]
+    fn stop_filter_never_leaks_stop_sequence_across_split_tokens() {
+        use super::super::decode::push_content_with_stop_filter;
+        let stops = vec!["END_HERE".to_string(), "###".to_string()];
+        let mut pending = String::new();
+        let mut buf = DeltaBatchBuf::with_capacity(64);
+        let mut emitted = String::new();
+        let chunks = ["Hello ", "wor", "ld END_", "HERE trailing junk"];
+        let mut stopped = false;
+        for c in chunks {
+            if push_content_with_stop_filter(c, &mut pending, &stops, &mut buf) {
+                stopped = true;
+                break;
+            }
+        }
+        buf.flush(&mut |s, _| emitted.push_str(s));
+        assert!(stopped);
+        assert_eq!(emitted, "Hello world ");
+        assert!(pending.is_empty());
+    }
 }
 
 mod async_overlap_tests {

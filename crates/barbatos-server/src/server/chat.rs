@@ -34,7 +34,7 @@ use super::{
 pub(super) const MAX_COMPLETION_TOKENS_LIMIT: usize = 131_072;
 const DEFAULT_MAX_COMPLETION_TOKENS: usize = 16_384;
 /// Maximum JSON request body accepted by `/v1/chat/completions` (32 MiB, for full-size Modesty multimodal photos).
-pub(super) const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn resolve_max_tokens(requested: Option<usize>) -> usize {
     requested
@@ -231,6 +231,10 @@ pub(super) struct ChatCompletionReq {
     #[serde(default)]
     pub(super) tools: Option<Vec<Value>>,
     #[serde(default)]
+    pub(super) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(super) parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub(super) stream: Option<bool>,
     #[serde(default)]
     pub(super) stream_options: Option<StreamOptions>,
@@ -268,6 +272,94 @@ pub(super) struct ChatCompletionReq {
     pub(super) top_logprobs: Option<usize>,
     #[serde(default)]
     pub(super) response_format: Option<Value>,
+}
+
+fn apply_tool_choice(
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    tools: &mut Vec<Value>,
+) -> std::result::Result<Option<String>, (&'static str, String)> {
+    let mut hints: Vec<String> = Vec::new();
+    if let Some(choice) = tool_choice {
+        if let Some(s) = choice.as_str() {
+            match s.trim() {
+                "none" => {
+                    tools.clear();
+                }
+                "auto" => {}
+                "required" => {
+                    if tools.is_empty() {
+                        return Err((
+                            "invalid_tool_choice",
+                            "tool_choice='required' requires a non-empty `tools` array".to_string(),
+                        ));
+                    }
+                    hints.push(
+                        "Tool-calling requirement: you MUST invoke at least one of the provided tools in this turn instead of answering without a tool call.".to_string(),
+                    );
+                }
+                other => {
+                    return Err((
+                        "invalid_tool_choice",
+                        format!("unsupported tool_choice '{other}' (expected 'none', 'auto', 'required', or function selector)"),
+                    ));
+                }
+            }
+        } else if let Some(obj) = choice.as_object() {
+            let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let fn_name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            if ty != "function" || fn_name.is_none() {
+                return Err((
+                    "invalid_tool_choice",
+                    "object tool_choice must have {\"type\":\"function\",\"function\":{\"name\":\"...\"}}"
+                        .to_string(),
+                ));
+            }
+            let target_name = fn_name.unwrap();
+            let matched: Vec<Value> = tools
+                .iter()
+                .filter(|t| {
+                    t.get("function")
+                        .unwrap_or(t)
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(target_name)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                return Err((
+                    "invalid_tool_choice",
+                    format!("tool_choice requested unknown function '{target_name}'"),
+                ));
+            }
+            *tools = matched;
+            hints.push(format!(
+                "Tool-calling requirement: you MUST call the function `{target_name}` in this turn."
+            ));
+        } else {
+            return Err((
+                "invalid_tool_choice",
+                "tool_choice must be a string or function selector object".to_string(),
+            ));
+        }
+    }
+    if parallel_tool_calls == Some(false) && !tools.is_empty() {
+        hints.push(
+            "Call at most ONE tool per turn (parallel_tool_calls=false).".to_string(),
+        );
+    }
+    if hints.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(hints.join("\n")))
+    }
 }
 
 fn parse_response_format(
@@ -499,12 +591,26 @@ pub(super) async fn chat_completions(
     // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
     // shadow  = score the prompt and log the predicted action, behavior unchanged
     // enforce = when the probe says "answer directly", drop tools and thinking for this turn
+    // Gated behind control auth when a security gate is configured (unless explicitly allowed
+    // via BARBATOS_ALLOW_PUBLIC_DECISION_GATE=1) to prevent unauthenticated GPU probe DoS.
     if let Some(mode) = headers
         .get("x-barbatos-decision-gate")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|m| m == "shadow" || m == "enforce")
     {
+        let allow_public_gate =
+            std::env::var("BARBATOS_ALLOW_PUBLIC_DECISION_GATE").as_deref() == Ok("1");
+        if st.backend.security_gate().is_configured() && !tier1_authorized && !allow_public_gate {
+            tracing::warn!(peer = %peer, mode = %mode, "denying unauthenticated x-barbatos-decision-gate");
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "authentication_error",
+                "decision_gate_auth_required",
+                "x-barbatos-decision-gate requires kernel control authentication",
+            )
+            .into_response();
+        }
         match (st.backend.qwen4_peer(), load_probe_weights()) {
             (Some(qp), Some(pw)) => {
                 if let Some((p_direct, enforced)) =
@@ -557,6 +663,20 @@ pub(super) async fn chat_completions(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if overlay_tag.is_some()
+        && st.backend.security_gate().is_configured()
+        && !tier1_authorized
+        && std::env::var("BARBATOS_ALLOW_PUBLIC_OVERLAY").as_deref() != Ok("1")
+    {
+        tracing::warn!(peer = %peer, "denying unauthenticated x-barbatos-overlay");
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "overlay_auth_required",
+            "x-barbatos-overlay requires kernel control authentication",
+        )
+        .into_response();
+    }
 
     let loop_mode = match headers
         .get("x-barbatos-loop-mode")
@@ -634,6 +754,40 @@ pub(super) async fn chat_completions(
     let model_lc = model_id.to_ascii_lowercase();
     let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
     let mut messages = normalize_messages(req.messages);
+    let mut tools = req.tools.unwrap_or_default();
+    let tool_choice_hint = match apply_tool_choice(
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+        &mut tools,
+    ) {
+        Ok(hint) => hint,
+        Err((code, msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
+                .into_response();
+        }
+    };
+    if let Some(hint) = tool_choice_hint {
+        if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
+            let c = sys.content.get_or_insert_with(String::new);
+            if !c.is_empty() && !c.ends_with('\n') {
+                c.push('\n');
+            }
+            c.push_str(&hint);
+        } else {
+            messages.insert(
+                0,
+                barbatos_loader::ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(hint),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
     // Phase 6: image parts route into the vision path only when the
     // selected backend is the Qwen4 runtime AND the loaded pack has a
     // vision tower. Every other backend receives the legacy placeholder
@@ -645,25 +799,57 @@ pub(super) async fn chat_completions(
                 .qwen4_peer()
                 .map(|peer| peer.has_vision_tower())
                 .unwrap_or(false);
-    let mut budget = barbatos_core::qwen4::vision_preprocess::ImageDecodeBudget::default();
-    for image in messages.iter().flat_map(|m| &m.images) {
-        if let Err(e) = budget.decode(&image.data) {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_image",
-                e.to_string(),
-            )
-            .into_response();
-        }
-    }
     if !vision_capable {
         downgrade_vision_messages(&mut messages);
+    } else if messages.iter().any(|m| !m.images.is_empty()) {
+        // Offload CPU image decompression onto a bounded blocking pool so Tokio async
+        // worker threads never stall health checks / SSE flushes, and attach the decoded
+        // RGB8 buffer to each `ChatImage` so `prepare.rs` never decodes the bytes twice.
+        static IMAGE_DECODE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        let permit = IMAGE_DECODE_SEM
+            .get_or_init(|| tokio::sync::Semaphore::new(4))
+            .acquire()
+            .await
+            .expect("image decode semaphore closed");
+        let decode_res = tokio::task::spawn_blocking(move || {
+            let mut budget = barbatos_core::qwen4::vision_preprocess::ImageDecodeBudget::default();
+            for image in messages.iter_mut().flat_map(|m| &mut m.images) {
+                let rgb = budget.decode(&image.data)?;
+                let w = rgb.width() as usize;
+                let h = rgb.height() as usize;
+                image.decoded_rgb = Some(Arc::new((w, h, rgb.into_raw())));
+            }
+            Ok::<_, anyhow::Error>(messages)
+        })
+        .await;
+        drop(permit);
+        match decode_res {
+            Ok(Ok(decoded_messages)) => messages = decoded_messages,
+            Ok(Err(e)) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_image",
+                    e.to_string(),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "image_decode_task_failed",
+                    format!("image decode task failed: {e}"),
+                )
+                .into_response();
+            }
+        }
     }
 
     let turn_req = ChatTurnRequest {
         messages,
-        tools: req.tools.unwrap_or_default(),
+        tools,
         max_tokens: resolve_max_tokens(req.max_tokens),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p,
@@ -799,6 +985,8 @@ pub(super) async fn chat_completions(
                 session_id: turn_req.session_id.clone(),
                 response_format: parsed_response_format,
             };
+            let resolved_overlay_id =
+                peer.resolve_rsi_overlay_id(q_tir_opts.overlay_tag.as_deref());
             tokio::spawn(async move {
                 if tx.is_closed() {
                     return;
@@ -901,7 +1089,7 @@ pub(super) async fn chat_completions(
                             kv_rollbacks: 0,
                             kv_folds: 0,
                             loop_passes: passes,
-                            overlay_id: 0,
+                            overlay_id: resolved_overlay_id,
                             loop_mode,
                         });
                         let _ = tx.send(EngineEvent::Done { finish_reason });
@@ -978,43 +1166,66 @@ pub(super) async fn chat_completions(
         let mut token_logprobs: Vec<Value> = Vec::new();
         let mut finish_reason = "error".to_string();
         let mut usage = json!({});
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
-                EngineEvent::ContentDelta(s) => content.push_str(&s),
-                EngineEvent::ToolCall(tc) => tool_calls.push(tc),
-                EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
-                EngineEvent::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_prompt_tokens,
-                    decode_tps,
-                    tir_hops,
-                    kv_rollbacks,
-                    kv_folds,
-                    loop_passes,
-                    overlay_id,
-                    loop_mode,
-                } => {
-                    usage = json!({
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                        "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
-                        "barbatos_decode_tps": decode_tps,
-                        "barbatos_tir_hops": tir_hops,
-                        "barbatos_kv_rollbacks": kv_rollbacks,
-                        "barbatos_kv_folds": kv_folds,
-                        "barbatos_loop_passes": loop_passes,
-                        "barbatos_overlay_id": overlay_id,
-                        "barbatos_loop_mode": loop_mode,
-                    });
-                }
-                EngineEvent::Done { finish_reason: fr } => {
-                    finish_reason = fr;
-                    break;
+        let req_timeout_secs = std::env::var("BARBATOS_REQUEST_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(600);
+        let collect_fut = async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                    EngineEvent::ContentDelta(s) => content.push_str(&s),
+                    EngineEvent::ToolCall(tc) => tool_calls.push(tc),
+                    EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
+                    EngineEvent::Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_prompt_tokens,
+                        decode_tps,
+                        tir_hops,
+                        kv_rollbacks,
+                        kv_folds,
+                        loop_passes,
+                        overlay_id,
+                        loop_mode,
+                    } => {
+                        usage = json!({
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
+                            "barbatos_decode_tps": decode_tps,
+                            "barbatos_tir_hops": tir_hops,
+                            "barbatos_kv_rollbacks": kv_rollbacks,
+                            "barbatos_kv_folds": kv_folds,
+                            "barbatos_loop_passes": loop_passes,
+                            "barbatos_overlay_id": overlay_id,
+                            "barbatos_loop_mode": loop_mode,
+                        });
+                    }
+                    EngineEvent::Done { finish_reason: fr } => {
+                        finish_reason = fr;
+                        break;
+                    }
                 }
             }
+        };
+        if req_timeout_secs > 0 {
+            if tokio::time::timeout(std::time::Duration::from_secs(req_timeout_secs), collect_fut)
+                .await
+                .is_err()
+            {
+                drop(rx);
+                return openai_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "request_timeout",
+                    format!("chat completion timed out after {req_timeout_secs}s"),
+                )
+                .into_response();
+            }
+        } else {
+            collect_fut.await;
         }
         if let Some(err) = failure_response(&finish_reason) {
             return err.into_response();

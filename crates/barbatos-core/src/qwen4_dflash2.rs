@@ -2083,7 +2083,7 @@ pub struct Qwen4Dflash2Runtime {
     draft_many_graphs: DraftCache<CudaGraphExec, QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE>,
     // Slot-UID-agnostic tap-commit CUDA Graphs keyed by `(ring_stride, total_rows, cap0)`.
     // On CUDA `ring_stride == QDF2_MAX_COMMIT_LANES` (24), so all B=1..=24 share ONE compact bank!
-    commit_taps_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
+    commit_taps_graphs: crate::qwen4::graphs::LruGraphCache<(usize, usize, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub total_steps: u64,
@@ -2475,10 +2475,8 @@ impl Qwen4Dflash2Runtime {
             draft_head_col_map: None,
             draft_head_tok_to_col: None,
             draft_head_init_done: false,
-            draft_many_graphs: DraftCache::new(
-                std::env::var("BARBATOS_QWEN4_DRAFT_LRU").as_deref() == Ok("1"),
-            ),
-            commit_taps_graphs: HashMap::new(),
+            draft_many_graphs: DraftCache::new(crate::qwen4::runtime_config::global().draft_lru),
+            commit_taps_graphs: crate::qwen4::graphs::LruGraphCache::new(),
             graph_captures: 0,
             graph_replays: 0,
             total_steps: 0,
@@ -2748,16 +2746,38 @@ impl Qwen4Dflash2Runtime {
             stream,
         )?;
 
+        self.launch_or_capture_commit_taps_graph(
+            is_cuda,
+            batch,
+            ring_stride,
+            total_rows,
+            cap0,
+            stream,
+        )?;
+
+        for bi in 0..batch {
+            if counts[bi] > 0 {
+                df2_slots[bi].note(pos0s[bi], counts[bi]);
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_or_capture_commit_taps_graph(
+        &mut self,
+        is_cuda: bool,
+        batch: usize,
+        ring_stride: usize,
+        total_rows: usize,
+        cap0: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
         static DISABLE_COMMIT_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let graphs_enabled = !*DISABLE_COMMIT_GRAPH.get_or_init(|| {
             let d1 = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(false);
-            let d2 = std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false);
-            let prof = std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1");
-            d1 || d2 || prof
+            d1 || !crate::qwen4::runtime_config::global().graphs_enabled
         });
         let use_graph = commit_taps_graph_eligible(
             barbatos_cuda_sys::backend_caps().supports_graphs,
@@ -2768,7 +2788,7 @@ impl Qwen4Dflash2Runtime {
         let shape = GraphShape::new(GraphBank::CommitTaps, ring_stride, total_rows, is_cuda);
         let mut ran_via_graph = false;
         if use_graph {
-            if let Some(graph) = self.commit_taps_graphs.get(&gkey) {
+            if let Some(graph) = self.commit_taps_graphs.get_touch(&gkey) {
                 graph.launch(stream)?;
                 self.graph_probe.hit(shape);
                 self.graph_replays += 1;
@@ -2788,7 +2808,7 @@ impl Qwen4Dflash2Runtime {
                             free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0)
                                 / (1024 * 1024),
                             min_free_mib = min_free / (1024 * 1024),
-                            "skipping DFlash2 commit_taps_batch CUDA graph capture due to low free VRAM; running eager"
+                            "skipping DFlash2 commit_taps CUDA graph capture due to low free VRAM; running eager"
                         );
                     }
                 }
@@ -2810,13 +2830,17 @@ impl Qwen4Dflash2Runtime {
                     match graph {
                         Ok(graph) => {
                             let before_insert = self.commit_taps_graphs.len().saturating_add(1);
-                            crate::qwen4::graphs::evict_one_prefer_pred(
-                                &mut self.commit_taps_graphs,
+                            self.commit_taps_graphs.evict_lru_prefer_pred(
+                                &gkey,
                                 QDF2_MAX_COMMIT_GRAPH_CACHE,
                                 |k| k.1 > 48,
                             );
                             graph.launch(stream)?;
-                            self.commit_taps_graphs.insert(gkey, graph);
+                            self.commit_taps_graphs.insert_mru(
+                                gkey,
+                                graph,
+                                QDF2_MAX_COMMIT_GRAPH_CACHE,
+                            );
                             self.graph_probe.filled(
                                 shape,
                                 measurement,
@@ -2832,7 +2856,7 @@ impl Qwen4Dflash2Runtime {
                                 total_rows,
                                 evicted,
                                 error = %e,
-                                "DFlash2 commit_taps_batch CUDA graph instantiate failed; falling back to eager"
+                                "DFlash2 commit_taps CUDA graph instantiate failed; falling back to eager"
                             );
                         }
                     }
@@ -2841,12 +2865,6 @@ impl Qwen4Dflash2Runtime {
         }
         if !ran_via_graph {
             self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream)?;
-        }
-
-        for bi in 0..batch {
-            if counts[bi] > 0 {
-                df2_slots[bi].note(pos0s[bi], counts[bi]);
-            }
         }
         Ok(())
     }
@@ -2916,13 +2934,14 @@ impl Qwen4Dflash2Runtime {
             stream,
         )?;
 
-        let gkey = (ring_stride, total_rows, cap0);
-        if let Some(graph) = self.commit_taps_graphs.get(&gkey) {
-            graph.launch(stream)?;
-            self.graph_replays += 1;
-        } else {
-            self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream)?;
-        }
+        self.launch_or_capture_commit_taps_graph(
+            is_cuda,
+            1,
+            ring_stride,
+            total_rows,
+            cap0,
+            stream,
+        )?;
         df2_slot.note(pos0, total_rows);
         Ok(())
     }
@@ -4622,9 +4641,10 @@ impl Qwen4Dflash2Runtime {
         let gkey = (batch, n_drafts, has_short_head, graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+            let d1 = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            d1 || !crate::qwen4::runtime_config::global().graphs_enabled
         });
         let shape = GraphShape::new(GraphBank::Draft, batch, n_drafts, gkey.2);
         let mut ran_via_graph = false;

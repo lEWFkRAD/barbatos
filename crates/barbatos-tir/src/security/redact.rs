@@ -16,11 +16,11 @@ fn secret_regexes() -> &'static SecretRegexes {
     REGEXES.get_or_init(|| SecretRegexes {
         full_replace: vec![
             Regex::new(
-                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)",
             )
             .unwrap(),
             Regex::new(
-                r"(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----",
+                r"(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----(?:.*?-----END PGP PRIVATE KEY BLOCK-----|.*)",
             )
             .unwrap(),
             Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
@@ -35,10 +35,11 @@ fn secret_regexes() -> &'static SecretRegexes {
             Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
                 .unwrap(),
         ],
-        url_creds_replace: Regex::new(r"(https?://)[^:\s/@]+:[^@\s/]+@").unwrap(),
-        bearer_replace: Regex::new(r"(?i)\b(Bearer)\s+([A-Za-z0-9_\-./+=]{12,})").unwrap(),
+        url_creds_replace: Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^:\s/@]+:[^@\s/]+@").unwrap(),
+        bearer_replace: Regex::new(r"(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9_\-./+=]{12,})")
+            .unwrap(),
         kv_replace: Regex::new(
-            r#"(?i)(['"]?)([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret|token|password|passwd))\b(['"]?)\s*([:=])\s*['"]?([A-Za-z0-9_\-./+=]{12,})['"]?"#,
+            r#"(?i)(['"]?)([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret|token|password|passwd))\b(['"]?)\s*([:=])\s*['"]?([A-Za-z0-9_\-./+=@:!$%*?&]{12,})['"]?"#,
         )
         .unwrap(),
     })

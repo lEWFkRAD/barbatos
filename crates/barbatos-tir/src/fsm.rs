@@ -1119,6 +1119,42 @@ impl TirSessionFsm {
                 };
             }
 
+            if name == "sight_pointer" {
+                let params = match build_sight_pointer_params(&call.arguments) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason,
+                        };
+                    }
+                };
+                return TirDispatchDecision::InterceptTier1 {
+                    tool_name: call.name.clone(),
+                    worker_method: "sight_pointer".to_string(),
+                    worker_params: params,
+                    summary: "sight_pointer()".to_string(),
+                };
+            }
+
+            if name == "sight_read_region" {
+                let params = match build_sight_read_region_params(&call.arguments) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason,
+                        };
+                    }
+                };
+                return TirDispatchDecision::InterceptTier1 {
+                    tool_name: call.name.clone(),
+                    worker_method: "sight_read_region".to_string(),
+                    worker_params: params,
+                    summary: "sight_read_region()".to_string(),
+                };
+            }
+
             let mut params = call.arguments.clone();
             if !params.is_object() {
                 params = json!({});
@@ -1497,9 +1533,109 @@ fn resolve_path_best_effort(path: &Path, cwd: Option<&str>) -> PathBuf {
     lexical
 }
 
+fn validate_bounded_coord(key: &str, v: &Value, max_abs: f64) -> Result<(), String> {
+    let Some(n) = v.as_f64() else {
+        return Err(format!("sight parameter '{key}' must be a finite number"));
+    };
+    if !n.is_finite() || n < 0.0 || n > max_abs {
+        return Err(format!(
+            "sight parameter '{key}'={n} is out of allowed bounds [0, {max_abs}]"
+        ));
+    }
+    Ok(())
+}
+
+fn build_sight_pointer_params(arguments: &Value) -> Result<Value, String> {
+    let Some(obj) = arguments.as_object() else {
+        if arguments.is_null() {
+            return Ok(json!({}));
+        }
+        return Err("sight_pointer arguments must be a JSON object".to_string());
+    };
+    const ALLOWED: &[&str] = &[
+        "display",
+        "screen",
+        "monitor",
+        "window",
+        "include_window",
+        "max_chars",
+    ];
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if !ALLOWED.contains(&k.as_str()) {
+            return Err(format!("sight_pointer unexpected argument '{k}'"));
+        }
+        if k == "max_chars" {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "sight_pointer max_chars must be an integer".to_string())?;
+            out.insert(k.clone(), json!(n.clamp(64, 65_536)));
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn build_sight_read_region_params(arguments: &Value) -> Result<Value, String> {
+    let Some(obj) = arguments.as_object() else {
+        if arguments.is_null() {
+            return Ok(json!({}));
+        }
+        return Err("sight_read_region arguments must be a JSON object".to_string());
+    };
+    const ALLOWED: &[&str] = &[
+        "x",
+        "y",
+        "width",
+        "height",
+        "w",
+        "h",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "region",
+        "display",
+        "screen",
+        "monitor",
+        "window",
+        "ocr",
+        "scale",
+        "format",
+        "max_chars",
+    ];
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if !ALLOWED.contains(&k.as_str()) {
+            return Err(format!("sight_read_region unexpected argument '{k}'"));
+        }
+        match k.as_str() {
+            "x" | "y" | "width" | "height" | "w" | "h" | "x1" | "y1" | "x2" | "y2" => {
+                validate_bounded_coord(k, v, 32_768.0)?;
+                out.insert(k.clone(), v.clone());
+            }
+            "max_chars" => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| "sight_read_region max_chars must be an integer".to_string())?;
+                out.insert(k.clone(), json!(n.clamp(64, 65_536)));
+            }
+            "scale" => {
+                validate_bounded_coord(k, v, 8.0)?;
+                out.insert(k.clone(), v.clone());
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
 fn path_within_allowed_roots(raw: &str, cwd: Option<&str>, allowed_roots: &[PathBuf]) -> bool {
     if allowed_roots.is_empty() {
-        return true;
+        return false;
     }
     let candidate = resolve_path_best_effort(Path::new(raw), cwd);
     allowed_roots
@@ -1515,7 +1651,7 @@ fn worker_params_within_allowed_roots(
     allowed_roots: &[PathBuf],
 ) -> bool {
     if allowed_roots.is_empty() {
-        return true;
+        return false;
     }
     let cwd = params
         .get("cwd")

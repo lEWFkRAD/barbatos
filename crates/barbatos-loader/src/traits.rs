@@ -7,6 +7,10 @@ pub enum ModelArch {
     Qwen4Moe,
     GlmLoop,
     CustomLooped,
+    #[serde(rename = "deepseek41")]
+    DeepSeek41,
+    #[serde(rename = "muse_glimmer")]
+    MuseGlimmer,
 }
 
 /// One logical application of a physical layer during a single token forward pass.
@@ -177,11 +181,109 @@ pub struct ExpertLayerSpec {
     pub layer: usize,
     pub gu_type: i32,
     pub d_type: i32,
+    /// Up-projection type. Equal to `gu_type` on v5/legacy layouts; independent on v7+.
+    #[serde(default)]
+    pub up_type: i32,
+    /// True when `experts.layout` v8 gives each expert its own offset/type triple.
+    #[serde(default)]
+    pub per_expert: bool,
     /// Relative byte offset inside the `experts` section.
     pub section_offset: u64,
     /// Absolute byte offset within the container file.
     pub file_offset: u64,
-    /// Bytes per individual expert blob (128 experts laid out contiguously).
+    /// Bytes per individual expert blob (v5/v7 uniform; first expert for v8).
+    pub blob_bytes: u64,
+}
+
+/// Per-expert descriptor from `experts.layout` (v5/v7 uniform or v8 hybrid).
+/// The blob is `[gate | up | down]` at `file_offset`, with the role byte sizes
+/// implied by `(gate_type, up_type, down_type)` and the model geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertBlobDesc {
+    pub layer: usize,
+    pub expert: usize,
+    pub gate_type: i32,
+    pub up_type: i32,
+    pub down_type: i32,
+    pub gate_bytes: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub blob_bytes: u64,
+    /// Relative byte offset inside the `experts` section.
+    pub section_offset: u64,
+    /// Absolute byte offset within the container file.
+    pub file_offset: u64,
+}
+
+/// DeepSeek-V4.1 Engram table spec (O_DIRECT-readable `engram` section).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramTableSpec {
+    pub section: String,
+    pub file_offset: u64,
+    pub row_bytes: u32,
+    pub row_values: u32,
+    pub type_id: i32,
+    pub layer_ids: Vec<usize>,
+    pub rows_per_layer: Vec<u64>,
+    pub n_gram: usize,
+    pub n_heads: usize,
+    pub pad_token_id: usize,
+    /// `[layer_slot * n_gram]`
+    pub mult: Vec<u64>,
+    /// `[layer_slot * n_cols]` head vocab sizes / primes.
+    pub primes: Vec<u64>,
+    /// `[layer_slot * n_cols]` row offsets.
+    pub offsets: Vec<u64>,
+    /// token id -> compressed id, negative or out of range = dead.
+    pub token_map: Vec<i32>,
+}
+
+impl EngramTableSpec {
+    pub fn n_cols(&self) -> usize {
+        self.n_gram.saturating_sub(1) * self.n_heads
+    }
+
+    pub fn total_rows(&self) -> u64 {
+        self.rows_per_layer.iter().copied().sum()
+    }
+}
+
+/// Optional DSpark drafter section metadata (`meta.dspark`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsparkSpec {
+    pub section: String,
+    pub file_offset: u64,
+    pub bytes: u64,
+    pub architecture: String,
+    pub nvfp4: Option<DsparkNvfp4Spec>,
+    pub stage_layout: Vec<DsparkExpertStageSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsparkNvfp4Spec {
+    pub section: String,
+    pub layout: String,
+    pub type_name: String,
+    pub type_id: i32,
+    pub stages: Vec<usize>,
+    pub n_expert: usize,
+    pub blob_bytes: u64,
+    pub tail: String,
+    pub original_expert_bytes: u64,
+    pub nvfp4_expert_bytes: u64,
+    pub saved_bytes: u64,
+    pub dspark_gguf_bytes: u64,
+    pub kept_tensors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsparkExpertStageSpec {
+    pub stage: usize,
+    pub gate_type: i32,
+    pub up_type: i32,
+    pub down_type: i32,
+    pub section_offset: u64,
+    pub file_offset: u64,
     pub blob_bytes: u64,
 }
 
@@ -329,6 +431,237 @@ impl Qwen4ModelGeometry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexMode {
+    /// No indexer on this layer (compress ratio 0).
+    None,
+    /// Score every visible compressed row, keep top-512.
+    Full,
+    /// As Full, plus pick candidate blocks into `cand_ids` (layer 20).
+    Level1,
+    /// Score only rows inside `cand_ids`' blocks, keep top-512.
+    Level2,
+}
+
+/// Complete architectural geometry for DeepSeek-V4.1-Flash-1214 (`arch = "deepseek41"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeepSeek41ModelGeometry {
+    pub model_name: String,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
+    pub context_length: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub q_lora_rank: usize,
+    pub o_lora_rank: usize,
+    pub o_groups: usize,
+    pub kv_source_layer_ids: Vec<usize>,
+    pub index_source_layer_ids: Vec<usize>,
+    pub index_n_heads: usize,
+    pub index_head_dim: usize,
+    pub index_topk: usize,
+    pub candidate_source_layer_id: usize,
+    pub candidate_topk_blocks: usize,
+    pub candidate_block_size: usize,
+    /// Per layer, length `n_layers`: 0 = SWA-only, 2 = CSA, 1 = HCA.
+    pub compress_ratios: Vec<u8>,
+    pub sliding_window: usize,
+    pub hc_mult: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub engram_layer_ids: Vec<usize>,
+    pub engram_num_embeddings: Vec<u64>,
+    pub engram_max_ngram_size: usize,
+    pub engram_n_heads: usize,
+    pub engram_head_dim: usize,
+    pub dspark_block_size: usize,
+    pub dspark_target_layer_ids: Vec<usize>,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_expert_shared: usize,
+    pub routed_scaling_factor: f32,
+    pub swiglu_limit: f32,
+    pub rms_eps: f32,
+}
+
+impl DeepSeek41ModelGeometry {
+    pub fn compress_ratio(&self, layer: usize) -> u8 {
+        self.compress_ratios.get(layer).copied().unwrap_or(0)
+    }
+
+    pub fn kv_source(&self, layer: usize) -> Option<usize> {
+        self.kv_source_layer_ids
+            .iter()
+            .copied()
+            .filter(|&l| l <= layer)
+            .max()
+    }
+
+    pub fn index_source(&self, layer: usize) -> Option<usize> {
+        self.index_source_layer_ids
+            .iter()
+            .copied()
+            .filter(|&l| l <= layer)
+            .max()
+    }
+
+    pub fn owns_cache(&self, layer: usize) -> bool {
+        self.compress_ratio(layer) != 0 && self.kv_source_layer_ids.contains(&layer)
+    }
+
+    pub fn index_mode(&self, layer: usize) -> IndexMode {
+        if self.compress_ratio(layer) == 0 {
+            return IndexMode::None;
+        }
+        if self.index_source(layer) != Some(layer) {
+            return IndexMode::None;
+        }
+        if layer < self.candidate_source_layer_id {
+            IndexMode::Full
+        } else if layer == self.candidate_source_layer_id {
+            IndexMode::Level1
+        } else {
+            IndexMode::Level2
+        }
+    }
+
+    pub fn engram_slot(&self, layer: usize) -> Option<usize> {
+        self.engram_layer_ids.iter().position(|&l| l == layer)
+    }
+
+    pub fn engram_n_cols(&self) -> usize {
+        self.engram_max_ngram_size.saturating_sub(1) * self.engram_n_heads
+    }
+
+    pub fn engram_rows_per_token(&self) -> usize {
+        self.engram_layer_ids.len() * self.engram_n_cols()
+    }
+
+    pub fn dspark_target_slot(&self, layer: usize) -> Option<usize> {
+        self.dspark_target_layer_ids.iter().position(|&l| l == layer)
+    }
+
+    /// Number of dense (non-routed-expert) parameters in one layer.
+    pub fn dense_layer_params(&self, layer: usize) -> u64 {
+        let h = self.n_embd as u64;
+        let hd = self.head_dim as u64;
+        let nh = self.n_head as u64;
+        let ql = self.q_lora_rank as u64;
+        let ol = self.o_lora_rank as u64;
+        let og = self.o_groups as u64;
+        let ff = self.n_ff_exp as u64;
+
+        let q_a = ql * h;
+        let q_b = nh * hd * ql;
+        let kv = hd * h;
+        // o_groups partitions the 64 heads: 8 groups x (8 heads x 512) -> 1024.
+        // The grouped output projection is ol * nh * hd = 33.55M/layer, not
+        // og * ol * nh * hd (which overcounts attn_output_a by 8x).
+        let o_a = ol * nh * hd;
+        let o_b = h * og * ol;
+        let shared = (self.n_expert_shared as u64) * 3 * ff * h;
+        let router = (self.n_expert as u64) * h + (self.n_expert as u64);
+        let hc = 2 * (24 * 4 * h + 3 + 24);
+        let norms = 2 * h + ql + hd + nh;
+
+        let mut p = q_a + q_b + kv + o_a + o_b + shared + router + hc + norms;
+
+        if self.owns_cache(layer) {
+            let ratio = self.compress_ratio(layer) as u64;
+            p += hd * h + hd;
+            if ratio == 2 {
+                p += hd * h;
+            }
+            p += (self.index_head_dim as u64) * hd + self.index_head_dim as u64;
+        }
+        if self.index_source(layer) == Some(layer) && self.compress_ratio(layer) != 0 {
+            p += (self.index_n_heads as u64) * (self.index_head_dim as u64) * ql
+                + (self.index_n_heads as u64) * h;
+        }
+        if self.engram_slot(layer).is_some() {
+            p += (self.engram_n_cols() as u64)
+                * (self.engram_head_dim as u64)
+                * (self.hc_mult as u64 + 1)
+                * h
+                + (self.hc_mult as u64) * h;
+        }
+        p
+    }
+
+    pub fn dense_total_params(&self) -> u64 {
+        (0..self.n_layers).map(|l| self.dense_layer_params(l)).sum()
+    }
+
+    pub fn dense_weight_bytes(&self, values_per_block: u64, bytes_per_block: u64) -> u64 {
+        let p = self.dense_total_params();
+        if values_per_block == 0 {
+            return 0;
+        }
+        p.div_ceil(values_per_block) * bytes_per_block
+    }
+
+    pub fn head_params(&self) -> u64 {
+        (self.n_vocab as u64) * (self.n_embd as u64)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.n_layers == 0 || self.n_embd == 0 || !self.n_embd.is_multiple_of(32) {
+            return Err("bad n_layers/n_embd".into());
+        }
+        if self.compress_ratios.len() != self.n_layers {
+            return Err(format!(
+                "compress_ratios len {} != n_layers {}",
+                self.compress_ratios.len(),
+                self.n_layers
+            ));
+        }
+        if self.n_head_kv != 1 {
+            return Err("DeepSeek-V4.1 has one shared KV latent head".into());
+        }
+        if self.head_dim != 512 {
+            return Err(format!("head_dim {} != 512", self.head_dim));
+        }
+        if self.index_head_dim != 128 {
+            return Err(format!("index_head_dim {} != 128", self.index_head_dim));
+        }
+        if self.sliding_window != 128 {
+            return Err(format!("sliding_window {} != 128", self.sliding_window));
+        }
+        for &l in &self.kv_source_layer_ids {
+            if l >= self.n_layers || self.compress_ratio(l) == 0 {
+                return Err(format!(
+                    "kv source layer {l} has ratio 0 or is out of range"
+                ));
+            }
+        }
+        if self.engram_layer_ids.len() != self.engram_num_embeddings.len() {
+            return Err("engram layer/embedding count mismatch".into());
+        }
+        if self.engram_max_ngram_size < 2 || self.engram_max_ngram_size > 9 {
+            return Err("engram_max_ngram_size out of range".into());
+        }
+        for &l in &self.engram_layer_ids {
+            if l >= self.n_layers {
+                return Err(format!("engram layer {l} out of range"));
+            }
+        }
+        for &l in &self.dspark_target_layer_ids {
+            if l >= self.n_layers {
+                return Err(format!("dspark target layer {l} out of range"));
+            }
+        }
+        if self.dspark_target_layer_ids.is_empty()
+            || self.dspark_target_layer_ids.len() > self.dspark_block_size
+        {
+            return Err("dspark target layer count must be 1..=dspark_block_size".into());
+        }
+        Ok(())
+    }
+}
+
 /// Vision tower (Qwen3-VL-style ViT + `qwen3vl_merger` projector) enumerated from a
 /// BASALTMF `vision/mmproj` section.
 ///
@@ -389,6 +722,18 @@ pub trait ModelPack: Send + Sync {
     fn qwen4_geometry(&self) -> Option<&Qwen4ModelGeometry> {
         None
     }
+    /// DeepSeek-V4.1 geometry when the pack is `arch = "deepseek41"`.
+    fn deepseek41_geometry(&self) -> Option<&DeepSeek41ModelGeometry> {
+        None
+    }
+    /// Engram table spec when the pack carries an `engram` section.
+    fn engram_table(&self) -> Option<&EngramTableSpec> {
+        None
+    }
+    /// Optional DSpark drafter spec (`meta.dspark`).
+    fn dspark_section(&self) -> Option<&DsparkSpec> {
+        None
+    }
     /// Vision tower spec when the pack enumerates a `vision/mmproj` tower; `None` otherwise.
     fn vision_tower(&self) -> Option<&VisionTowerSpec> {
         None
@@ -396,11 +741,19 @@ pub trait ModelPack: Send + Sync {
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec>;
     fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec>;
+    /// Per-expert descriptor for `experts.layout` v5/v7/v8 packs.
+    fn expert_descriptor(&self, _layer: usize, _expert: usize) -> Option<&ExpertBlobDesc> {
+        None
+    }
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;
     fn read_expert_blob_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()>;
     /// Offloaded NVMe `pread` + Q4_0 dequantization for Qwen4 PLE n-gram rows (`dst_f32.len() == row_ids.len() * 128`).
     fn read_ple_rows_q4_0(&self, _row_ids: &[u64], _dst_f32: &mut [f32]) -> Result<()> {
         anyhow::bail!("PLE n-gram table not present in this pack")
+    }
+    /// Raw row reads from the DeepSeek-V4.1 `engram` section (`dst.len() == row_ids.len() * row_bytes`).
+    fn read_engram_rows_raw(&self, _row_ids: &[u64], _dst: &mut [u8]) -> Result<()> {
+        anyhow::bail!("Engram table not present in this pack")
     }
     fn tokenizer_assets(&self) -> Result<TokenizerAssets>;
 }

@@ -660,8 +660,8 @@ pub struct Qwen4SlotStateGpu {
         std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for DDTree + Twig hybrid tree verify (`T in 8..=24`):
     /// keyed by `(cfg_key, slot_uid, tree_nodes, tree_mode)`.
-    pub tree_verify_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
+    pub(crate) tree_verify_graphs:
+        super::graphs::LruGraphCache<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     /// Grouped per-slot speculative drafter state (DFlash2 KV ring).
@@ -678,6 +678,9 @@ pub struct Qwen4SlotStateGpu {
     pub session_id: Option<String>,
     /// Unix timestamp (seconds) when this slot was last updated.
     pub last_used_unix: u64,
+    /// True when this slot holds a stateless one-shot vision turn whose VMM pages should
+    /// always be reclaimed promptly once the turn finishes, cancels, or errors.
+    pub stateless_vision: bool,
 }
 
 impl Qwen4SlotStateGpu {
@@ -903,7 +906,7 @@ impl Qwen4SlotStateGpu {
             decode_graphs: std::collections::HashMap::new(),
             sampled_decode_graphs: std::collections::HashMap::new(),
             verify_graphs: std::collections::HashMap::new(),
-            tree_verify_graphs: std::collections::HashMap::new(),
+            tree_verify_graphs: super::graphs::LruGraphCache::new(),
             graph_captures: 0,
             graph_replays: 0,
             spec: Qwen4SpecSlotState::new(),
@@ -913,6 +916,7 @@ impl Qwen4SlotStateGpu {
             is_background: false,
             session_id: None,
             last_used_unix: 0,
+            stateless_vision: false,
         })
     }
 
@@ -983,6 +987,40 @@ impl Qwen4SlotStateGpu {
             self.priv_writable_hi = 0;
         }
         Ok(())
+    }
+
+    /// Full slot reset for idle/low-VRAM reclaim, `fork_think` sibling teardown, or cancelled
+    /// cold-prefill cleanup: resets GPU state + unmaps VMM pages AND clears session/background/TTL
+    /// metadata so subsequent slot selection never misclassifies an emptied slot.
+    pub fn reset_for_reclaim(&mut self, stream: &CudaStream) -> Result<()> {
+        self.reset(stream)?;
+        self.session_id = None;
+        self.is_background = false;
+        self.last_used_unix = 0;
+        self.stateless_vision = false;
+        Ok(())
+    }
+
+    fn unmap_all_vmm_buffers(&mut self) {
+        if self.vmm_paged {
+            for b in &mut self.qsa_k {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_v {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_k_scl {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_v_scl {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_idx_k_blk {
+                b.unmap_all();
+            }
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+        }
     }
 
     /// Ensure QSA KV + scale + indexer pages covering token range `[start_tok, end_tok)` are
@@ -1217,46 +1255,54 @@ impl Qwen4SlotStateGpu {
                 src.priv_writable_lo = 0;
                 src.priv_writable_hi = 0;
             }
-            for i in 0..src.qsa_k.len() {
-                self.qsa_k[i].share_prefix_and_copy_tail(
-                    &mut src.qsa_k[i],
-                    kv_copy_bytes,
-                    stream,
-                )?;
-                self.qsa_v[i].share_prefix_and_copy_tail(
-                    &mut src.qsa_v[i],
-                    kv_copy_bytes,
-                    stream,
-                )?;
-                if !src.qsa_k_scl.is_empty() {
-                    self.qsa_k_scl[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_k_scl[i],
-                        scl_copy_bytes,
+            let copy_res: Result<()> = (|| {
+                for i in 0..src.qsa_k.len() {
+                    self.qsa_k[i].share_prefix_and_copy_tail(
+                        &mut src.qsa_k[i],
+                        kv_copy_bytes,
                         stream,
                     )?;
-                    self.qsa_v_scl[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_v_scl[i],
-                        scl_copy_bytes,
+                    self.qsa_v[i].share_prefix_and_copy_tail(
+                        &mut src.qsa_v[i],
+                        kv_copy_bytes,
                         stream,
                     )?;
+                    if !src.qsa_k_scl.is_empty() {
+                        self.qsa_k_scl[i].share_prefix_and_copy_tail(
+                            &mut src.qsa_k_scl[i],
+                            scl_copy_bytes,
+                            stream,
+                        )?;
+                        self.qsa_v_scl[i].share_prefix_and_copy_tail(
+                            &mut src.qsa_v_scl[i],
+                            scl_copy_bytes,
+                            stream,
+                        )?;
+                    }
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            self.qsa_idx_k_raw[i].as_mut_ptr(),
+                            src.qsa_idx_k_raw[i].as_ptr(),
+                            src.qsa_idx_k_raw[i]
+                                .bytes()
+                                .min(self.qsa_idx_k_raw[i].bytes()),
+                            st,
+                        )
+                    })?;
+                    if idx_blk_copy_bytes > 0 {
+                        self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
+                            &mut src.qsa_idx_k_blk[i],
+                            idx_blk_copy_bytes,
+                            stream,
+                        )?;
+                    }
                 }
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_idx_k_raw[i].as_mut_ptr(),
-                        src.qsa_idx_k_raw[i].as_ptr(),
-                        src.qsa_idx_k_raw[i]
-                            .bytes()
-                            .min(self.qsa_idx_k_raw[i].bytes()),
-                        st,
-                    )
-                })?;
-                if idx_blk_copy_bytes > 0 {
-                    self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_idx_k_blk[i],
-                        idx_blk_copy_bytes,
-                        stream,
-                    )?;
-                }
+                Ok(())
+            })();
+            if let Err(e) = copy_res {
+                let _ = stream.sync();
+                self.unmap_all_vmm_buffers();
+                return Err(e);
             }
         }
 
@@ -1334,79 +1380,95 @@ impl Qwen4SlotStateGpu {
             }
         };
 
-        for i in 0..n_full {
-            let ks = &p.qsa_k[i];
-            if !unsafe {
-                self.qsa_k[i].restore_from_pooled(
-                    &ks.shared_chunks,
-                    slice_ptr(ks.tail_bytes, ks.tail_slab_off),
-                    ks.tail_dst_off,
-                    ks.tail_bytes,
-                    stream,
-                )
-            }? {
-                return Ok(false);
-            }
-            let vs = &p.qsa_v[i];
-            if !unsafe {
-                self.qsa_v[i].restore_from_pooled(
-                    &vs.shared_chunks,
-                    slice_ptr(vs.tail_bytes, vs.tail_slab_off),
-                    vs.tail_dst_off,
-                    vs.tail_bytes,
-                    stream,
-                )
-            }? {
-                return Ok(false);
-            }
-            if has_scl {
-                let kss = &p.qsa_k_scl[i];
+        let restore_res: Result<bool> = (|| {
+            for i in 0..n_full {
+                let ks = &p.qsa_k[i];
                 if !unsafe {
-                    self.qsa_k_scl[i].restore_from_pooled(
-                        &kss.shared_chunks,
-                        slice_ptr(kss.tail_bytes, kss.tail_slab_off),
-                        kss.tail_dst_off,
-                        kss.tail_bytes,
+                    self.qsa_k[i].restore_from_pooled(
+                        &ks.shared_chunks,
+                        slice_ptr(ks.tail_bytes, ks.tail_slab_off),
+                        ks.tail_dst_off,
+                        ks.tail_bytes,
                         stream,
                     )
                 }? {
                     return Ok(false);
                 }
-                let vss = &p.qsa_v_scl[i];
+                let vs = &p.qsa_v[i];
                 if !unsafe {
-                    self.qsa_v_scl[i].restore_from_pooled(
-                        &vss.shared_chunks,
-                        slice_ptr(vss.tail_bytes, vss.tail_slab_off),
-                        vss.tail_dst_off,
-                        vss.tail_bytes,
+                    self.qsa_v[i].restore_from_pooled(
+                        &vs.shared_chunks,
+                        slice_ptr(vs.tail_bytes, vs.tail_slab_off),
+                        vs.tail_dst_off,
+                        vs.tail_bytes,
                         stream,
                     )
                 }? {
                     return Ok(false);
                 }
+                if has_scl {
+                    let kss = &p.qsa_k_scl[i];
+                    if !unsafe {
+                        self.qsa_k_scl[i].restore_from_pooled(
+                            &kss.shared_chunks,
+                            slice_ptr(kss.tail_bytes, kss.tail_slab_off),
+                            kss.tail_dst_off,
+                            kss.tail_bytes,
+                            stream,
+                        )
+                    }? {
+                        return Ok(false);
+                    }
+                    let vss = &p.qsa_v_scl[i];
+                    if !unsafe {
+                        self.qsa_v_scl[i].restore_from_pooled(
+                            &vss.shared_chunks,
+                            slice_ptr(vss.tail_bytes, vss.tail_slab_off),
+                            vss.tail_dst_off,
+                            vss.tail_bytes,
+                            stream,
+                        )
+                    }? {
+                        return Ok(false);
+                    }
+                }
+                let ibs = &p.qsa_idx_k_blk[i];
+                if !unsafe {
+                    self.qsa_idx_k_blk[i].restore_from_pooled(
+                        &ibs.shared_chunks,
+                        slice_ptr(ibs.tail_bytes, ibs.tail_slab_off),
+                        ibs.tail_dst_off,
+                        ibs.tail_bytes,
+                        stream,
+                    )
+                }? {
+                    return Ok(false);
+                }
+                if p.idx_raw_bytes > 0 {
+                    let raw_n = p.idx_raw_bytes.min(self.qsa_idx_k_raw[i].bytes());
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            self.qsa_idx_k_raw[i].as_mut_ptr(),
+                            p.tail_ptr(p.qsa_idx_k_raw_offsets[i]),
+                            raw_n,
+                            st,
+                        )
+                    })?;
+                }
             }
-            let ibs = &p.qsa_idx_k_blk[i];
-            if !unsafe {
-                self.qsa_idx_k_blk[i].restore_from_pooled(
-                    &ibs.shared_chunks,
-                    slice_ptr(ibs.tail_bytes, ibs.tail_slab_off),
-                    ibs.tail_dst_off,
-                    ibs.tail_bytes,
-                    stream,
-                )
-            }? {
+            Ok(true)
+        })();
+        match restore_res {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = stream.sync();
+                self.unmap_all_vmm_buffers();
                 return Ok(false);
             }
-            if p.idx_raw_bytes > 0 {
-                let raw_n = p.idx_raw_bytes.min(self.qsa_idx_k_raw[i].bytes());
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_idx_k_raw[i].as_mut_ptr(),
-                        p.tail_ptr(p.qsa_idx_k_raw_offsets[i]),
-                        raw_n,
-                        st,
-                    )
-                })?;
+            Err(e) => {
+                let _ = stream.sync();
+                self.unmap_all_vmm_buffers();
+                return Err(e);
             }
         }
 
