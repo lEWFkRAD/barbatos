@@ -1095,6 +1095,9 @@ def main() -> int:
             "starting_prior": prior["profile_id"],
             "winning_profile_id": winning_profile["profile_id"],
             "winning_profile_sha256": winning_profile["provenance"]["profile_sha256"],
+            # Top-level so barbatos_install.py promote's Gate 1 (and MOD-810)
+            # can check it without digging into winning_scorecard.
+            "parity_canary_passed": bool(winning_profile.get("scorecard", {}).get("parity_canary_passed")),
             "workload_preset": args.preset,
             "trials_run": len(history),
             "accepted_trials": sum(1 for t in history if t.accepted),

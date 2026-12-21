@@ -60,6 +60,15 @@ IDLE_TEMP_MAX_C = 60.0
 EXIT_VALIDATION = 1
 EXIT_SHA_MISMATCH = 3
 EXIT_NOT_IDLE = 10
+EXIT_DISABLED = 2
+
+# MOD-810 background hillclimb hard caps (per session).
+BACKGROUND_MAX_TRIALS = 12
+BACKGROUND_MAX_SECONDS = 600
+BACKGROUND_IDLE_WINDOW_SEC = 60.0
+BACKGROUND_POLL_SEC = 5.0
+BACKGROUND_SCRATCH_BIND = "127.0.0.1:8123"
+ENV_BACKGROUND_HILLCLIMB = "BARBATOS_BACKGROUND_HILLCLIMB"
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +481,177 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# MOD-810 background hillclimb runner (opt-in wrapper around barbatos_tune.py)
+# ---------------------------------------------------------------------------
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def background_enabled(flag: bool = False) -> bool:
+    """Opt-in only: --background-hillclimb flag or BARBATOS_BACKGROUND_HILLCLIMB=1."""
+    return bool(flag) or _env_truthy(ENV_BACKGROUND_HILLCLIMB)
+
+
+def is_idle_sample(util_pct: Optional[float], temp_c: Optional[float], on_ac: bool) -> bool:
+    """Strict idle gate: util <15% AND temp <60C AND on AC. Missing telemetry fails closed."""
+    return (
+        util_pct is not None and temp_c is not None
+        and util_pct < IDLE_UTIL_MAX_PCT
+        and temp_c < IDLE_TEMP_MAX_C
+        and bool(on_ac)
+    )
+
+
+def sample_gpu_idle() -> Tuple[Optional[float], Optional[float], bool]:
+    """One (util_pct, temp_c, on_ac) sample via nvidia-smi + _on_ac_power()."""
+    util_pct: Optional[float] = None
+    temp_c: Optional[float] = None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).strip()
+        if out:
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            util_pct, temp_c = float(parts[0]), float(parts[1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    on_ac, _note = _on_ac_power()
+    return util_pct, temp_c, on_ac
+
+
+def wait_for_sustained_idle(
+    sample_fn: Callable[[], Tuple[Optional[float], Optional[float], bool]],
+    *,
+    window_sec: float = BACKGROUND_IDLE_WINDOW_SEC,
+    poll_sec: float = BACKGROUND_POLL_SEC,
+    max_wait_sec: float = 3600.0,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.monotonic,
+) -> bool:
+    """True once idle holds continuously for `window_sec`; any busy sample resets the streak."""
+    deadline = now() + max_wait_sec
+    streak_start: Optional[float] = None
+    while now() < deadline:
+        util_pct, temp_c, on_ac = sample_fn()
+        if is_idle_sample(util_pct, temp_c, on_ac):
+            if streak_start is None:
+                streak_start = now()
+            elif now() - streak_start >= window_sec:
+                return True
+        else:
+            streak_start = None
+        sleep(poll_sec)
+    return False
+
+
+def receipt_ready_for_promote(receipt: Dict[str, Any]) -> bool:
+    """Parity canary must have passed (top-level or winning scorecard)."""
+    if receipt.get("parity_canary_passed") is True:
+        return True
+    ws = receipt.get("winning_scorecard")
+    return isinstance(ws, dict) and ws.get("parity_canary_passed") is True
+
+
+def _valid_scratch_bind(bind: str) -> bool:
+    host, _, port = bind.rpartition(":")
+    return host == "127.0.0.1" and port.isdigit() and 1 <= int(port) <= 65535
+
+
+def cmd_background_hillclimb(args: argparse.Namespace) -> int:
+    """Wait for sustained idleness, run capped tune on scratch port, promote only via gates."""
+    if not background_enabled(getattr(args, "background_hillclimb", False)):
+        print(json.dumps({"enabled": False, "reason": "opt-in required: "
+                        f"--background-hillclimb or {ENV_BACKGROUND_HILLCLIMB}=1"}))
+        return EXIT_DISABLED
+    if args.max_trials > BACKGROUND_MAX_TRIALS or args.max_seconds > BACKGROUND_MAX_SECONDS:
+        print(f"error: hard caps exceeded (max_trials<={BACKGROUND_MAX_TRIALS}, "
+              f"max_seconds<={BACKGROUND_MAX_SECONDS})", file=sys.stderr)
+        return EXIT_VALIDATION
+    if not _valid_scratch_bind(args.scratch_bind):
+        print(f"error: --scratch-bind must be 127.0.0.1:<port>, got {args.scratch_bind!r} "
+              "(live server must stay untouched)", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    dry_run = bool(args.dry_run) or not bool(args.live)
+    out_dir = pathlib.Path(args.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile_path = out_dir / "candidate-profile.json"
+    tune_receipt_path = out_dir / "tune-receipt.json"
+    session_receipt_path = out_dir / "session-receipt.json"
+
+    def _write_session(status: str, **extra: Any) -> int:
+        payload = {"step": "background-hillclimb", "status": status,
+                   "dry_run": dry_run, "scratch_bind": args.scratch_bind,
+                   "max_trials": args.max_trials, "max_seconds": args.max_seconds,
+                   "idle_window_sec": args.idle_window_sec,
+                   "candidate_profile": str(profile_path),
+                   "tune_receipt": str(tune_receipt_path), **extra}
+        _atomic_write_json(session_receipt_path, payload)
+        print(json.dumps(payload))
+        return extra.get("_rc", 0)
+
+    if not getattr(args, "assume_idle", False):
+        idle_ok = wait_for_sustained_idle(
+            sample_gpu_idle,
+            window_sec=args.idle_window_sec, poll_sec=args.poll_sec,
+            max_wait_sec=args.idle_wait_timeout_sec)
+        if not idle_ok:
+            return _write_session("not_idle", _rc=EXIT_NOT_IDLE,
+                                   reason="GPU not idle for full window before wait timeout")
+
+    cmd = [sys.executable, str(_TOOLS_DIR / "barbatos_tune.py"), "run",
+           "--bind", args.scratch_bind, "--max-trials", str(args.max_trials),
+           "--min-gain-pct", str(args.min_gain_pct), "--preset", args.preset,
+           "--model", args.model, "--out-profile", str(profile_path),
+           "--out-receipt", str(tune_receipt_path)]
+    if dry_run:
+        cmd.append("--dry-run")
+    else:
+        if not args.model_path:
+            print("error: live background hillclimb requires --model-path", file=sys.stderr)
+            return EXIT_VALIDATION
+        cmd += ["--model-path", args.model_path, "--barbatos-bin", args.barbatos_bin]
+        for extra in args.extra_arg or []:
+            cmd += ["--extra-arg", extra]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=max(1, int(args.max_seconds)))
+    except subprocess.TimeoutExpired:
+        return _write_session("timeout", _rc=EXIT_VALIDATION,
+                              reason=f"tune exceeded {args.max_seconds}s session cap")
+    if proc.returncode != 0:
+        return _write_session("tune_failed", _rc=proc.returncode,
+                              stderr=(proc.stderr or "")[-500:])
+    try:
+        tune_receipt = json.loads(tune_receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return _write_session("receipt_unreadable", _rc=EXIT_VALIDATION, reason=str(exc))
+
+    promoted = False
+    promote_reason = "dry_run: promotion skipped"
+    if not dry_run and getattr(args, "promote", True):
+        # Atomic promotion itself enforces parity canary + >=min-gain vs incumbent.
+        if not receipt_ready_for_promote(tune_receipt):
+            promote_reason = "parity canary not passed; refusing to promote"
+        else:
+            promo = subprocess.run(
+                [sys.executable, str(_TOOLS_DIR / "barbatos_install.py"), "promote",
+                 "--candidate-profile", str(profile_path),
+                 "--candidate-receipt", str(tune_receipt_path),
+                 "--config-dir", str(pathlib.Path(args.config_dir).expanduser()),
+                 "--min-gain-pct", str(args.min_gain_pct)],
+                capture_output=True, text=True)
+            promoted = promo.returncode == 0
+            promote_reason = "promoted" if promoted else (promo.stderr or promo.stdout)[-300:]
+    return _write_session("promoted" if promoted else "done",
+                           promoted=promoted, promote_reason=promote_reason,
+                           trials_run=tune_receipt.get("trials_run"))
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -502,6 +682,41 @@ def build_parser() -> argparse.ArgumentParser:
     promo.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% composite-score gain required over the incumbent")
     promo.add_argument("--force", action="store_true", help="Skip the minimum-gain gate")
     promo.set_defaults(func=cmd_promote)
+
+    bg = sub.add_parser("background-hillclimb",
+                       help="Opt-in background hillclimb: sustained-idle gate, capped tune on scratch port, gated atomic promote")
+    bg.add_argument("--background-hillclimb", action="store_true",
+                   help=f"Opt in (also {ENV_BACKGROUND_HILLCLIMB}=1); default OFF")
+    bg.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR),
+                    help=f"Config directory for promotion (default: {DEFAULT_CONFIG_DIR})")
+    bg.add_argument("--out-dir", default=str(DEFAULT_CONFIG_DIR / "background-hillclimb"),
+                    help="Directory for candidate profile / receipts")
+    bg.add_argument("--scratch-bind", default=BACKGROUND_SCRATCH_BIND,
+                    help=f"Scratch host:port only (default: {BACKGROUND_SCRATCH_BIND})")
+    bg.add_argument("--max-trials", type=int, default=BACKGROUND_MAX_TRIALS,
+                    help=f"Hard cap: max trials per session (default/max: {BACKGROUND_MAX_TRIALS})")
+    bg.add_argument("--max-seconds", type=int, default=BACKGROUND_MAX_SECONDS,
+                    help=f"Hard cap: max seconds per session (default/max: {BACKGROUND_MAX_SECONDS})")
+    bg.add_argument("--min-gain-pct", type=float, default=1.0,
+                    help="Minimum %% composite-score gain required to promote")
+    bg.add_argument("--idle-window-sec", type=float, default=BACKGROUND_IDLE_WINDOW_SEC,
+                    help=f"Sustained-idle window required before starting (default: {BACKGROUND_IDLE_WINDOW_SEC:.0f}s)")
+    bg.add_argument("--poll-sec", type=float, default=BACKGROUND_POLL_SEC,
+                    help="Idle-gate poll interval seconds")
+    bg.add_argument("--idle-wait-timeout-sec", type=float, default=3600.0,
+                    help="Max seconds to wait for the idle window (default: 3600)")
+    bg.add_argument("--preset", default="interactive", help="Workload preset for barbatos_tune.py run")
+    bg.add_argument("--model", default="inkling2-mini", help="Model ID for barbatos_tune.py run")
+    bg.add_argument("--dry-run", action="store_true", help="Deterministic mock evaluator; never promotes")
+    bg.add_argument("--live", action="store_true", help="Run live instead of dry-run (requires --model-path)")
+    bg.add_argument("--assume-idle", action="store_true",
+                    help="Skip GPU/AC sampling (tests/headless); still enforces caps and scratch bind")
+    bg.add_argument("--no-promote", dest="promote", action="store_false", default=True,
+                    help="Skip promotion even when live and gates pass")
+    bg.add_argument("--barbatos-bin", default="barbatos", help="Path to barbatos binary (live)")
+    bg.add_argument("--model-path", default=None, help="Path to .basalt model pack (required live)")
+    bg.add_argument("--extra-arg", action="append", default=[], help="Extra flag forwarded to barbatos serve (repeatable)")
+    bg.set_defaults(func=cmd_background_hillclimb)
 
     return ap
 
