@@ -1483,13 +1483,14 @@ impl Qwen4PeerRuntime {
                     if eff_prefix_hit_pos > 0 {
                         prefix_seed_count += 1;
                     }
-                    // Extend idle sibling seeding to consider BOTH `conv_snap` and `prefix_snap`
-                    // whenever `conv_snap` gives a strictly longer exact prefix match!
-                    let (sib_hit, sib_use_conv) = if conv_hit_pos > prefix_hit_pos {
-                        (conv_hit_pos, true)
-                    } else {
-                        (prefix_hit_pos, false)
-                    };
+                    // MOD-288: sibling seed must use effective hits (raw + pooled),
+                    // not raw snaps only — a pooled-only sibling was invisible.
+                    let (sib_hit, sib_use_conv) = sibling_seed_hit(
+                        prefix_hit_pos,
+                        conv_hit_pos,
+                        pooled_sys_hit_pos,
+                        pooled_conv_hit_pos,
+                    );
                     if sib_hit > 0
                         && best_sibling_seed
                             .map(|(_, p, _)| sib_hit > p)
@@ -1991,6 +1992,26 @@ pub(super) fn choose_external_seed(
         ExternalSeedChoice::Sibling { slot_idx, use_conv }
     } else {
         ExternalSeedChoice::None
+    }
+}
+
+/// Best idle-sibling seed for a slot: the longer of the effective prefix/conv hits,
+/// where a slot's `pooled_seed_snap` counts toward its own kind (MOD-288). The
+/// caller previously compared only raw `prefix_snap`/`conv_snap`, so a sibling
+/// whose longest hit lived only in `pooled_seed_snap` was invisible as a seed.
+#[inline]
+pub(super) fn sibling_seed_hit(
+    prefix_hit_pos: usize,
+    conv_hit_pos: usize,
+    pooled_sys_hit_pos: usize,
+    pooled_conv_hit_pos: usize,
+) -> (usize, bool) {
+    let eff_prefix = prefix_hit_pos.max(pooled_sys_hit_pos);
+    let eff_conv = conv_hit_pos.max(pooled_conv_hit_pos);
+    if eff_conv > eff_prefix {
+        (eff_conv, true)
+    } else {
+        (eff_prefix, false)
     }
 }
 
@@ -2844,5 +2865,17 @@ mod bm_queue_tests {
             choose_external_seed(0, 0, 0, Some((0, 12_000, false))),
             ExternalSeedChoice::None
         );
+    }
+
+    #[test]
+    fn bm_prefix_sibling_seed_counts_pooled_hits() {
+        // Pooled-only sibling (no raw conv/prefix snap) must still count as a seed.
+        assert_eq!(sibling_seed_hit(0, 0, 12, 0), (12, false));
+        assert_eq!(sibling_seed_hit(0, 0, 0, 40), (40, true));
+        // Raw hits still win when longer; pooled only extends its own kind.
+        assert_eq!(sibling_seed_hit(8, 4, 0, 0), (8, false));
+        assert_eq!(sibling_seed_hit(4, 8, 0, 0), (8, true));
+        assert_eq!(sibling_seed_hit(4, 0, 12, 0), (12, false));
+        assert_eq!(sibling_seed_hit(0, 0, 0, 0), (0, false));
     }
 }
