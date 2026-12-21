@@ -117,6 +117,41 @@ EXIT_VALIDATION = 1
 EXIT_SHA_MISMATCH = 3
 EXIT_NOT_IDLE = 10
 
+# MOD-807: Free-VRAM rung table mapping detected free VRAM (GiB) to the default
+# Barbatos-native .basalt pack (ordered highest rung first).
+VRAM_PACK_RUNGS: List[Dict[str, Any]] = [
+    {
+        "rung": "high-24g-plus",
+        "min_free_vram_gib": 24.0,
+        "pack_file": "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+        "model_family": "muse_glimmer",
+    },
+    {
+        "rung": "mid-12g-plus",
+        "min_free_vram_gib": 12.0,
+        "pack_file": "Qwen4-35B-A3B-Compact-NVFP4.basalt",
+        "model_family": "qwen4",
+    },
+    {
+        "rung": "entry-8g-plus",
+        "min_free_vram_gib": 8.0,
+        "pack_file": "Qwen4-8B-Q4_K_M.basalt",
+        "model_family": "qwen4",
+    },
+]
+
+
+def select_pack_for_vram_rung(free_vram_gib: float) -> Optional[Dict[str, Any]]:
+    """Select the highest Barbatos .basalt pack rung fitting `free_vram_gib`."""
+    try:
+        vram = float(free_vram_gib)
+    except (TypeError, ValueError):
+        return None
+    for entry in VRAM_PACK_RUNGS:
+        if vram >= entry["min_free_vram_gib"]:
+            return dict(entry)
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -744,6 +779,183 @@ def fetch_pack(
     }
 
 
+def _wait_for_health(bind: str, timeout_sec: float = 15.0) -> Tuple[bool, str]:
+    """Poll `http://<bind>/health` until HTTP 200 or timeout."""
+    url = f"http://{bind}/health"
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    last_err = "health timeout"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                if resp.status == 200:
+                    return True, resp.read().decode("utf-8", errors="replace")
+                last_err = f"HTTP {resp.status}"
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+        time.sleep(0.1)
+    return False, last_err
+
+
+def run_first_run(
+    args: argparse.Namespace,
+    *,
+    probe_fn: Any = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """MOD-807/MOD-809: probe -> match prior -> pick pack by free VRAM -> download + SHA-256 verify -> atomic profile -> optional launch."""
+    registry = pathlib.Path(args.registry).expanduser()
+    if not registry.exists():
+        return EXIT_VALIDATION, {"step": "first_run", "error": f"priors registry not found: {registry}"}
+
+    try:
+        hw = probe_fn() if probe_fn is not None else probe_hardware()
+        prior = select_starting_prior(hw, registry, model=args.model, profile_id=args.profile_id)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return EXIT_VALIDATION, {"step": "first_run", "error": f"hardware probe / prior selection failed: {exc}"}
+
+    # Verify canonical profile SHA-256 before touching disk.
+    profile_sha = canonical_profile_sha256(prior)
+    recorded_sha = prior.get("provenance", {}).get("profile_sha256")
+    if recorded_sha and str(recorded_sha).lower() != profile_sha.lower():
+        return EXIT_SHA_MISMATCH, {
+            "step": "first_run",
+            "error": f"registry prior SHA-256 mismatch for '{prior['profile_id']}'",
+        }
+
+    # Pick .basalt pack by free-VRAM rung (fail-closed if below minimum rung).
+    free_vram = hw.get("free_vram_gib", hw.get("vram_gib", 0.0))
+    if args.pack_file:
+        rung_info = {"rung": "explicit", "min_free_vram_gib": 0.0, "pack_file": args.pack_file}
+    else:
+        rung_info = select_pack_for_vram_rung(free_vram)
+        if not rung_info:
+            return EXIT_VALIDATION, {
+                "step": "first_run",
+                "error": f"insufficient free VRAM ({free_vram} GiB) for any Barbatos pack rung (min 8.0 GiB)",
+                "detected_hardware": hw,
+            }
+
+    packs_dir = pathlib.Path(
+        args.packs_dir
+        or os.environ.get("BARBATOS_PACKS_DIR")
+        or os.environ.get("MODESTY_PACKS_DIR")
+        or str(default_packs_dir())
+    ).expanduser()
+    hf_base = (
+        args.hf_base_url
+        or os.environ.get("BARBATOS_HF_BASE_URL")
+        or os.environ.get("MODESTY_HF_BASE_URL")
+        or DEFAULT_HF_BASE_URL
+    )
+
+    # Download & SHA-256 verify pack BEFORE writing active-profile.json or launching barbatos.
+    pack_rc, pack_summary = fetch_pack(
+        pack_file=rung_info["pack_file"],
+        packs_dir=packs_dir,
+        hf_repo=args.hf_repo,
+        hf_base_url=hf_base,
+        pack_url=args.url,
+        expected_sha256=args.expected_sha256,
+        sha256_url=args.sha256_url,
+        timeout_sec=args.timeout_sec,
+        force=args.force,
+    )
+    if pack_rc != 0:
+        return pack_rc, {
+            "step": "first_run",
+            "profile_written": False,
+            "launched": False,
+            "vram_rung": rung_info,
+            "pack": pack_summary,
+            "error": pack_summary.get("error", "pack download/verification failed"),
+        }
+
+    config_dir = pathlib.Path(args.config_dir).expanduser()
+    active_path = config_dir / ACTIVE_PROFILE_NAME
+    ceiling_path = config_dir / TURBOFIT_CEILING_NAME
+
+    active_profile = dict(prior)
+    provenance = dict(active_profile.get("provenance") or {})
+    provenance["source"] = "installer:first-run"
+    provenance["profile_sha256"] = profile_sha
+    provenance["pack_file"] = rung_info["pack_file"]
+    provenance["pack_sha256"] = pack_summary["sha256"]
+    active_profile["provenance"] = provenance
+
+    ceiling = _build_mod19_ceiling(hw, active_profile)
+    _atomic_write_json(active_path, active_profile)
+    _atomic_write_json(ceiling_path, ceiling)
+
+    launch_cmd = [
+        args.barbatos_bin,
+        "serve",
+        "--profile",
+        str(active_path),
+        "--model",
+        str(pack_summary["path"]),
+        "--bind",
+        args.bind,
+    ]
+
+    launched = False
+    pid = None
+    if args.launch:
+        proc = subprocess.Popen(
+            launch_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        ok_health, health_detail = _wait_for_health(args.bind, timeout_sec=args.health_timeout_sec)
+        if not ok_health:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return EXIT_VALIDATION, {
+                "step": "first_run",
+                "profile_written": True,
+                "launched": False,
+                "error": f"barbatos serve failed health check on {args.bind}: {health_detail}",
+                "launch_cmd": launch_cmd,
+            }
+        launched = True
+        pid = proc.pid
+
+    return 0, {
+        "step": "first_run",
+        "detected_hardware": hw,
+        "profile_id": active_profile["profile_id"],
+        "profile_sha256": profile_sha,
+        "vram_rung": rung_info,
+        "pack": pack_summary,
+        "profile_written": True,
+        "paths": {
+            "active_profile": str(active_path),
+            "turbofit_ceiling": str(ceiling_path),
+            "pack": str(pack_summary["path"]),
+        },
+        "launch_cmd": launch_cmd,
+        "launched": launched,
+        "pid": pid,
+        "bind": args.bind,
+    }
+
+
+def cmd_first_run(args: argparse.Namespace) -> int:
+    rc, summary = run_first_run(args)
+    if args.json:
+        print(json.dumps(summary))
+    elif rc == 0:
+        print(
+            f"BARBATOS_FIRST_RUN_OK profile={summary['profile_id']} "
+            f"rung={summary['vram_rung']['rung']} pack={summary['pack']['pack_file']} "
+            f"sha256={summary['pack']['sha256']}"
+        )
+    else:
+        print(summary.get("error", "first-run failed"), file=sys.stderr)
+    return rc
+
+
 def cmd_fetch_pack(args: argparse.Namespace) -> int:
     packs_dir = pathlib.Path(
         args.packs_dir
@@ -829,6 +1041,30 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--force", action="store_true", help="Re-download even if verified pack already exists")
     fetch.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     fetch.set_defaults(func=cmd_fetch_pack)
+
+    fr = sub.add_parser(
+        "first-run",
+        help="MOD-807/809 full fresh-install flow: probe -> match prior -> pick pack by free VRAM -> SHA-256 verify -> atomic profile -> optional serve",
+    )
+    fr.add_argument("--registry", default=str(DEFAULT_REGISTRY), help=f"Priors registry path (default: {DEFAULT_REGISTRY})")
+    fr.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR), help=f"Config directory (default: {DEFAULT_CONFIG_DIR})")
+    fr.add_argument("--packs-dir", default=None, help=f"Destination packs directory (default: {DEFAULT_PACKS_DIR})")
+    fr.add_argument("--model", default=None, help="Optional model affinity hint for prior selection")
+    fr.add_argument("--profile-id", default=None, help="Explicit profile_id override from the registry")
+    fr.add_argument("--pack-file", default=None, help="Optional pack filename override (default: picked by free-VRAM rung)")
+    fr.add_argument("--hf-repo", default=DEFAULT_HF_REPO, help=f"Hugging Face repo ID (default: {DEFAULT_HF_REPO})")
+    fr.add_argument("--hf-base-url", default=None, help=f"HF base URL override (default: {DEFAULT_HF_BASE_URL})")
+    fr.add_argument("--url", default=None, help="Explicit pack download URL override")
+    fr.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest (if omitted, fetches <url>.sha256 and fails closed if absent)")
+    fr.add_argument("--sha256-url", default=None, help="Explicit URL for companion .sha256 digest file")
+    fr.add_argument("--timeout-sec", type=int, default=120, help="HTTP timeout seconds")
+    fr.add_argument("--force", action="store_true", help="Re-download pack even if already verified on disk")
+    fr.add_argument("--barbatos-bin", default="barbatos", help="Barbatos executable path for --launch")
+    fr.add_argument("--bind", default="127.0.0.1:8019", help="Bind address for barbatos serve")
+    fr.add_argument("--launch", action="store_true", default=False, help="Launch `barbatos serve --profile` after verified install")
+    fr.add_argument("--health-timeout-sec", type=float, default=15.0, help="Seconds to wait for /health when --launch is set")
+    fr.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    fr.set_defaults(func=cmd_first_run)
 
     return ap
 

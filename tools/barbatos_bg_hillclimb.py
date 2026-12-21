@@ -92,14 +92,19 @@ def wait_for_sustained_idle(
         if step > 0:
             sleep_fn(min(step, remaining))
         else:
-            # Zero-poll test mode: run one verification sample if window == 0, else exit cleanly.
-            if window_sec <= 0:
-                return True, samples
-            break
-    return True, samples
+            # Zero-poll mode is only permitted when window_sec <= 0; fail closed otherwise
+            # so callers cannot bypass a sustained idle window by passing --idle-poll-sec 0.
+            return (window_sec <= 0), samples
 
 
-def validate_session_caps(bind: str, max_trials: int, max_minutes: float, min_gain_pct: float) -> Optional[str]:
+def validate_session_caps(
+    bind: str,
+    max_trials: int,
+    max_minutes: float,
+    min_gain_pct: float,
+    idle_window_sec: float = DEFAULT_IDLE_WINDOW_SEC,
+    idle_poll_sec: float = DEFAULT_IDLE_POLL_SEC,
+) -> Optional[str]:
     if bind != SCRATCH_BIND:
         return f"scratch bind must be strictly '{SCRATCH_BIND}' (got '{bind}'); live server must remain untouched"
     if max_trials < 1 or max_trials > MAX_TRIALS_CAP:
@@ -108,6 +113,10 @@ def validate_session_caps(bind: str, max_trials: int, max_minutes: float, min_ga
         return f"max_minutes must be in (0, {MAX_MINUTES_CAP}] (got {max_minutes})"
     if min_gain_pct < MIN_GAIN_PCT_REQUIRED:
         return f"min_gain_pct must be >= {MIN_GAIN_PCT_REQUIRED}% (got {min_gain_pct})"
+    if idle_window_sec < 0:
+        return f"idle_window_sec must be >= 0 (got {idle_window_sec})"
+    if idle_window_sec > 0 and idle_poll_sec <= 0:
+        return f"idle_poll_sec must be > 0 when idle_window_sec > 0 (got {idle_poll_sec})"
     return None
 
 
@@ -169,8 +178,15 @@ def run_background_session(
             "hint": f"Pass --background-hillclimb or set {ENV_OPT_IN}=1 to enable.",
         }
 
-    # 2. Hard cap validation (12 trials, 10 minutes, 127.0.0.1:8123 only, >=1% gain)
-    cap_err = validate_session_caps(args.bind, args.max_trials, args.max_minutes, args.min_gain_pct)
+    # 2. Hard cap validation (12 trials, 10 minutes, 127.0.0.1:8123 only, >=1% gain, positive idle poll)
+    cap_err = validate_session_caps(
+        args.bind,
+        args.max_trials,
+        args.max_minutes,
+        args.min_gain_pct,
+        idle_window_sec=args.idle_window_sec,
+        idle_poll_sec=args.idle_poll_sec,
+    )
     if cap_err:
         return EXIT_VALIDATION, {
             "step": "background_hillclimb",
@@ -270,12 +286,13 @@ def run_background_session(
             }
 
         raw_receipt = json.loads(raw_receipt_path.read_text(encoding="utf-8"))
-        # Parity canary must be explicitly true to allow promotion; dry-run never promotes unless explicitly marked.
+        # Parity canary must be explicitly true to allow promotion; --dry-run never promotes.
         parity_passed = raw_receipt.get("parity_canary_passed") is True
         raw_receipt["mode"] = "background_hillclimb"
         raw_receipt["scratch_bind"] = SCRATCH_BIND
         raw_receipt["live_server_untouched"] = True
         raw_receipt["idle_samples"] = len(idle_samples)
+        raw_receipt["dry_run"] = bool(args.dry_run)
         raw_receipt["hard_caps"] = {
             "max_trials": args.max_trials,
             "max_minutes": args.max_minutes,
@@ -284,8 +301,11 @@ def run_background_session(
         }
 
         promoted = False
-        promote_reason = "parity_canary_not_passed"
-        if parity_passed:
+        if args.dry_run:
+            promote_reason = "dry_run"
+        elif not parity_passed:
+            promote_reason = "parity_canary_not_passed"
+        else:
             promo_args = argparse.Namespace(
                 candidate_profile=str(cand_profile_path),
                 candidate_receipt=str(raw_receipt_path),

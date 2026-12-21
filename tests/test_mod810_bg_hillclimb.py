@@ -113,6 +113,57 @@ class TestMod810And811BackgroundHillclimb(unittest.TestCase):
             # >10 minutes rejected
             rc, s = bg.run_background_session(self._base_args(p / "cfg", p / "rcpt", max_minutes=10.5), env={})
             self.assertEqual(rc, bg.EXIT_VALIDATION)
+            # zero idle poll with positive idle window rejected (fail-closed)
+            rc, s = bg.run_background_session(
+                self._base_args(p / "cfg", p / "rcpt", idle_window_sec=60.0, idle_poll_sec=0.0), env={}
+            )
+            self.assertEqual(rc, bg.EXIT_VALIDATION)
+            ok, samples = bg.wait_for_sustained_idle(
+                window_sec=60.0, poll_sec=0.0, probe_fn=lambda: (True, {"idle_ready": True})
+            )
+            self.assertFalse(ok)
+            self.assertEqual(len(samples), 1)
+
+    def test_dry_run_never_promotes_even_with_passing_parity_and_large_gain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg_dir = root / "cfg"
+            rcpt_dir = root / "receipts"
+            cfg_dir.mkdir()
+            incumbent = _make_profile("incumbent-v1", composite_score=100.0)
+            active_path = cfg_dir / barbatos_install.ACTIVE_PROFILE_NAME
+            active_path.write_text(json.dumps(incumbent, indent=2), encoding="utf-8")
+            incumbent_before = active_path.read_text(encoding="utf-8")
+
+            now_box = [0.0]
+
+            def fake_tuner_big_win(**kw):
+                cand = _make_profile("cand-dry-win", composite_score=125.0)
+                kw["out_profile"].write_text(json.dumps(cand), encoding="utf-8")
+                kw["out_receipt"].write_text(
+                    json.dumps({
+                        "parity_canary_passed": True,
+                        "trials_run": 3,
+                        "winning_scorecard": {"composite_score": 125.0},
+                    }),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+            args = self._base_args(cfg_dir, rcpt_dir, dry_run=True)
+            rc, summary = bg.run_background_session(
+                args,
+                env={},
+                probe_fn=lambda: (True, {"idle_ready": True}),
+                sleep_fn=lambda dt: now_box.__setitem__(0, now_box[0] + dt),
+                monotonic_fn=lambda: now_box[0],
+                tuner_runner=fake_tuner_big_win,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(summary["ran"])
+            self.assertFalse(summary["promoted"])
+            self.assertEqual(summary["promote_reason"], "dry_run")
+            self.assertEqual(active_path.read_text(encoding="utf-8"), incumbent_before)
 
     def test_idle_gate_blocks_when_busy_hot_or_battery(self) -> None:
         with tempfile.TemporaryDirectory() as td:
