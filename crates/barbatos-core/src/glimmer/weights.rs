@@ -772,6 +772,18 @@ impl GlimmerLtCtx {
             },
         )
     }
+
+    /// Prewarm one BF16xBF16->F32 GEMM bucket (idempotent; call before CUDA graph capture).
+    pub fn prewarm_bf16(&self, rows: usize, out_dim: usize, in_dim: usize) -> Result<()> {
+        check_rc("barbatos_glimmer_lt_bf16_prewarm", unsafe {
+            ffi::barbatos_glimmer_lt_bf16_prewarm(
+                self.raw_ctx(),
+                rows as i32,
+                out_dim as i32,
+                in_dim as i32,
+            )
+        })
+    }
 }
 
 impl Drop for GlimmerLtCtx {

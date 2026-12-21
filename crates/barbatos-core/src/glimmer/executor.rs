@@ -2937,14 +2937,17 @@ impl GlimmerExecutor {
             commits.push((slot, pos_i as usize, verdict.n_commit, base));
         }
 
-        // 6. Commit the valid tap rows `0..n_commit` for each slot so the
-        //    drafter's committed length equals the target slot's new `pos`.
+        // 6. Commit the valid tap rows `0..n_commit` across all slots in ONE
+        //    batched DFlash-2 fc + 5-layer K/V pass so the drafter weights are
+        //    read once per step instead of B times.
         let tap_stride = self.scratch.max_rows;
         if let Some(tap_out) = self.scratch.tap_out.as_ref() {
             let df2 = self
                 .dflash2
                 .as_mut()
                 .ok_or_else(|| anyhow!("glimmer dflash2 speculative: drafter not loaded"))?;
+            let mut batch_segments: Vec<(usize, usize, usize, usize)> =
+                Vec::with_capacity(commits.len());
             for (slot, pos_start, n_commit, row0) in commits {
                 if n_commit == 0 || slot >= df2.ring_slots() {
                     continue;
@@ -2963,13 +2966,13 @@ impl GlimmerExecutor {
                         continue;
                     }
                 }
-                df2.commit_taps_tap_major(
-                    slot,
-                    pos_start,
-                    n_commit,
+                batch_segments.push((slot, pos_start, n_commit, row0));
+            }
+            if !batch_segments.is_empty() {
+                df2.commit_taps_tap_major_batch(
+                    &batch_segments,
                     tap_out,
                     tap_stride,
-                    row0,
                     &self.stream,
                 )?;
             }
@@ -3952,7 +3955,8 @@ mod tests {
         assert_eq!(p15.draft_k, 15);
         assert_eq!(p15.rows, 16);
 
-        // Batched adaptive K (B=16 cap 4; B=4 cap 10 with rate 0.5 -> 10/2=5).
+        // Batched adaptive K (B=16 cap 4; B=4 stays in 12..=15 to fill the free
+        // M=64 cuBLASLt verify tile, capped by max_k; B=8 halves 6 -> 3 at rate 0.5).
         let b16 = spec_slots(16, 10, 100);
         let c16 = vec![10usize; 16];
         let p = can_speculate_batch(true, &b16, &c16, 4096, 512, 16, 8, 0.9, 16).unwrap();
@@ -3961,7 +3965,14 @@ mod tests {
         let b4 = spec_slots(4, 10, 100);
         let c4 = vec![10usize; 4];
         let p = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 8, 0.5, 16).unwrap();
-        assert_eq!(p.draft_k, 5);
+        assert_eq!(p.draft_k, 8, "B=4 low-rate adaptive 12 capped by max_k 8");
+        let p15 = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 15, 0.5, 16).unwrap();
+        assert_eq!(p15.draft_k, 12);
+        assert_eq!(p15.rows, 4 * 13);
+        let b8 = spec_slots(8, 10, 100);
+        let c8 = vec![10usize; 8];
+        let p8 = can_speculate_batch(true, &b8, &c8, 4096, 512, 16, 12, 0.5, 16).unwrap();
+        assert_eq!(p8.draft_k, 3);
 
         // min_remaining_budget - 1 caps k.
         let tight = spec_slots(1, 10, 3);
