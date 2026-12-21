@@ -55,14 +55,59 @@ from barbatos_tune import (  # noqa: E402
     select_starting_prior,
 )
 
+def default_config_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos config/profile dir (MOD-808: %LOCALAPPDATA%\\Barbatos on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_CONFIG_DIR") or env_map.get("MODESTY_BARBATOS_CONFIG_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos"
+    xdg_cfg = (env_map.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg_cfg:
+        return pathlib.Path(xdg_cfg).expanduser() / "barbatos"
+    return (home or pathlib.Path.home()) / ".config" / "barbatos"
+
+
+def default_packs_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos packs dir (MOD-808: %LOCALAPPDATA%\\Barbatos\\packs on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_PACKS_DIR") or env_map.get("MODESTY_PACKS_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos" / "packs"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos" / "packs"
+    xdg_data = (env_map.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        return pathlib.Path(xdg_data).expanduser() / "barbatos" / "packs"
+    return (home or pathlib.Path.home()) / ".local" / "share" / "barbatos" / "packs"
+
+
 DEFAULT_REGISTRY = _REPO_ROOT / "profiles" / "initial-priors.v1.json"
-DEFAULT_CONFIG_DIR = pathlib.Path.home() / ".config" / "barbatos"
-DEFAULT_PACKS_DIR = pathlib.Path.home() / ".local" / "share" / "barbatos" / "packs"
+DEFAULT_CONFIG_DIR = default_config_dir()
+DEFAULT_PACKS_DIR = default_packs_dir()
 DEFAULT_HF_BASE_URL = "https://huggingface.co"
 DEFAULT_HF_REPO = "lEWFkRAD/Barbatos-Packs"
 ACTIVE_PROFILE_NAME = "active-profile.json"
 TURBOFIT_CEILING_NAME = "turbofit-ceiling.json"
-HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 
 # MOD-19 idle-check gates (docs/INSTALLER-TURBOFIT-INTEGRATION.md section 4).
 IDLE_UTIL_MAX_PCT = 15.0
@@ -857,13 +902,25 @@ def _resolve_expected_sha256(
     sha256_url: Optional[str],
     pack_url: str,
     timeout_sec: int,
+    *,
+    allow_unauthenticated_sidecar: bool = False,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Resolve and validate expected 64-hex SHA-256, failing closed if absent."""
+    """Resolve and validate expected 64-hex SHA-256, failing closed if absent.
+
+    Same-origin ``.sha256`` sidecars are NOT trusted by default; callers must
+    provide ``explicit_sha`` (or opt in explicitly via ``allow_unauthenticated_sidecar``).
+    """
     if explicit_sha:
         cleaned = explicit_sha.strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
             return None, f"invalid --expected-sha256 format: '{explicit_sha}'"
         return cleaned, None
+
+    if not allow_unauthenticated_sidecar:
+        return None, (
+            "expected SHA-256 pin is required (pass --expected-sha256 or pin digest in profile; "
+            "pass --allow-unauthenticated-sidecar only for unpinned testing)"
+        )
 
     probe_url = sha256_url or f"{pack_url}.sha256"
     try:
@@ -877,10 +934,11 @@ def _resolve_expected_sha256(
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return None, f"failed to fetch expected SHA-256 from {probe_url}: {exc}"
 
-    m = HEX64_RE.search(text)
-    if not m:
-        return None, f"no valid 64-hex SHA-256 found in {probe_url}"
-    return m.group(1).lower(), None
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    first_token = first_line.split()[0].lower() if first_line else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", first_token):
+        return None, f"no valid 64-hex SHA-256 token on first line of {probe_url}"
+    return first_token, None
 
 
 def _download_and_hash_part(
@@ -937,6 +995,7 @@ def fetch_pack(
     pack_url: Optional[str] = None,
     expected_sha256: Optional[str] = None,
     sha256_url: Optional[str] = None,
+    allow_unauthenticated_sidecar: bool = False,
     out_name: Optional[str] = None,
     timeout_sec: int = 120,
     force: bool = False,
@@ -961,7 +1020,11 @@ def fetch_pack(
     )
 
     expected_sha, sha_err = _resolve_expected_sha256(
-        expected_sha256, sha256_url, resolved_url, timeout_sec
+        expected_sha256,
+        sha256_url,
+        resolved_url,
+        timeout_sec,
+        allow_unauthenticated_sidecar=allow_unauthenticated_sidecar,
     )
     if expected_sha is None:
         return EXIT_SHA_MISMATCH, {
@@ -1074,6 +1137,7 @@ def cmd_fetch_pack(args: argparse.Namespace) -> int:
         pack_url=args.url,
         expected_sha256=args.expected_sha256,
         sha256_url=args.sha256_url,
+        allow_unauthenticated_sidecar=bool(getattr(args, "allow_unauthenticated_sidecar", False)),
         out_name=args.out_name,
         timeout_sec=args.timeout_sec,
         force=args.force,
@@ -1179,8 +1243,9 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--hf-repo", default=DEFAULT_HF_REPO, help=f"Hugging Face repo ID (default: {DEFAULT_HF_REPO})")
     fetch.add_argument("--hf-base-url", default=None, help=f"HF base URL override (default: {DEFAULT_HF_BASE_URL})")
     fetch.add_argument("--url", default=None, help="Explicit pack download URL override")
-    fetch.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest (if omitted, fetches <url>.sha256 and fails closed if absent)")
-    fetch.add_argument("--sha256-url", default=None, help="Explicit URL for companion .sha256 digest file")
+    fetch.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest (required unless --allow-unauthenticated-sidecar is explicitly set)")
+    fetch.add_argument("--sha256-url", default=None, help="Explicit URL for companion .sha256 digest file (requires --allow-unauthenticated-sidecar)")
+    fetch.add_argument("--allow-unauthenticated-sidecar", action="store_true", help="Allow trusting a same-origin .sha256 sidecar when --expected-sha256 is omitted")
     fetch.add_argument("--packs-dir", default=None, help=f"Destination packs directory (default: {DEFAULT_PACKS_DIR})")
     fetch.add_argument("--out-name", default=None, help="Optional output filename inside --packs-dir")
     fetch.add_argument("--timeout-sec", type=int, default=120, help="HTTP timeout seconds")

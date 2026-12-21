@@ -388,6 +388,7 @@ def _run_single_model_round(
     hf_base_url: str,
     barbatos_bin: str,
     expected_sha_override: Optional[str] = None,
+    allow_unauthenticated_sidecar: bool = False,
 ) -> Dict[str, Any]:
     spec = MODEL_PACK_SPECS[model_key]
     pack_file = spec["pack_file"]
@@ -408,6 +409,8 @@ def _run_single_model_round(
         ]
         if expected_sha_override:
             fetch_args.extend(["--expected-sha256", expected_sha_override])
+        elif allow_unauthenticated_sidecar:
+            fetch_args.append("--allow-unauthenticated-sidecar")
         rc, out, err = _run_install_cli(fetch_args)
         if rc != 0:
             raise RuntimeError(f"[{round_tag}] fetch-pack failed (rc={rc}): {err or out}")
@@ -636,6 +639,8 @@ def run_install_loop(
     config_dir: Optional[pathlib.Path] = None,
     barbatos_bin: str = "barbatos",
     hf_base_url: Optional[str] = None,
+    expected_shas: Optional[Dict[str, str]] = None,
+    allow_unauthenticated_sidecar: bool = False,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run install/uninstall/reinstall loop in --isolated or --live mode."""
     models = ["muse-glimmer", "qwen4"] if model_arg == "both" else [model_arg]
@@ -691,6 +696,8 @@ def run_install_loop(
             try:
                 for mk in models:
                     try:
+                        blob = blobs[MODEL_PACK_SPECS[mk]["pack_file"]]
+                        pinned_sha = (expected_shas or {}).get(mk) or hashlib.sha256(blob).hexdigest()
                         res = _run_single_model_round(
                             model_key=mk,
                             isolated=True,
@@ -699,6 +706,8 @@ def run_install_loop(
                             registry_path=registry_path,
                             hf_base_url=mock_hf_url,
                             barbatos_bin=str(mock_bin),
+                            expected_sha_override=pinned_sha,
+                            allow_unauthenticated_sidecar=allow_unauthenticated_sidecar,
                         )
                         model_runs.append(res)
                     except Exception as exc:
@@ -708,10 +717,8 @@ def run_install_loop(
                 srv.shutdown()
                 srv.server_close()
     else:
-        live_packs = packs_dir or pathlib.Path(
-            os.environ.get("BARBATOS_PACKS_DIR") or (pathlib.Path.home() / ".local" / "share" / "barbatos" / "packs")
-        )
-        live_cfg = config_dir or pathlib.Path.home() / ".config" / "barbatos"
+        live_packs = packs_dir or bi.default_packs_dir()
+        live_cfg = config_dir or bi.default_config_dir()
         resolved_hf = hf_base_url or os.environ.get("BARBATOS_HF_BASE_URL") or bi.DEFAULT_HF_BASE_URL
         for mk in models:
             try:
@@ -723,6 +730,8 @@ def run_install_loop(
                     registry_path=registry_path,
                     hf_base_url=resolved_hf,
                     barbatos_bin=barbatos_bin,
+                    expected_sha_override=(expected_shas or {}).get(mk),
+                    allow_unauthenticated_sidecar=allow_unauthenticated_sidecar,
                 )
                 model_runs.append(res)
             except Exception as exc:
@@ -730,6 +739,15 @@ def run_install_loop(
                 anomalies.append(f"{mk}: {exc}")
 
     verdict = "PASS" if exit_code == 0 and len(model_runs) == len(models) else "FAIL"
+    zero_kill_invariant = (
+        verdict == "PASS"
+        and all(g.get("passed") for g in gates)
+        and all(
+            mr.get("verdict") == "PASS"
+            and all(p.get("status") == "PASS" for p in (mr.get("phases") or {}).values())
+            for mr in model_runs
+        )
+    )
     report_id = f"mod874-install-loop-{mode_str}-{model_arg}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     summary: Dict[str, Any] = {
         "report_id": report_id,
@@ -740,7 +758,7 @@ def run_install_loop(
         "model_arg": model_arg,
         "verdict": verdict,
         "exit_code": exit_code,
-        "zero_kill_invariant": True,
+        "zero_kill_invariant": zero_kill_invariant,
         "gates": gates,
         "detected_hardware": hw,
         "model_runs": model_runs,
@@ -786,6 +804,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--config-dir", type=pathlib.Path, default=None)
     ap.add_argument("--barbatos-bin", default="barbatos")
     ap.add_argument("--hf-base-url", default=None)
+    ap.add_argument("--allow-unauthenticated-sidecar", action="store_true", help="Explicitly allow unpinned .sha256 sidecar fallback in --live mode")
     ap.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     return ap
 
@@ -802,6 +821,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         config_dir=args.config_dir,
         barbatos_bin=args.barbatos_bin,
         hf_base_url=args.hf_base_url,
+        allow_unauthenticated_sidecar=bool(args.allow_unauthenticated_sidecar),
     )
     if args.json:
         print(json.dumps(summary, indent=2))
