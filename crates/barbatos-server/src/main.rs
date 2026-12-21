@@ -1,4 +1,5 @@
 mod dsv41_server;
+mod embeddings;
 mod glimmer_server;
 mod multimodal;
 mod profile;

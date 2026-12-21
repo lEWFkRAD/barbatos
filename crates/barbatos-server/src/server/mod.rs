@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use crate::embeddings::{build_response, EmbeddingsLane, EmbeddingsRequest};
 use barbatos_core::{BarbatosEngine, Qwen4PeerRuntime};
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_tir::TirSecurityGate;
@@ -160,12 +161,15 @@ impl ServerBackend {
 pub struct AppState {
     pub backend: ServerBackend,
     pub gpu_temp: GpuTempCache,
+    /// Auxiliary encode-only lane (MOD-1075); independent of the generation backend.
+    pub embeddings: Arc<EmbeddingsLane>,
 }
 
 fn build_router_with_backend(backend: ServerBackend) -> Router {
     let state = AppState {
         backend,
         gpu_temp: GpuTempCache::new(),
+        embeddings: Arc::new(EmbeddingsLane::from_env()),
     };
 
     let mut inference_routes = Router::new()
@@ -176,6 +180,10 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
         .route(
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        )
+        .route(
+            "/v1/embeddings",
+            post(embeddings).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
         );
     if let Some(cors) = configured_cors_layer() {
         inference_routes = inference_routes.layer(cors);
@@ -265,6 +273,75 @@ pub(crate) async fn shutdown_signal() {
         _ = terminate => {
             println!("barbatos received SIGTERM, shutting down gracefully...");
         }
+    }
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075).
+/// Encode-only auxiliary lane: no generation, no KV-slot use.
+async fn embeddings(
+    State(st): State<AppState>,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
+    let lane = &st.embeddings;
+    if !lane.config.enabled {
+        return Err(openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "embeddings_disabled",
+            "embeddings lane is disabled (BARBATOS_EMBEDDINGS_ENABLED=false)",
+        ));
+    }
+    if let Some(fmt) = req.encoding_format.as_deref() {
+        if fmt != "float" {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_encoding_format",
+                format!("encoding_format must be \"float\", got {fmt:?}"),
+            ));
+        }
+    }
+    let inputs = match req.inputs() {
+        Ok(i) => i,
+        Err(m) => {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_input",
+                m,
+            ))
+        }
+    };
+    if inputs.len() > lane.config.max_inputs {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "too_many_inputs",
+            format!(
+                "{} inputs exceeds max {} per request",
+                inputs.len(),
+                lane.config.max_inputs
+            ),
+        ));
+    }
+    // Blocking-task encode: CPU-bound hashing must not stall SSE streams.
+    let lane_clone = Arc::clone(lane);
+    let resp = tokio::task::spawn_blocking(move || build_response(&lane_clone, &inputs, req.dimensions))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": e.to_string(), "type": "server_error", "code": "embeddings_panic"}})),
+            )
+        })?;
+    match resp {
+        Ok(r) => Ok(Json(r)),
+        Err(m) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_dimensions",
+            m,
+        )),
     }
 }
 
