@@ -501,15 +501,17 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
     active_path = config_dir / ACTIVE_PROFILE_NAME
     out_receipt = pathlib.Path(args.out_receipt).expanduser()
     scratch_bind = str(getattr(args, "scratch_bind", "127.0.0.1:8123"))
-    # Never touch the live serving endpoint; scratch bind must be distinct.
+    # Never touch the live serving endpoint; scratch bind must be loopback-only.
     try:
         _host, _port_s = scratch_bind.rsplit(":", 1)
-        assert int(_port_s) == 8123, f"scratch bind must be 127.0.0.1:8123, got {scratch_bind}"
+        assert _host == "127.0.0.1" and int(_port_s) == 8123, \
+            f"scratch bind must be 127.0.0.1:8123, got {scratch_bind}"
     except Exception:
         assert False, f"invalid scratch bind {scratch_bind!r} (expected 127.0.0.1:8123)"
     min_gain_pct = float(args.min_gain_pct)
-    max_trials = int(args.max_trials)
-    timeout = int(getattr(args, "timeout", 600))
+    # One-shot session: same hard caps as the background runner (PR #59).
+    max_trials = min(int(args.max_trials), 12)
+    timeout = min(int(getattr(args, "timeout", 600)), 600)
     requested_dry_run = bool(getattr(args, "dry_run", False)) and not bool(getattr(args, "live", False))
     before_sha = _sha256_file(active_path)
 
