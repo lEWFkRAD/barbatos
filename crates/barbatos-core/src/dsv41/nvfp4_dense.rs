@@ -672,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real CUDA/C++ dsv41 FFI (not available under CPU fake-nvcc stub)"]
     fn cpp_host_decode_and_gemm_parity() {
         use std::ffi::c_void;
         use barbatos_cuda_sys::ffi;
