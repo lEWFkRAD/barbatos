@@ -2516,6 +2516,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real DFlash-2 pack at /data/packs/Muse-Glimmer-1.5-30B-DFlash2-NVFP4.basalt"]
     fn real_pack_metadata_matches_glimmer_dflash2_weights() {
         let pack_path = Path::new(DF2_PACK_PATH);
         assert!(
