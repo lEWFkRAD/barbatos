@@ -3654,7 +3654,9 @@ impl Qwen4Executor {
 
         // 1. Draft `n_drafts` tokens per decode lane (Prompt-Lookup -> DFlash2 single/batch graph).
         let rt_cfg = super::runtime_config::global();
+        let prof_b = rt_cfg.batch_prof;
         let conf_trim = rt_cfg.conf_trim;
+        let need_shadow = prof_b || conf_trim;
         let allow_lookup = !rt_cfg.disable_lookup;
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
@@ -3689,7 +3691,7 @@ impl Qwen4Executor {
                     n_drafts,
                     &backend,
                 )?;
-                if conf_trim {
+                if need_shadow {
                     shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                 }
                 drafts_opt[bi] = Some(d_ids);
@@ -3713,7 +3715,7 @@ impl Qwen4Executor {
                     );
                 }
                 for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts) {
-                    if conf_trim {
+                    if need_shadow {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                     }
                     drafts_opt[bi] = Some(d_ids);
@@ -4123,6 +4125,38 @@ impl Qwen4Executor {
             }
         }
 
+        // Shadow-only: pair confidence by original lane index against verified
+        // keep_len (anchor excluded in the helper). Aggregates only — no scores
+        // or token IDs are written to logs.
+        if prof_b {
+            let summary =
+                ShadowBatchSummary::from_batch(b_len, &gpu_indices, &shadow, &keep_lens_h);
+            if summary.all_gpu_invalid {
+                tracing::warn!(
+                    b_len,
+                    n_drafts,
+                    invalid = summary.invalid,
+                    df2_batch_conf = self.df2_batch_conf,
+                    "qwen4 batch shadow confidence (mixed): all GPU lanes produced invalid/out-of-range scores (expected len==n_drafts in 0.0..=1.0)"
+                );
+            }
+            eprintln!(
+                "[qwen4-shadow] mixed=1 B={b_len} drafts={n_drafts} lookup={} invalid={} scored={} proposed={} accepted={} omitted_accepted={} retention={:.1}%{}",
+                summary.lookup,
+                summary.invalid,
+                summary.scored,
+                summary.proposed,
+                summary.accepted,
+                summary.omitted_accepted,
+                summary.retention_pct(),
+                if summary.all_gpu_invalid {
+                    " WARNING=all_gpu_scores_invalid"
+                } else {
+                    ""
+                }
+            );
+        }
+
         Ok(results)
     }
 }
@@ -4222,8 +4256,13 @@ impl ShadowBatchSummary {
         let (mut scored, mut proposed, mut accepted, mut omitted_accepted) = (0, 0, 0, 0);
         for &bi in gpu_indices {
             if let Some(keep) = shadow.get(bi).copied().flatten() {
+                // Missing verified keep_len (short array) -> no scored contribution;
+                // counted as invalid below via `gpu_indices.len() - scored`.
+                let Some(&keep_len) = keep_lens_h.get(bi) else {
+                    continue;
+                };
                 // `keep_lens_h[bi]` includes the anchor token; subtract 1 for accepted drafts only.
-                let actual = (keep_lens_h[bi] as usize).saturating_sub(1);
+                let actual = (keep_len as usize).saturating_sub(1);
                 scored += 1;
                 proposed += keep;
                 accepted += actual;
@@ -4530,6 +4569,47 @@ mod bm_draft_tests {
         assert_eq!(lookup_only.lookup, 2);
         assert_eq!(lookup_only.invalid, 0);
         assert!(!lookup_only.all_gpu_invalid);
+    }
+
+    #[test]
+    fn bm_shadow_summary_full_partial_rejection_and_missing_not_low() {
+        // Full rejection: keep_len==1 is only the anchor -> 0 accepted drafts,
+        // proposed 2 drafts are not "omitted" (nothing was accepted beyond them).
+        let full = ShadowBatchSummary::from_batch(1, &[0], &[Some(2)], &[1]);
+        assert_eq!(full.scored, 1);
+        assert_eq!(full.proposed, 2);
+        assert_eq!(full.accepted, 0);
+        assert_eq!(full.omitted_accepted, 0);
+        assert_eq!(full.retention_pct(), 100.0);
+
+        // Partial rejection: proposed 3, keep_len 3 -> 2 accepted drafts, none omitted.
+        let partial = ShadowBatchSummary::from_batch(1, &[0], &[Some(3)], &[3]);
+        assert_eq!(partial.accepted, 2);
+        assert_eq!(partial.omitted_accepted, 0);
+
+        // Accepted beyond the proposed prefix: proposed 1, keep_len 4 -> 3 accepted,
+        // 2 omitted by the shadow prefix.
+        let over = ShadowBatchSummary::from_batch(1, &[0], &[Some(1)], &[4]);
+        assert_eq!(over.accepted, 3);
+        assert_eq!(over.omitted_accepted, 2);
+        assert!((over.retention_pct() - 100.0 / 3.0).abs() < 1e-6);
+
+        // Missing/invalid scores are NOT low confidence: no proposed/accepted
+        // contribution at all, counted separately as `invalid`.
+        let missing = ShadowBatchSummary::from_batch(1, &[0], &[None], &[5]);
+        assert_eq!(missing.scored, 0);
+        assert_eq!(missing.invalid, 1);
+        assert_eq!(missing.proposed, 0);
+        assert_eq!(missing.accepted, 0);
+        assert!(!missing.all_gpu_invalid || missing.scored == 0);
+
+        // Short keep_lens_h must not panic; lanes without a verified keep_len
+        // contribute no scored/accepted counts (treated as invalid).
+        let short = ShadowBatchSummary::from_batch(2, &[0, 1], &[Some(2), Some(2)], &[4]);
+        assert_eq!(short.scored, 1);
+        assert_eq!(short.proposed, 2);
+        assert_eq!(short.accepted, 3);
+        assert_eq!(short.invalid, 1);
     }
 
     #[test]
