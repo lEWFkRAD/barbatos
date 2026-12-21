@@ -668,6 +668,78 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         self.assertEqual(cfg.parts[-1], "Barbatos")
         self.assertEqual(packs.parts[-2:], ("Barbatos", "packs"))
 
+    def test_fetch_pack_rejects_disallowed_schemes_redirects_max_bytes_and_backslash(self) -> None:
+        pack_bytes = b"BASALTMF\x02" * 64
+        good_sha = hashlib.sha256(pack_bytes).hexdigest()
+        packs_dir = self.tmp_path / "sec_packs"
+
+        # 1. Backslash traversal rejected even when --out-name is provided
+        rc_bs, sum_bs = bi.fetch_pack(
+            pack_file=r"foo\..\bar.basalt",
+            packs_dir=packs_dir,
+            expected_sha256=good_sha,
+            out_name="safe.basalt",
+        )
+        self.assertEqual(rc_bs, bi.EXIT_VALIDATION)
+        self.assertIn("invalid pack subpath", sum_bs["error"])
+
+        # 2. Disallowed URL schemes (file:// and non-loopback http://)
+        for bad_url in (
+            (self.tmp_path / "local.basalt").as_uri(),
+            "http://example.com/pack.basalt",
+            "ftp://example.com/pack.basalt",
+        ):
+            rc_u, sum_u = bi.fetch_pack(
+                pack_file="pack.basalt",
+                packs_dir=packs_dir,
+                pack_url=bad_url,
+                expected_sha256=good_sha,
+            )
+            self.assertEqual(rc_u, bi.EXIT_VALIDATION, msg=bad_url)
+            self.assertIn("unsupported pack URL scheme/host", sum_u["error"])
+
+        # 3. Redirect to non-loopback http:// rejected and oversized download capped
+        srv, base_url = _start_test_hf_server({
+            "/lEWFkRAD/Barbatos-Packs/resolve/main/big.basalt": (200, pack_bytes),
+        })
+        try:
+            rc_big, sum_big = bi.fetch_pack(
+                pack_file="big.basalt",
+                packs_dir=packs_dir,
+                hf_base_url=base_url,
+                expected_sha256=good_sha,
+                max_bytes=16,
+            )
+            self.assertEqual(rc_big, bi.EXIT_VALIDATION)
+            self.assertIn("max_bytes", sum_big["error"])
+            self.assertFalse((packs_dir / "big.basalt").exists())
+            self.assertEqual(list(packs_dir.glob("*.part")), [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://example.com/evil.basalt")
+                self.end_headers()
+
+        redir_srv = _ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        try:
+            rc_r, sum_r = bi.fetch_pack(
+                pack_file="redir.basalt",
+                packs_dir=packs_dir,
+                pack_url=f"http://127.0.0.1:{redir_srv.server_address[1]}/redir.basalt",
+                expected_sha256=good_sha,
+            )
+            self.assertEqual(rc_r, bi.EXIT_VALIDATION)
+            self.assertIn("unsupported pack URL scheme/host", sum_r["error"])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

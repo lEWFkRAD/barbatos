@@ -108,6 +108,7 @@ DEFAULT_HF_BASE_URL = "https://huggingface.co"
 DEFAULT_HF_REPO = "lEWFkRAD/Barbatos-Packs"
 ACTIVE_PROFILE_NAME = "active-profile.json"
 TURBOFIT_CEILING_NAME = "turbofit-ceiling.json"
+DEFAULT_MAX_PACK_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB safety cap
 
 # MOD-19 idle-check gates (docs/INSTALLER-TURBOFIT-INTEGRATION.md section 4).
 IDLE_UTIL_MAX_PCT = 15.0
@@ -897,6 +898,28 @@ def _sha256_file(path: pathlib.Path, chunk_bytes: int = 1024 * 1024) -> str:
     return h.hexdigest().lower()
 
 
+def _validate_pack_url(url: str) -> None:
+    """Allow https:// URLs or loopback http:// URLs (for local tests) only."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not host:
+            raise ValueError(f"pack URL missing host: {url}")
+        return
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return
+    raise ValueError(
+        f"unsupported pack URL scheme/host '{url}': require https:// (or loopback http:// for local tests)"
+    )
+
+
+class _SafePackRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_pack_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _resolve_expected_sha256(
     explicit_sha: Optional[str],
     sha256_url: Optional[str],
@@ -924,12 +947,15 @@ def _resolve_expected_sha256(
 
     probe_url = sha256_url or f"{pack_url}.sha256"
     try:
+        _validate_pack_url(probe_url)
+        opener = urllib.request.build_opener(_SafePackRedirectHandler)
         req = urllib.request.Request(
             probe_url,
             headers={"User-Agent": "barbatos-install/1.0"},
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            _validate_pack_url(resp.geturl())
             text = resp.read(4096).decode("utf-8", errors="replace")
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return None, f"failed to fetch expected SHA-256 from {probe_url}: {exc}"
@@ -946,19 +972,29 @@ def _download_and_hash_part(
     part_path: pathlib.Path,
     timeout_sec: int,
     chunk_bytes: int = 1024 * 1024,
+    max_bytes: int = DEFAULT_MAX_PACK_BYTES,
 ) -> Tuple[str, int]:
     """Stream download into part_path, fsync, and return (sha256_hex, size_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    _validate_pack_url(pack_url)
     h = hashlib.sha256()
     total_bytes = 0
+    opener = urllib.request.build_opener(_SafePackRedirectHandler)
     req = urllib.request.Request(
         pack_url,
         headers={"User-Agent": "barbatos-install/1.0"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    with opener.open(req, timeout=timeout_sec) as resp:
+        _validate_pack_url(resp.geturl())
         content_len = resp.headers.get("Content-Length")
         if content_len and content_len.isdigit():
             expected_len = int(content_len)
+            if expected_len > max_bytes:
+                raise ValueError(
+                    f"pack Content-Length {expected_len} exceeds max_bytes={max_bytes}"
+                )
             free_bytes = shutil.disk_usage(part_path.parent).free
             if free_bytes < expected_len:
                 raise OSError(
@@ -971,6 +1007,11 @@ def _download_and_hash_part(
                 buf = resp.read(chunk_bytes)
                 if not buf:
                     break
+                total_bytes += len(buf)
+                if total_bytes > max_bytes:
+                    raise ValueError(
+                        f"pack download exceeded max_bytes={max_bytes} (read {total_bytes} bytes)"
+                    )
                 h.update(buf)
                 view = memoryview(buf)
                 written = 0
@@ -979,7 +1020,6 @@ def _download_and_hash_part(
                     if n <= 0:
                         raise OSError("short write during pack download")
                     written += n
-                total_bytes += len(buf)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -999,8 +1039,11 @@ def fetch_pack(
     out_name: Optional[str] = None,
     timeout_sec: int = 120,
     force: bool = False,
+    max_bytes: int = DEFAULT_MAX_PACK_BYTES,
 ) -> Tuple[int, Dict[str, Any]]:
     """Download a Barbatos pack publicly from HF and verify SHA-256 fail-closed."""
+    if "\\" in pack_file or ".." in re.split(r"[\\/]", pack_file):
+        return EXIT_VALIDATION, {"error": f"invalid pack subpath: {pack_file}"}
     subpath = pack_file.lstrip("/")
     if not subpath or ".." in pathlib.PurePosixPath(subpath).parts:
         return EXIT_VALIDATION, {"error": f"invalid pack subpath: {pack_file}"}
@@ -1014,10 +1057,22 @@ def fetch_pack(
         if filename in ("", ".", "..") or "/" in filename or "\\" in filename:
             return EXIT_VALIDATION, {"error": f"invalid output filename: {filename!r}"}
 
+    if max_bytes <= 0:
+        return EXIT_VALIDATION, {"error": f"max_bytes must be positive, got {max_bytes}"}
+
     resolved_url = pack_url or (
         f"{hf_base_url.rstrip('/')}/{hf_repo.strip('/')}/resolve/main/"
         f"{urllib.parse.quote(subpath, safe='/')}"
     )
+    try:
+        _validate_pack_url(resolved_url)
+    except ValueError as exc:
+        return EXIT_VALIDATION, {
+            "step": "fetch-pack",
+            "verified": False,
+            "url": resolved_url,
+            "error": str(exc),
+        }
 
     expected_sha, sha_err = _resolve_expected_sha256(
         expected_sha256,
@@ -1060,7 +1115,7 @@ def fetch_pack(
     for attempt in range(1, attempts + 1):
         try:
             actual_sha, size_bytes = _download_and_hash_part(
-                resolved_url, part_path, timeout_sec
+                resolved_url, part_path, timeout_sec, max_bytes=max_bytes
             )
         except (urllib.error.URLError, OSError, ValueError) as exc:
             try:
@@ -1129,6 +1184,8 @@ def cmd_fetch_pack(args: argparse.Namespace) -> int:
         or os.environ.get("MODESTY_HF_BASE_URL")
         or DEFAULT_HF_BASE_URL
     )
+    raw_max_bytes = getattr(args, "max_pack_bytes", None)
+    max_bytes = DEFAULT_MAX_PACK_BYTES if raw_max_bytes is None else int(raw_max_bytes)
     rc, summary = fetch_pack(
         pack_file=args.pack_file,
         packs_dir=packs_dir,
@@ -1141,6 +1198,7 @@ def cmd_fetch_pack(args: argparse.Namespace) -> int:
         out_name=args.out_name,
         timeout_sec=args.timeout_sec,
         force=args.force,
+        max_bytes=max_bytes,
     )
     if args.json:
         print(json.dumps(summary))
@@ -1249,6 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--packs-dir", default=None, help=f"Destination packs directory (default: {DEFAULT_PACKS_DIR})")
     fetch.add_argument("--out-name", default=None, help="Optional output filename inside --packs-dir")
     fetch.add_argument("--timeout-sec", type=int, default=120, help="HTTP timeout seconds")
+    fetch.add_argument("--max-pack-bytes", type=int, default=DEFAULT_MAX_PACK_BYTES, help=f"Maximum pack download bytes (default: {DEFAULT_MAX_PACK_BYTES})")
     fetch.add_argument("--force", action="store_true", help="Re-download even if verified pack already exists")
     fetch.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     fetch.set_defaults(func=cmd_fetch_pack)
