@@ -34,6 +34,7 @@ def test_not_idle(monkeypatch, tmp_path):
     assert len(calls)==1 and "idle-check" in calls[0]
     rec=json.loads((tmp_path/"receipt.json").read_text())
     assert rec["status"]=="skipped" and rec["idle_ready"] is False and rec["promoted"] is False
+    assert rec["dry_run"] is True  # --dry-run must be reported even on idle-skip
     assert rec["live_server_touched"] is False and rec["trials_run"]==0
     assert (cfg/"active-profile.json").read_bytes()==before
     assert rec["active_profile_before_sha256"]==rec["active_profile_after_sha256"]
