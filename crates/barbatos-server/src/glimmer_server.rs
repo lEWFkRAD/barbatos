@@ -6968,7 +6968,6 @@ mod tests {
         assert!(!decoded.contains(GLIMMER_IMAGE_SENTINEL));
     }
 
-<<<<<<< Updated upstream
     #[test]
     fn fatal_cuda_error_code_detects_sticky_typed_and_formatted_errors() {
         let typed_719: anyhow::Error = CudaError::Runtime {
@@ -7000,7 +6999,8 @@ mod tests {
 
         let non_cuda = anyhow!("GlimmerSlotPool: cannot admit an empty prompt");
         assert_eq!(fatal_cuda_error_code(&non_cuda), None);
-=======
+    }
+
     async fn http_method_raw_with_headers(
         addr: std::net::SocketAddr,
         method: &str,
@@ -7255,6 +7255,5 @@ mod tests {
 
         let _ = std::fs::remove_file(&bundle_path);
         srv.abort();
->>>>>>> Stashed changes
     }
 }

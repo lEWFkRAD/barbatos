@@ -2343,20 +2343,11 @@ impl GlimmerExecutor {
         let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
 
         // Reuse target KV: zero-copy when the donor IS the target slot
-<<<<<<< Updated upstream
-        // (Finished self-reuse), otherwise D2D-copy the matched prefix. When a
-        // loaded DFlash-2 drafter cannot copy the donor ring directly (wrapped
-        // or out-of-ring donor), re-prefill at most the final SWA-2048 window
-        // whenever target KV SWA bounds allow so the turn stays speculatable
-        // instead of poisoning the whole batch down to plain decode.
-        let mut df2_synced = self.dflash2.is_none();
-=======
         // (Finished self-reuse), otherwise D2D-copy the matched prefix. A
         // loaded DFlash-2 drafter does NOT veto prefix reuse: its SWA ring is
         // synced alongside (zero-copy for self-reuse) when intact, and the slot
         // is simply kept out of speculation when the ring wrapped.
         let mut df2_synced = self.dflash2.is_none() && overlay_id == 0;
->>>>>>> Stashed changes
         if let Some(m) = decision.donor {
             let donor_pos = self.pool.slots[m.slot].pos.max(0) as usize;
             if let Some(df2) = self.dflash2.as_mut() {
@@ -4946,7 +4937,6 @@ mod tests {
         assert_eq!(d_vis.donor, None);
         assert_eq!(d_vis.start_pos, 0);
     }
-<<<<<<< Updated upstream
     #[test]
     fn lru_eviction_preserves_hot_slot0_and_evicts_oldest_finished() {
         let mut pool = GlimmerSlotPool::new(4, 1024);
@@ -5012,7 +5002,6 @@ mod tests {
         );
     }
 
-=======
 
     #[test]
     fn overlay_id_prefix_isolation_and_batch_homogeneity() {
@@ -5126,5 +5115,4 @@ mod tests {
         assert!(!should_commit_dflash2_taps_for_batch(true, 1, 1, 4, false, 0));
         assert!(!should_commit_dflash2_taps_for_batch(true, 5, 1, 4, true, 0));
     }
->>>>>>> Stashed changes
 }
