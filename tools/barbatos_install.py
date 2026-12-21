@@ -30,10 +30,15 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 # Cleanly reuse the MOD-18 tune library regardless of the caller's cwd.
@@ -50,10 +55,60 @@ from barbatos_tune import (  # noqa: E402
     select_starting_prior,
 )
 
+def default_config_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos config/profile dir (MOD-808: %LOCALAPPDATA%\\Barbatos on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_CONFIG_DIR") or env_map.get("MODESTY_BARBATOS_CONFIG_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos"
+    xdg_cfg = (env_map.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg_cfg:
+        return pathlib.Path(xdg_cfg).expanduser() / "barbatos"
+    return (home or pathlib.Path.home()) / ".config" / "barbatos"
+
+
+def default_packs_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos packs dir (MOD-808: %LOCALAPPDATA%\\Barbatos\\packs on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_PACKS_DIR") or env_map.get("MODESTY_PACKS_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos" / "packs"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos" / "packs"
+    xdg_data = (env_map.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        return pathlib.Path(xdg_data).expanduser() / "barbatos" / "packs"
+    return (home or pathlib.Path.home()) / ".local" / "share" / "barbatos" / "packs"
+
+
 DEFAULT_REGISTRY = _REPO_ROOT / "profiles" / "initial-priors.v1.json"
-DEFAULT_CONFIG_DIR = pathlib.Path.home() / ".config" / "barbatos"
+DEFAULT_CONFIG_DIR = default_config_dir()
+DEFAULT_PACKS_DIR = default_packs_dir()
+DEFAULT_HF_BASE_URL = "https://huggingface.co"
+DEFAULT_HF_REPO = "lEWFkRAD/Barbatos-Packs"
 ACTIVE_PROFILE_NAME = "active-profile.json"
 TURBOFIT_CEILING_NAME = "turbofit-ceiling.json"
+DEFAULT_MAX_PACK_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB safety cap
 
 # MOD-19 idle-check gates (docs/INSTALLER-TURBOFIT-INTEGRATION.md section 4).
 IDLE_UTIL_MAX_PCT = 15.0
@@ -483,7 +538,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
 
 
-def _sha256_file(path: pathlib.Path) -> Optional[str]:
+def _sha256_file_optional(path: pathlib.Path) -> Optional[str]:
     try:
         if not path.is_file():
             return None
@@ -522,7 +577,7 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
     max_trials = min(int(args.max_trials), 12)
     timeout = min(int(getattr(args, "timeout", 600)), 600)
     requested_dry_run = bool(getattr(args, "dry_run", False)) and not bool(getattr(args, "live", False))
-    before_sha = _sha256_file(active_path)
+    before_sha = _sha256_file_optional(active_path)
 
     def _write_receipt(payload: Dict[str, Any]) -> None:
         _atomic_write_json(out_receipt, payload)
@@ -537,9 +592,9 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
             "tune_exit": kw.get("tune_exit"),
             "promote_exit": kw.get("promote_exit"),
             "active_profile_before_sha256": before_sha,
-            "active_profile_after_sha256": _sha256_file(active_path),
+            "active_profile_after_sha256": _sha256_file_optional(active_path),
             "before_sha256": before_sha,
-            "after_sha256": _sha256_file(active_path),
+            "after_sha256": _sha256_file_optional(active_path),
             "scratch_bind": scratch_bind,
             "max_trials": max_trials,
             "min_gain_pct": min_gain_pct,
@@ -828,6 +883,336 @@ def cmd_background_hillclimb(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# fetch-pack (Public Hugging Face download + fail-closed SHA-256 verification)
+# ---------------------------------------------------------------------------
+
+
+def _sha256_file(path: pathlib.Path, chunk_bytes: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
+def _validate_pack_url(url: str) -> None:
+    """Allow https:// URLs or loopback http:// URLs (for local tests) only."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not host:
+            raise ValueError(f"pack URL missing host: {url}")
+        return
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return
+    raise ValueError(
+        f"unsupported pack URL scheme/host '{url}': require https:// (or loopback http:// for local tests)"
+    )
+
+
+class _SafePackRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_pack_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _resolve_expected_sha256(
+    explicit_sha: Optional[str],
+    sha256_url: Optional[str],
+    pack_url: str,
+    timeout_sec: int,
+    *,
+    allow_unauthenticated_sidecar: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve and validate expected 64-hex SHA-256, failing closed if absent.
+
+    Same-origin ``.sha256`` sidecars are NOT trusted by default; callers must
+    provide ``explicit_sha`` (or opt in explicitly via ``allow_unauthenticated_sidecar``).
+    """
+    if explicit_sha:
+        cleaned = explicit_sha.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
+            return None, f"invalid --expected-sha256 format: '{explicit_sha}'"
+        return cleaned, None
+
+    if not allow_unauthenticated_sidecar:
+        return None, (
+            "expected SHA-256 pin is required (pass --expected-sha256 or pin digest in profile; "
+            "pass --allow-unauthenticated-sidecar only for unpinned testing)"
+        )
+
+    probe_url = sha256_url or f"{pack_url}.sha256"
+    try:
+        _validate_pack_url(probe_url)
+        opener = urllib.request.build_opener(_SafePackRedirectHandler)
+        req = urllib.request.Request(
+            probe_url,
+            headers={"User-Agent": "barbatos-install/1.0"},
+            method="GET",
+        )
+        with opener.open(req, timeout=timeout_sec) as resp:
+            _validate_pack_url(resp.geturl())
+            text = resp.read(4096).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, f"failed to fetch expected SHA-256 from {probe_url}: {exc}"
+
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    first_token = first_line.split()[0].lower() if first_line else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", first_token):
+        return None, f"no valid 64-hex SHA-256 token on first line of {probe_url}"
+    return first_token, None
+
+
+def _download_and_hash_part(
+    pack_url: str,
+    part_path: pathlib.Path,
+    timeout_sec: int,
+    chunk_bytes: int = 1024 * 1024,
+    max_bytes: int = DEFAULT_MAX_PACK_BYTES,
+) -> Tuple[str, int]:
+    """Stream download into part_path, fsync, and return (sha256_hex, size_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    _validate_pack_url(pack_url)
+    h = hashlib.sha256()
+    total_bytes = 0
+    opener = urllib.request.build_opener(_SafePackRedirectHandler)
+    req = urllib.request.Request(
+        pack_url,
+        headers={"User-Agent": "barbatos-install/1.0"},
+        method="GET",
+    )
+    with opener.open(req, timeout=timeout_sec) as resp:
+        _validate_pack_url(resp.geturl())
+        content_len = resp.headers.get("Content-Length")
+        if content_len and content_len.isdigit():
+            expected_len = int(content_len)
+            if expected_len > max_bytes:
+                raise ValueError(
+                    f"pack Content-Length {expected_len} exceeds max_bytes={max_bytes}"
+                )
+            free_bytes = shutil.disk_usage(part_path.parent).free
+            if free_bytes < expected_len:
+                raise OSError(
+                    f"insufficient disk space in {part_path.parent}: "
+                    f"need {expected_len} B, have {free_bytes} B"
+                )
+        fd = os.open(part_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            while True:
+                buf = resp.read(chunk_bytes)
+                if not buf:
+                    break
+                total_bytes += len(buf)
+                if total_bytes > max_bytes:
+                    raise ValueError(
+                        f"pack download exceeded max_bytes={max_bytes} (read {total_bytes} bytes)"
+                    )
+                h.update(buf)
+                view = memoryview(buf)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during pack download")
+                    written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return h.hexdigest().lower(), total_bytes
+
+
+def fetch_pack(
+    *,
+    pack_file: str,
+    packs_dir: pathlib.Path,
+    hf_repo: str = DEFAULT_HF_REPO,
+    hf_base_url: str = DEFAULT_HF_BASE_URL,
+    pack_url: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    sha256_url: Optional[str] = None,
+    allow_unauthenticated_sidecar: bool = False,
+    out_name: Optional[str] = None,
+    timeout_sec: int = 120,
+    force: bool = False,
+    max_bytes: int = DEFAULT_MAX_PACK_BYTES,
+) -> Tuple[int, Dict[str, Any]]:
+    """Download a Barbatos pack publicly from HF and verify SHA-256 fail-closed."""
+    if "\\" in pack_file or ".." in re.split(r"[\\/]", pack_file):
+        return EXIT_VALIDATION, {"error": f"invalid pack subpath: {pack_file}"}
+    subpath = pack_file.lstrip("/")
+    if not subpath or ".." in pathlib.PurePosixPath(subpath).parts:
+        return EXIT_VALIDATION, {"error": f"invalid pack subpath: {pack_file}"}
+
+    if out_name is not None:
+        if out_name in ("", ".", "..") or "/" in out_name or "\\" in out_name:
+            return EXIT_VALIDATION, {"error": f"invalid output filename: {out_name!r}"}
+        filename = out_name
+    else:
+        filename = pathlib.PurePosixPath(subpath).name
+        if filename in ("", ".", "..") or "/" in filename or "\\" in filename:
+            return EXIT_VALIDATION, {"error": f"invalid output filename: {filename!r}"}
+
+    if max_bytes <= 0:
+        return EXIT_VALIDATION, {"error": f"max_bytes must be positive, got {max_bytes}"}
+
+    resolved_url = pack_url or (
+        f"{hf_base_url.rstrip('/')}/{hf_repo.strip('/')}/resolve/main/"
+        f"{urllib.parse.quote(subpath, safe='/')}"
+    )
+    try:
+        _validate_pack_url(resolved_url)
+    except ValueError as exc:
+        return EXIT_VALIDATION, {
+            "step": "fetch-pack",
+            "verified": False,
+            "url": resolved_url,
+            "error": str(exc),
+        }
+
+    expected_sha, sha_err = _resolve_expected_sha256(
+        expected_sha256,
+        sha256_url,
+        resolved_url,
+        timeout_sec,
+        allow_unauthenticated_sidecar=allow_unauthenticated_sidecar,
+    )
+    if expected_sha is None:
+        return EXIT_SHA_MISMATCH, {
+            "step": "fetch-pack",
+            "verified": False,
+            "url": resolved_url,
+            "error": sha_err or "missing expected SHA-256 (fail-closed)",
+        }
+
+    packs_dir.mkdir(parents=True, exist_ok=True)
+    target_path = packs_dir / filename
+
+    if target_path.exists() and not force:
+        existing_sha = _sha256_file(target_path)
+        if existing_sha == expected_sha:
+            try:
+                os.chmod(target_path, 0o444)
+            except OSError:
+                pass
+            return 0, {
+                "step": "fetch-pack",
+                "verified": True,
+                "cached": True,
+                "url": resolved_url,
+                "path": str(target_path),
+                "sha256": existing_sha,
+                "size_bytes": target_path.stat().st_size,
+            }
+
+    part_path = packs_dir / f".{filename}.{os.getpid()}.part"
+    last_actual = ""
+    attempts = 2
+    for attempt in range(1, attempts + 1):
+        try:
+            actual_sha, size_bytes = _download_and_hash_part(
+                resolved_url, part_path, timeout_sec, max_bytes=max_bytes
+            )
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return EXIT_VALIDATION, {
+                "step": "fetch-pack",
+                "verified": False,
+                "url": resolved_url,
+                "attempt": attempt,
+                "error": f"download failed: {exc}",
+            }
+
+        last_actual = actual_sha
+        if actual_sha == expected_sha:
+            if target_path.exists():
+                try:
+                    os.chmod(target_path, 0o644)
+                except OSError:
+                    pass
+            os.replace(part_path, target_path)
+            dir_fd = os.open(packs_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            os.chmod(target_path, 0o444)
+            return 0, {
+                "step": "fetch-pack",
+                "verified": True,
+                "cached": False,
+                "attempt": attempt,
+                "url": resolved_url,
+                "path": str(target_path),
+                "sha256": actual_sha,
+                "size_bytes": size_bytes,
+            }
+
+        # Hash mismatch: remove tainted .part before retry or abort
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return EXIT_SHA_MISMATCH, {
+        "step": "fetch-pack",
+        "verified": False,
+        "url": resolved_url,
+        "expected_sha256": expected_sha,
+        "actual_sha256": last_actual,
+        "error": f"BARBATOS_PACK_HASH_MISMATCH expected={expected_sha} got={last_actual}",
+    }
+
+
+def cmd_fetch_pack(args: argparse.Namespace) -> int:
+    packs_dir = pathlib.Path(
+        args.packs_dir
+        or os.environ.get("BARBATOS_PACKS_DIR")
+        or os.environ.get("MODESTY_PACKS_DIR")
+        or str(DEFAULT_PACKS_DIR)
+    ).expanduser()
+    hf_base = (
+        args.hf_base_url
+        or os.environ.get("BARBATOS_HF_BASE_URL")
+        or os.environ.get("MODESTY_HF_BASE_URL")
+        or DEFAULT_HF_BASE_URL
+    )
+    raw_max_bytes = getattr(args, "max_pack_bytes", None)
+    max_bytes = DEFAULT_MAX_PACK_BYTES if raw_max_bytes is None else int(raw_max_bytes)
+    rc, summary = fetch_pack(
+        pack_file=args.pack_file,
+        packs_dir=packs_dir,
+        hf_repo=args.hf_repo,
+        hf_base_url=hf_base,
+        pack_url=args.url,
+        expected_sha256=args.expected_sha256,
+        sha256_url=args.sha256_url,
+        allow_unauthenticated_sidecar=bool(getattr(args, "allow_unauthenticated_sidecar", False)),
+        out_name=args.out_name,
+        timeout_sec=args.timeout_sec,
+        force=args.force,
+        max_bytes=max_bytes,
+    )
+    if args.json:
+        print(json.dumps(summary))
+    elif rc == 0:
+        print(
+            f"BARBATOS_PACK_VERIFIED path={summary['path']} "
+            f"sha256={summary['sha256']} bytes={summary['size_bytes']}"
+        )
+    else:
+        print(summary.get("error", "fetch-pack failed"), file=sys.stderr)
+    return rc
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -907,6 +1292,25 @@ def build_parser() -> argparse.ArgumentParser:
     bg.add_argument("--model-path", default=None, help="Path to .basalt model pack (required live)")
     bg.add_argument("--extra-arg", action="append", default=[], help="Extra flag forwarded to barbatos serve (repeatable)")
     bg.set_defaults(func=cmd_background_hillclimb)
+
+    fetch = sub.add_parser(
+        "fetch-pack",
+        help="Publicly download a .basalt pack from Hugging Face (lEWFkRAD/Barbatos-Packs) with fail-closed SHA-256 verification",
+    )
+    fetch.add_argument("--pack-file", required=True, help="Relative pack subpath inside the HF repo (e.g. Muse-Glimmer-1.5-30B-NVFP4.basalt)")
+    fetch.add_argument("--hf-repo", default=DEFAULT_HF_REPO, help=f"Hugging Face repo ID (default: {DEFAULT_HF_REPO})")
+    fetch.add_argument("--hf-base-url", default=None, help=f"HF base URL override (default: {DEFAULT_HF_BASE_URL})")
+    fetch.add_argument("--url", default=None, help="Explicit pack download URL override")
+    fetch.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest (required unless --allow-unauthenticated-sidecar is explicitly set)")
+    fetch.add_argument("--sha256-url", default=None, help="Explicit URL for companion .sha256 digest file (requires --allow-unauthenticated-sidecar)")
+    fetch.add_argument("--allow-unauthenticated-sidecar", action="store_true", help="Allow trusting a same-origin .sha256 sidecar when --expected-sha256 is omitted")
+    fetch.add_argument("--packs-dir", default=None, help=f"Destination packs directory (default: {DEFAULT_PACKS_DIR})")
+    fetch.add_argument("--out-name", default=None, help="Optional output filename inside --packs-dir")
+    fetch.add_argument("--timeout-sec", type=int, default=120, help="HTTP timeout seconds")
+    fetch.add_argument("--max-pack-bytes", type=int, default=DEFAULT_MAX_PACK_BYTES, help=f"Maximum pack download bytes (default: {DEFAULT_MAX_PACK_BYTES})")
+    fetch.add_argument("--force", action="store_true", help="Re-download even if verified pack already exists")
+    fetch.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    fetch.set_defaults(func=cmd_fetch_pack)
 
     return ap
 

@@ -1,0 +1,614 @@
+{
+  "report_id": "mod874-matrix-rtx3080-1-both-20261221T185432Z",
+  "generated_at": "2026-12-21T18:54:32Z",
+  "run_mode": "dry-run",
+  "matrix_row": "rtx3080-1",
+  "matrix_description": "RTX 3080 #1 (sm_86, 10 GB dedicated)",
+  "host_alias": "rtx3080-1",
+  "model_arg": "both",
+  "preset": "interactive",
+  "verdict": "PASS",
+  "exit_code": 0,
+  "zero_kill_invariant": true,
+  "gate_order": [
+    "MOD-84",
+    "D3",
+    "MOD-5"
+  ],
+  "gates": [
+    {
+      "gate": "MOD-84",
+      "order": 1,
+      "passed": true,
+      "status": "PLANNED_DRY_RUN",
+      "commands": [
+        "cargo check --workspace",
+        "cargo test --locked --workspace --lib"
+      ],
+      "detail": "compile proof plan verified (cuda; Cargo.toml present)"
+    },
+    {
+      "gate": "D3",
+      "order": 2,
+      "passed": true,
+      "status": "PLANNED_DRY_RUN",
+      "in_business_hours": true,
+      "local_time": "2026-12-21T13:54:32.204351-05:00",
+      "detail": "Schedule guard satisfied at 2026-12-21T13:54:32.204351-05:00 (standard row); external GPU processes read-only (zero-kill)"
+    },
+    {
+      "gate": "MOD-5",
+      "order": 3,
+      "passed": true,
+      "status": "NOT_APPLICABLE",
+      "mitigation": null,
+      "detail": "MOD-5 fenrir 3090 guard not applicable to rtx3080-1"
+    }
+  ],
+  "hardware": {
+    "os": "linux",
+    "arch": "x86_64",
+    "vendor": "nvidia",
+    "backend": "barbatos-cuda",
+    "arch_tag": "sm_86",
+    "gpu_model": "NVIDIA GeForce RTX 3080",
+    "gpu_count": 1,
+    "mem_class": "dedicated",
+    "vram_gib": 10.0,
+    "free_vram_gib": 9.0,
+    "bandwidth_gbps": 760.0,
+    "interconnect": "pcie4",
+    "host_ram_gib": 32.0,
+    "driver": "550.54",
+    "compute_cap": "8.6",
+    "temp_c": 45.0
+  },
+  "model_runs": [
+    {
+      "model_key": "muse-glimmer",
+      "model_label": "Muse Glimmer 1.5 30B",
+      "profile_id": "sm86-rtx3080-10g-glimmer-v1",
+      "initial_provenance_status": "estimated_prior",
+      "provenance_status": "estimated_prior",
+      "initial_profile_sha256": "9dcfbbf4ef02d98a1b75c838f9b5ff1d7c7ca28145611810447f1ccc02489719",
+      "profile_sha256": "37a9331939f8beb3c4249e6d960ef347f3794e6df8acf3f78a6f66d1988f7d75",
+      "model_target_mode": "single_glimmer",
+      "trials_run": 12,
+      "accepted_trials": 5,
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": 53.8,
+        "cold_6k_prefill_tok_s": 11584.0,
+        "warm_prefix_reuse_tok_s": 98464.0,
+        "c1_decode_tok_s": 171.0,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": true,
+        "composite_score": 1.4557,
+        "c1_decode_wall_tok_s": 160.7,
+        "barbatos_decode_tps": 171.0,
+        "dry_run": true
+      },
+      "winning_runtime_config": {
+        "max_ctx": 8192,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 2048,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "moe_expert_budget_gib": 6.5,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "1",
+          "BARBATOS_GLIMMER_MAX_CTX": "8192",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "512"
+        }
+      },
+      "trials": [
+        {
+          "knob": "baseline",
+          "value": "prior",
+          "accepted": true,
+          "reason": "ok",
+          "score": 1.0765,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 155.0,
+            "c1_decode_wall_tok_s": 145.7,
+            "barbatos_decode_tps": 155.0,
+            "composite_score": 1.0765,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 8,
+          "accepted": false,
+          "reason": "-1.67%",
+          "score": 1.0585,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 145.0,
+            "c1_decode_wall_tok_s": 136.3,
+            "barbatos_decode_tps": 145.0,
+            "composite_score": 1.0585,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 16,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.0765,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 155.0,
+            "c1_decode_wall_tok_s": 145.7,
+            "barbatos_decode_tps": 155.0,
+            "composite_score": 1.0765,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 32,
+          "accepted": true,
+          "reason": "+1.34%",
+          "score": 1.0909,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 163.0,
+            "c1_decode_wall_tok_s": 153.2,
+            "barbatos_decode_tps": 163.0,
+            "composite_score": 1.0909,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 32,
+          "accepted": false,
+          "reason": "-3.89%",
+          "score": 1.0485,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 59.2,
+            "cold_6k_prefill_tok_s": 6496.0,
+            "warm_prefix_reuse_tok_s": 55216.0,
+            "c1_decode_tok_s": 153.0,
+            "c1_decode_wall_tok_s": 143.8,
+            "barbatos_decode_tps": 153.0,
+            "composite_score": 1.0485,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 64,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.0909,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 163.0,
+            "c1_decode_wall_tok_s": 153.2,
+            "barbatos_decode_tps": 163.0,
+            "composite_score": 1.0909,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 128,
+          "accepted": true,
+          "reason": "+3.96%",
+          "score": 1.1341,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 6784.0,
+            "warm_prefix_reuse_tok_s": 57664.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.1341,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "prefill_chunk_rows",
+          "value": 1024,
+          "accepted": true,
+          "reason": "+14.18%",
+          "score": 1.2949,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 9184.0,
+            "warm_prefix_reuse_tok_s": 78064.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.2949,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "prefill_chunk_rows",
+          "value": 2048,
+          "accepted": true,
+          "reason": "+12.42%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 4,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 6,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 8,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        }
+      ],
+      "command_plan": [
+        "python3 tools/barbatos_tune.py probe --model glimmer",
+        "python3 tools/barbatos_tune.py run --profile-id sm86-rtx3080-10g-glimmer-v1 --model glimmer --preset interactive"
+      ]
+    },
+    {
+      "model_key": "qwen4",
+      "model_label": "Qwen4-35B-A3B",
+      "profile_id": "sm86-rtx3080-10g-qwen4-v1",
+      "initial_provenance_status": "estimated_prior",
+      "provenance_status": "estimated_prior",
+      "initial_profile_sha256": "d1c3f5c55d6aa1e2fcc81a15c2a27ea175ed0a28e4448d8a424466b169975cc3",
+      "profile_sha256": "08387e8ff1f5fdfb29cc283809e5a1283462475605b2e0b7fd21a959859cb0a3",
+      "model_target_mode": "single_qwen4",
+      "trials_run": 12,
+      "accepted_trials": 5,
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": 53.8,
+        "cold_6k_prefill_tok_s": 11584.0,
+        "warm_prefix_reuse_tok_s": 98464.0,
+        "c1_decode_tok_s": 171.0,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": true,
+        "composite_score": 1.4557,
+        "c1_decode_wall_tok_s": 160.7,
+        "barbatos_decode_tps": 171.0,
+        "dry_run": true
+      },
+      "winning_runtime_config": {
+        "max_ctx": 8192,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 2048,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "moe_expert_budget_gib": 6.5,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "trials": [
+        {
+          "knob": "baseline",
+          "value": "prior",
+          "accepted": true,
+          "reason": "ok",
+          "score": 1.0765,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 155.0,
+            "c1_decode_wall_tok_s": 145.7,
+            "barbatos_decode_tps": 155.0,
+            "composite_score": 1.0765,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 8,
+          "accepted": false,
+          "reason": "-1.67%",
+          "score": 1.0585,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 145.0,
+            "c1_decode_wall_tok_s": 136.3,
+            "barbatos_decode_tps": 145.0,
+            "composite_score": 1.0585,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 16,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.0765,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 155.0,
+            "c1_decode_wall_tok_s": 145.7,
+            "barbatos_decode_tps": 155.0,
+            "composite_score": 1.0765,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "qsa_split_k",
+          "value": 32,
+          "accepted": true,
+          "reason": "+1.34%",
+          "score": 1.0909,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 163.0,
+            "c1_decode_wall_tok_s": 153.2,
+            "barbatos_decode_tps": 163.0,
+            "composite_score": 1.0909,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 32,
+          "accepted": false,
+          "reason": "-3.89%",
+          "score": 1.0485,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 59.2,
+            "cold_6k_prefill_tok_s": 6496.0,
+            "warm_prefix_reuse_tok_s": 55216.0,
+            "c1_decode_tok_s": 153.0,
+            "c1_decode_wall_tok_s": 143.8,
+            "barbatos_decode_tps": 153.0,
+            "composite_score": 1.0485,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 64,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.0909,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 56.2,
+            "cold_6k_prefill_tok_s": 6592.0,
+            "warm_prefix_reuse_tok_s": 56032.0,
+            "c1_decode_tok_s": 163.0,
+            "c1_decode_wall_tok_s": 153.2,
+            "barbatos_decode_tps": 163.0,
+            "composite_score": 1.0909,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "moe_m_tile",
+          "value": 128,
+          "accepted": true,
+          "reason": "+3.96%",
+          "score": 1.1341,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 6784.0,
+            "warm_prefix_reuse_tok_s": 57664.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.1341,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "prefill_chunk_rows",
+          "value": 1024,
+          "accepted": true,
+          "reason": "+14.18%",
+          "score": 1.2949,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 9184.0,
+            "warm_prefix_reuse_tok_s": 78064.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.2949,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "prefill_chunk_rows",
+          "value": 2048,
+          "accepted": true,
+          "reason": "+12.42%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 4,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 6,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        },
+        {
+          "knob": "dflash2_verify_block",
+          "value": 8,
+          "accepted": false,
+          "reason": "+0.00%",
+          "score": 1.4557,
+          "metrics": {
+            "workload_preset": "interactive",
+            "short_ttft_ms": 53.8,
+            "cold_6k_prefill_tok_s": 11584.0,
+            "warm_prefix_reuse_tok_s": 98464.0,
+            "c1_decode_tok_s": 171.0,
+            "c1_decode_wall_tok_s": 160.7,
+            "barbatos_decode_tps": 171.0,
+            "composite_score": 1.4557,
+            "dry_run": true
+          }
+        }
+      ],
+      "command_plan": [
+        "python3 tools/barbatos_tune.py probe --model qwen4",
+        "python3 tools/barbatos_tune.py run --profile-id sm86-rtx3080-10g-qwen4-v1 --model qwen4 --preset interactive"
+      ]
+    }
+  ],
+  "anomalies": [],
+  "followups": [],
+  "report_paths": {
+    "json": "/home/modestycollab/modesty-agents/work/build/MOD-874-clone/reports/mod874/rtx3080-1-both.json",
+    "markdown": "/home/modestycollab/modesty-agents/work/build/MOD-874-clone/reports/mod874/rtx3080-1-both.md"
+  }
+}
