@@ -19,22 +19,27 @@ Stdlib-only, Python 3.10+. Exit codes: 0 = chat OK, 1 = failure,
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 DEFAULT_REGISTRY = REPO_ROOT / "profiles" / "initial-priors.v1.json"
 ACTIVE_PROFILE_NAME = "active-profile.json"
+DEFAULT_MAX_PACK_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB safety cap
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -52,24 +57,37 @@ def _free_port() -> int:
 
 
 def fetch_pack(url: str, dest: pathlib.Path, expected_sha256: str,
-               timeout: float = 120.0) -> str:
+               timeout: float = 120.0,
+               max_bytes: int = DEFAULT_MAX_PACK_BYTES) -> str:
     """Stream ``url`` to ``dest`` via ``*.part``, verifying SHA-256.
 
-    Fail-closed: on hash mismatch (or any error) the ``.part`` file is
-    removed and ``dest`` is never created/replaced.
+    Fail-closed: on hash mismatch, size cap breach, or any error the ``.part``
+    file is removed and ``dest`` is never created/replaced.
     """
-    if not expected_sha256 or len(expected_sha256) != 64:
+    if not expected_sha256 or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
         raise FreshInstallError("pack-sha256 must be a 64-hex SHA-256 digest")
+    if max_bytes <= 0:
+        raise FreshInstallError("--max-pack-bytes must be positive")
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     digest = hashlib.sha256()
+    total_bytes = 0
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp, \
                 open(part, "wb") as out:
+            content_len = resp.headers.get("Content-Length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise FreshInstallError(
+                    f"pack Content-Length {content_len} exceeds --max-pack-bytes={max_bytes}")
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise FreshInstallError(
+                        f"pack download exceeded --max-pack-bytes={max_bytes} "
+                        f"(read {total_bytes} bytes)")
                 digest.update(chunk)
                 out.write(chunk)
     except Exception:
@@ -94,20 +112,46 @@ def _http_json(method: str, url: str, payload: dict | None = None,
         return json.loads(resp.read().decode())
 
 
+def _drain_pipe(pipe, tail: collections.deque[str]) -> threading.Thread:
+    def _reader() -> None:
+        try:
+            for line in pipe:
+                tail.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return t
+
+
 def _wait_health(base_url: str, proc: subprocess.Popen,
-                 timeout: float) -> None:
+                 timeout: float,
+                 log_tail: collections.deque[str] | None = None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            tail = "\n".join(log_tail) if log_tail else ""
+            suffix = f"\n--- barbatos output ---\n{tail}" if tail else ""
             raise FreshInstallError(
-                f"barbatos exited early rc={proc.returncode} before /health")
+                f"barbatos exited early rc={proc.returncode} before /health{suffix}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            body = _http_json("GET", f"{base_url}/health", timeout=5)
+            body = _http_json("GET", f"{base_url}/health", timeout=min(5.0, max(0.2, remaining)))
             if isinstance(body, dict):
                 return
         except Exception:
-            time.sleep(0.25)
-    raise FreshInstallError(f"barbatos did not answer /health in {timeout}s")
+            time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+    tail = "\n".join(log_tail) if log_tail else ""
+    suffix = f"\n--- barbatos output ---\n{tail}" if tail else ""
+    raise FreshInstallError(f"barbatos did not answer /health in {timeout}s{suffix}")
 
 
 def run(args: argparse.Namespace) -> tuple[int, dict]:
@@ -117,7 +161,13 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
         report["steps"].append({"step": name, "ok": True, "detail": detail})
         print(f"[fresh-install] {name}: {detail}", flush=True)
 
+    if not args.pack_url and not args.skip_serve:
+        raise FreshInstallError(
+            "--pack-url is required unless --skip-serve is set (refusing to launch with --model None)")
+
     config_dir = pathlib.Path(args.config_dir)
+    if config_dir.exists() and not config_dir.is_dir():
+        raise FreshInstallError(f"config dir path is not a directory: {config_dir}")
     if config_dir.exists() and any(config_dir.iterdir()):
         raise FreshInstallError(
             f"config dir {config_dir} is not fresh (prior config present); "
@@ -126,11 +176,15 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
     step("fresh-config", f"empty config dir {config_dir}")
 
     # 1+2. Probe + match prior + atomic profile (real installer code path).
-    boot = subprocess.run(
-        [sys.executable, str(TOOLS_DIR / "barbatos_install.py"), "bootstrap",
-         "--config-dir", str(config_dir),
-         "--registry", str(args.registry)],
-        capture_output=True, text=True)
+    try:
+        boot = subprocess.run(
+            [sys.executable, str(TOOLS_DIR / "barbatos_install.py"), "bootstrap",
+             "--config-dir", str(config_dir),
+             "--registry", str(args.registry)],
+            capture_output=True, text=True,
+            timeout=getattr(args, "bootstrap_timeout", 120.0))
+    except subprocess.TimeoutExpired as exc:
+        raise FreshInstallError(f"bootstrap timed out after {exc.timeout}s") from exc
     if boot.returncode != 0:
         raise FreshInstallError(
             f"bootstrap failed rc={boot.returncode}: {boot.stderr.strip()}")
@@ -147,11 +201,17 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
         step("pack", "no --pack-url given; skipping download (profile-only run)")
         pack_dest = None
     else:
+        url_name = pathlib.PurePosixPath(urllib.parse.urlparse(args.pack_url).path).name or "pack.basalt"
         pack_dest = pathlib.Path(args.pack_dest) if args.pack_dest else \
-            config_dir / "packs" / pathlib.Path(args.pack_url).name
+            config_dir / "packs" / url_name
         if not args.pack_sha256:
             raise FreshInstallError("--pack-sha256 is required with --pack-url")
-        actual = fetch_pack(args.pack_url, pack_dest, args.pack_sha256)
+        actual = fetch_pack(
+            args.pack_url,
+            pack_dest,
+            args.pack_sha256,
+            max_bytes=getattr(args, "max_pack_bytes", DEFAULT_MAX_PACK_BYTES),
+        )
         step("pack-download-verify", f"{pack_dest} sha256={actual[:16]}...")
 
     if args.skip_serve:
@@ -163,9 +223,11 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
            "--profile", str(active_profile), "--bind", bind]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
+    log_tail: collections.deque[str] = collections.deque(maxlen=200)
+    drain_thread = _drain_pipe(proc.stdout, log_tail) if proc.stdout is not None else None
     try:
         base_url = f"http://{bind}"
-        _wait_health(base_url, proc, args.serve_timeout)
+        _wait_health(base_url, proc, args.serve_timeout, log_tail=log_tail)
         step("serve-health", base_url)
         reply = _http_json("POST", f"{base_url}/v1/chat/completions", {
             "model": args.model_name,
@@ -189,6 +251,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if drain_thread is not None:
+            drain_thread.join(timeout=2.0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -200,6 +264,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="file:// or http(s):// URL of the model pack")
     ap.add_argument("--pack-sha256", default=None)
     ap.add_argument("--pack-dest", default=None)
+    ap.add_argument("--max-pack-bytes", type=int, default=DEFAULT_MAX_PACK_BYTES,
+                    help=f"Maximum pack download bytes (default: {DEFAULT_MAX_PACK_BYTES})")
+    ap.add_argument("--bootstrap-timeout", type=float, default=120.0,
+                    help="Timeout seconds for barbatos_install.py bootstrap")
     ap.add_argument("--barbatos-bin", default=os.environ.get("BARBATOS_BIN", "barbatos"))
     ap.add_argument("--bind", default=None, help="default: free 127.0.0.1 port")
     ap.add_argument("--model-name", default="barbatos")
@@ -217,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         atexit.register(tmp.cleanup)
     try:
         code, report = run(args)
-    except FreshInstallError as exc:
+    except (FreshInstallError, OSError, ValueError) as exc:
         print(f"[fresh-install] FAIL: {exc}", file=sys.stderr)
         return EXIT_FAIL
     print(json.dumps(report, indent=2))

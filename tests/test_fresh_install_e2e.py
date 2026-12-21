@@ -50,6 +50,9 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0")); self.rfile.read(n)
         self._json({"choices": [{"message": {"role": "assistant",
                         "content": "hello from fresh install"}}]})
+if os.environ.get("FAKE_BARBATOS_NOISY_BYTES"):
+    sys.stdout.write("x" * int(os.environ["FAKE_BARBATOS_NOISY_BYTES"]) + "\n")
+    sys.stdout.flush()
 ThreadingHTTPServer((host, int(port)), H).serve_forever()
 '''
 import pathlib as _p  # noqa: E402
@@ -121,6 +124,33 @@ class TestFreshInstallE2E(unittest.TestCase):
         proc = self._run("--skip-serve")
         self.assertEqual(proc.returncode, 2, msg=proc.stderr + proc.stdout)
         self.assertTrue((self.config_dir / "active-profile.json").exists())
+
+    def test_serve_without_pack_url_refused_no_model_none(self):
+        proc = self._run()
+        self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+        self.assertIn("--pack-url is required", proc.stderr)
+        self.assertFalse(self.record.exists(), "serve must not launch without --pack-url")
+
+    def test_max_pack_bytes_fails_closed_before_serve(self):
+        proc = self._run("--pack-url", self.pack_url,
+                         "--pack-sha256", self.pack_sha,
+                         "--max-pack-bytes", "5")
+        self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+        self.assertIn("--max-pack-bytes", proc.stderr)
+        self.assertFalse((self.config_dir / "packs" / "pack.basalt").exists())
+        self.assertFalse((self.config_dir / "packs" / "pack.basalt.part").exists())
+        self.assertFalse(self.record.exists())
+
+    def test_noisy_server_stdout_does_not_deadlock(self):
+        env = dict(__import__("os").environ,
+                   FAKE_BARBATOS_RECORD=str(self.record),
+                   FAKE_BARBATOS_NOISY_BYTES=str(256 * 1024))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--config-dir", str(self.config_dir),
+             "--barbatos-bin", str(self.fake_bin),
+             "--pack-url", self.pack_url, "--pack-sha256", self.pack_sha],
+            capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":
