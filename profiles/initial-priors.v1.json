@@ -975,7 +975,7 @@
         "source": "MOD-83 wave 2 (2026-12-08); SUSAN-WORK RTX 3080 10GB sm_86 proof lane; expert budget derivation: 8.0 GiB usable VRAM (Phase 0 survey measured ~8043 MiB free on SUSAN-WORK) - 1.0 GiB min-free reserve - 0.5 GiB runtime reserve = 6.5 GiB; full Qwen4 expert footprint 23.3 GiB (36 layers x 128 x 4,478,992 B NVFP4 + 4 layers x 128 x 8,460,288 B Q8_0) so the budget declares partial residency by design",
         "engine_commit": null,
         "recorded_at": "2026-12-08T06:00:00-05:00",
-        "profile_sha256": "6ba0a6db6be51051546e00b5f42b6ffec43ab70bda0241d6f0098cce82efa7aa"
+        "profile_sha256": "d1c3f5c55d6aa1e2fcc81a15c2a27ea175ed0a28e4448d8a424466b169975cc3"
       },
       "hardware_fingerprint": {
         "vendor": "nvidia",
@@ -1011,7 +1011,7 @@
       "runtime_config": {
         "max_ctx": 8192,
         "slots": 1,
-        "kv_quant": "q8_0",
+        "kv_quant": "fp8",
         "auto_residual_compact": false,
         "dflash2_enabled": false,
         "dflash2_draft_conf": null,

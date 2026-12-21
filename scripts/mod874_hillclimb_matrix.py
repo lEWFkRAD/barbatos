@@ -291,11 +291,7 @@ def _run_gate_mod84(
     """Gate 1: MOD-84 compile proof (`cargo check` / `cargo test --lib`)."""
     backend = row_cfg["compile_gate"]
     cargo_toml = REPO_ROOT / "Cargo.toml"
-    commands = (
-        ["cargo check --workspace", "cargo test -p barbatos-server --lib --offline"]
-        if backend == "cuda"
-        else ["cargo check -p barbatos-server --no-default-features --features metal"]
-    )
+    commands = ["cargo check --workspace", "cargo test --locked --workspace --lib"]
     if not cargo_toml.exists():
         return {
             "gate": "MOD-84",
@@ -413,13 +409,23 @@ def _run_gate_d3(
     }
 
 
+def _parse_smi_float(raw: str) -> Optional[float]:
+    val = raw.strip()
+    if not val or val.upper() in {"N/A", "[N/A]", "[NOT SUPPORTED]", "NOT SUPPORTED"}:
+        return None
+    try:
+        return float(val)
+    except ValueError:
+        return None
+
+
 def _probe_xid62_limits_readonly() -> Tuple[Optional[float], Optional[float], Optional[str]]:
     """Read-only nvidia-smi query for RTX 3090 clock/power mitigation."""
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=clocks.max.graphics,power.limit",
+                "--query-gpu=clocks.applications.graphics,clocks.current.graphics,clocks.max.graphics,power.limit",
                 "--format=csv,noheader,nounits",
             ],
             stderr=subprocess.DEVNULL,
@@ -428,9 +434,13 @@ def _probe_xid62_limits_readonly() -> Tuple[Optional[float], Optional[float], Op
         ).strip()
         if out:
             parts = [p.strip() for p in out.splitlines()[0].split(",")]
-            clk = float(parts[0])
-            pwr = float(parts[1])
-            return clk, pwr, None
+            if len(parts) >= 4:
+                app_clk = _parse_smi_float(parts[0])
+                cur_clk = _parse_smi_float(parts[1])
+                max_clk = _parse_smi_float(parts[2])
+                clk = app_clk if app_clk is not None else (cur_clk if cur_clk is not None else max_clk)
+                pwr = _parse_smi_float(parts[3])
+                return clk, pwr, None
     except Exception as exc:
         return None, None, str(exc)
     return None, None, "empty nvidia-smi output"
@@ -636,48 +646,72 @@ def run_matrix(
     """Execute gate checks, prior validation, hill climb, and bug report emission."""
     row_cfg = MATRIX_ROWS[matrix_row]
     local_dt = parse_local_clock(now_arg)
-    hw = dict(row_cfg["hardware"]) if not live else bt.probe_hardware()
+    hw = dict(row_cfg["hardware"])
 
-    # Strict Engine Gate Order: 1. MOD-84 -> 2. D3 -> 3. MOD-5
+    # Strict Engine Gate Order (short-circuit on failure BEFORE probe_hardware()):
+    # 1. MOD-84 -> 2. D3 -> 3. MOD-5
     gates: List[Dict[str, Any]] = []
-    g1 = _run_gate_mod84(row_cfg, live=live, skip_compile_gate=skip_compile_gate)
-    gates.append(g1)
-
-    g2 = _run_gate_d3(
-        matrix_row,
-        row_cfg,
-        live=live,
-        local_dt=local_dt,
-        force_after_hours_override=force_after_hours_override,
-    )
-    gates.append(g2)
-
-    g3 = _run_gate_mod5(
-        matrix_row,
-        row_cfg,
-        live=live,
-        xid62_clock_mhz=xid62_clock_mhz,
-        xid62_power_w=xid62_power_w,
-    )
-    gates.append(g3)
-
     exit_code = EXIT_OK
     anomalies: List[str] = []
     followups: List[str] = []
 
+    g1 = _run_gate_mod84(row_cfg, live=live, skip_compile_gate=skip_compile_gate)
+    gates.append(g1)
     if not g1["passed"]:
         exit_code = EXIT_GATE_FAILED
         anomalies.append(f"Gate 1 (MOD-84) failed: {g1['detail']}")
-    elif not g2["passed"]:
-        exit_code = (
-            EXIT_AFTER_HOURS_REFUSED
-            if g2["status"] == "REFUSED_BUSINESS_HOURS"
-            else EXIT_GATE_FAILED
+        gates.append({
+            "gate": "D3",
+            "order": 2,
+            "passed": False,
+            "status": "SKIPPED_UPSTREAM_FAILED",
+            "detail": "Skipped because Gate 1 (MOD-84) failed",
+        })
+        gates.append({
+            "gate": "MOD-5",
+            "order": 3,
+            "passed": False,
+            "status": "SKIPPED_UPSTREAM_FAILED",
+            "detail": "Skipped because Gate 1 (MOD-84) failed",
+        })
+    else:
+        g2 = _run_gate_d3(
+            matrix_row,
+            row_cfg,
+            live=live,
+            local_dt=local_dt,
+            force_after_hours_override=force_after_hours_override,
         )
-        anomalies.append(f"Gate 2 (D3) refused/failed: {g2['detail']}")
-    elif not g3["passed"]:
-        exit_code = EXIT_GATE_FAILED
-        anomalies.append(f"Gate 3 (MOD-5) failed: {g3['detail']}")
+        gates.append(g2)
+        if not g2["passed"]:
+            exit_code = (
+                EXIT_AFTER_HOURS_REFUSED
+                if g2["status"] == "REFUSED_BUSINESS_HOURS"
+                else EXIT_GATE_FAILED
+            )
+            anomalies.append(f"Gate 2 (D3) refused/failed: {g2['detail']}")
+            gates.append({
+                "gate": "MOD-5",
+                "order": 3,
+                "passed": False,
+                "status": "SKIPPED_UPSTREAM_FAILED",
+                "detail": "Skipped because Gate 2 (D3) failed/refused",
+            })
+        else:
+            g3 = _run_gate_mod5(
+                matrix_row,
+                row_cfg,
+                live=live,
+                xid62_clock_mhz=xid62_clock_mhz,
+                xid62_power_w=xid62_power_w,
+            )
+            gates.append(g3)
+            if not g3["passed"]:
+                exit_code = EXIT_GATE_FAILED
+                anomalies.append(f"Gate 3 (MOD-5) failed: {g3['detail']}")
+
+    if exit_code == EXIT_OK and live:
+        hw = bt.probe_hardware()
 
     models_to_run = ["muse-glimmer", "qwen4"] if model_arg == "both" else [model_arg]
     model_runs: List[Dict[str, Any]] = []

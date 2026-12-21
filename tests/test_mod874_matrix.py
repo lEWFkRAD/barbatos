@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -31,6 +32,7 @@ for p in (TOOLS_DIR, SCRIPTS_DIR):
 import barbatos_install as bi  # noqa: E402
 import barbatos_tune as bt  # noqa: E402
 import mod874_hillclimb_matrix as m874  # noqa: E402
+import mod874_install_loop as il  # noqa: E402
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -397,6 +399,173 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         self.assertNotIn("{{", md_text)
         self.assertIn("Muse Glimmer", md_text)
         self.assertIn("Qwen4", md_text)
+
+    def test_mod84_failure_short_circuits_downstream_gates_and_probe_hardware(self) -> None:
+        report_dir = self.tmp_path / "short_circuit_mod84"
+        failed_g1 = {
+            "gate": "MOD-84",
+            "order": 1,
+            "passed": False,
+            "status": "FAILED",
+            "commands": ["cargo check --workspace"],
+            "detail": "simulated compile gate failure",
+        }
+        with (
+            mock.patch.object(m874, "_run_gate_mod84", return_value=failed_g1) as m_g1,
+            mock.patch.object(m874, "_run_gate_d3") as m_g2,
+            mock.patch.object(m874, "_run_gate_mod5") as m_g3,
+            mock.patch.object(m874, "_probe_xid62_limits_readonly") as m_xid,
+            mock.patch.object(bt, "probe_hardware") as m_probe,
+        ):
+            rc, payload = m874.run_matrix(
+                matrix_row="rtx3090",
+                model_arg="qwen4",
+                live=True,
+                report_dir=report_dir,
+            )
+        self.assertEqual(rc, m874.EXIT_GATE_FAILED)
+        m_g1.assert_called_once()
+        m_g2.assert_not_called()
+        m_g3.assert_not_called()
+        m_xid.assert_not_called()
+        m_probe.assert_not_called()
+        self.assertEqual(payload["gate_order"], ["MOD-84", "D3", "MOD-5"])
+        self.assertEqual(payload["gates"][1]["status"], "SKIPPED_UPSTREAM_FAILED")
+        self.assertFalse(payload["gates"][1]["passed"])
+        self.assertEqual(payload["gates"][2]["status"], "SKIPPED_UPSTREAM_FAILED")
+        self.assertFalse(payload["gates"][2]["passed"])
+
+    def test_d3_refusal_short_circuits_mod5_and_probe_hardware(self) -> None:
+        report_dir = self.tmp_path / "short_circuit_d3"
+        with (
+            mock.patch.object(m874, "_run_gate_mod5") as m_g3,
+            mock.patch.object(m874, "_probe_xid62_limits_readonly") as m_xid,
+            mock.patch.object(bt, "probe_hardware") as m_probe,
+        ):
+            rc, payload = m874.run_matrix(
+                matrix_row="rtx3080-susan",
+                model_arg="qwen4",
+                live=True,
+                now_arg="2026-12-21T14:30:00",
+                skip_compile_gate=True,
+                report_dir=report_dir,
+            )
+        self.assertEqual(rc, m874.EXIT_AFTER_HOURS_REFUSED)
+        m_g3.assert_not_called()
+        m_xid.assert_not_called()
+        m_probe.assert_not_called()
+        self.assertEqual(payload["gate_order"], ["MOD-84", "D3", "MOD-5"])
+        self.assertEqual(payload["gates"][1]["status"], "REFUSED_BUSINESS_HOURS")
+        self.assertEqual(payload["gates"][2]["status"], "SKIPPED_UPSTREAM_FAILED")
+        self.assertFalse(payload["gates"][2]["passed"])
+
+        # Also verify D3 failure on rtx3090 short-circuits MOD-5 and _probe_xid62_limits_readonly
+        failed_d3 = {
+            "gate": "D3",
+            "order": 2,
+            "passed": False,
+            "status": "FAILED",
+            "detail": "simulated D3 failure",
+        }
+        with (
+            mock.patch.object(m874, "_run_gate_d3", return_value=failed_d3),
+            mock.patch.object(m874, "_probe_xid62_limits_readonly") as m_xid_3090,
+            mock.patch.object(bt, "probe_hardware") as m_probe_3090,
+        ):
+            rc2, payload2 = m874.run_matrix(
+                matrix_row="rtx3090",
+                model_arg="qwen4",
+                live=True,
+                skip_compile_gate=True,
+                report_dir=report_dir,
+            )
+        self.assertEqual(rc2, m874.EXIT_GATE_FAILED)
+        m_xid_3090.assert_not_called()
+        m_probe_3090.assert_not_called()
+        self.assertEqual(payload2["gates"][2]["status"], "SKIPPED_UPSTREAM_FAILED")
+
+    def test_live_install_loop_both_models_cleans_up_and_preserves_unrelated_packs(self) -> None:
+        packs_dir = self.tmp_path / "live_packs"
+        config_dir = self.tmp_path / "live_cfg"
+        report_dir = self.tmp_path / "live_reports"
+        packs_dir.mkdir(parents=True, exist_ok=True)
+        config_dir.mkdir(parents=True, exist_ok=True)
+
+        unrelated_pack = packs_dir / "user-unrelated.basalt"
+        unrelated_pack.write_bytes(b"KEEP_ME")
+        unrelated_cfg = config_dir / "user-settings.json"
+        unrelated_cfg.write_text('{"keep": true}\n', encoding="utf-8")
+
+        mock_bin = self.tmp_path / "bin" / "barbatos"
+        il._write_mock_barbatos_bin(mock_bin)
+
+        blobs = {
+            il.MODEL_PACK_SPECS["muse-glimmer"]["pack_file"]: b"BASALTMF\x02GLIMMER_LIVE_TEST" * 16,
+            il.MODEL_PACK_SPECS["qwen4"]["pack_file"]: b"BASALTMF\x02QWEN4_LIVE_TEST" * 16,
+        }
+        srv, _thread, mock_hf_url = il._start_mock_hf_server(blobs)
+        try:
+            t0 = time.monotonic()
+            rc, summary = il.run_install_loop(
+                isolated=False,
+                model_arg="both",
+                report_dir=report_dir,
+                packs_dir=packs_dir,
+                config_dir=config_dir,
+                barbatos_bin=str(mock_bin),
+                hf_base_url=mock_hf_url,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(rc, 0, msg=summary.get("anomalies"))
+        self.assertEqual(summary["verdict"], "PASS")
+        self.assertEqual(len(summary["model_runs"]), 2)
+        # Mock SIGTERM shutdown should be sub-second (no 10s deadlock)
+        self.assertLess(elapsed, 8.0, msg=f"mock shutdown took too long: {elapsed:.2f}s")
+        # Unrelated user files must remain untouched, loop files cleaned up
+        self.assertTrue(unrelated_pack.exists())
+        self.assertTrue(unrelated_cfg.exists())
+        self.assertFalse((config_dir / bi.ACTIVE_PROFILE_NAME).exists())
+        self.assertFalse((config_dir / bi.TURBOFIT_CEILING_NAME).exists())
+        for spec in il.MODEL_PACK_SPECS.values():
+            self.assertFalse((packs_dir / spec["pack_file"]).exists())
+
+    def test_fetch_pack_rejects_invalid_out_names_without_traceback(self) -> None:
+        packs_dir = self.tmp_path / "out_name_packs"
+        for bad_name in ("..", ".", ""):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "barbatos_install.py"),
+                    "fetch-pack",
+                    "--pack-file",
+                    "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+                    "--out-name",
+                    bad_name,
+                    "--packs-dir",
+                    str(packs_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, bi.EXIT_VALIDATION, msg=f"out_name={bad_name!r}")
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(packs_dir.exists())
+
+    def test_xid62_probe_prefers_applications_clock_and_mac_mod84_commands(self) -> None:
+        with mock.patch("subprocess.check_output", return_value="1410, 1410, 1950, 250.00\n"):
+            clk, pwr, err = m874._probe_xid62_limits_readonly()
+        self.assertIsNone(err)
+        self.assertEqual(clk, 1410.0)
+        self.assertEqual(pwr, 250.0)
+
+        g1_mac = m874._run_gate_mod84(m874.MATRIX_ROWS["mac-m4pro"], live=False, skip_compile_gate=False)
+        for cmd in g1_mac["commands"]:
+            self.assertNotIn("--features metal", cmd)
 
 
 if __name__ == "__main__":
