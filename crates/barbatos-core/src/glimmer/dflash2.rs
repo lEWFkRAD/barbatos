@@ -1953,6 +1953,13 @@ impl GlimmerDflash2Runtime {
             return Ok(true);
         }
         if !df2_ring_intact(src_committed, matched_len, DF2_RING_CAP, DF2_SLIDING_WINDOW) {
+            // Leave the destination explicitly unsynced here rather than
+            // relying on every caller to reset it: a recycled slot may carry
+            // a stale committed length from a previous turn, and treating it
+            // as synced at `matched_len` would let speculation read ring
+            // entries that were never committed (MOD-746 stall-retry case:
+            // src committed 0 < matched_len 30).
+            self.slot_committed[dst_slot] = 0;
             return Ok(false);
         }
         if src_slot == dst_slot {
@@ -2072,6 +2079,10 @@ mod tests {
         // Reuse beyond the source's committed length is never intact.
         assert!(!df2_ring_intact(100, 101, cap, win));
         assert!(!df2_ring_intact(0, 1, cap, win));
+        // MOD-746 stall-retry: a recycled donor whose drafter ring was
+        // never committed (0) must not be reported as matching a 30-token
+        // prefix — admission falls back instead of failing with 502.
+        assert!(!df2_ring_intact(0, 30, cap, win));
         // Degenerate capacities refuse.
         assert!(!df2_ring_intact(10, 10, 0, win));
     }
@@ -2267,6 +2278,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real DFlash-2 pack at /data/packs/Muse-Glimmer-1.5-30B-DFlash2-NVFP4.basalt"]
     fn real_pack_metadata_matches_glimmer_dflash2_weights() {
         let pack_path = Path::new(DF2_PACK_PATH);
         assert!(
