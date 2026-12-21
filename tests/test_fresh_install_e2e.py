@@ -152,6 +152,73 @@ class TestFreshInstallE2E(unittest.TestCase):
             capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
 
+    def test_disallowed_schemes_and_redirects_rejected(self):
+        for bad_url in (
+            "http://example.com/pack.basalt",
+            "ftp://example.com/pack.basalt",
+        ):
+            cfg = self.root / f"cfg_{abs(hash(bad_url))}"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--config-dir", str(cfg),
+                 "--barbatos-bin", str(self.fake_bin),
+                 "--pack-url", bad_url, "--pack-sha256", self.pack_sha],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+            self.assertIn("unsupported pack URL scheme/host", proc.stderr)
+            self.assertFalse(self.record.exists())
+
+        for target in ("http://example.com/evil.basalt", "file:///etc/passwd"):
+            class RedirectHandler(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                cfg = self.root / f"cfg_redir_{abs(hash(target))}"
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--config-dir", str(cfg),
+                     "--barbatos-bin", str(self.fake_bin),
+                     "--pack-url", f"http://127.0.0.1:{srv.server_address[1]}/pack.basalt",
+                     "--pack-sha256", self.pack_sha],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+                self.assertTrue(
+                    "unsupported pack URL scheme/host" in proc.stderr
+                    or "is not allowed" in proc.stderr,
+                    msg=proc.stderr,
+                )
+                self.assertFalse(self.record.exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_url_path_traversal_rejected(self):
+        for bad_url in (
+            "https://example.com/a/..",
+            "https://example.com/a/.",
+            "https://example.com/a/foo%5cbar.basalt",
+        ):
+            cfg = self.root / f"cfg_trav_{abs(hash(bad_url))}"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--config-dir", str(cfg),
+                 "--barbatos-bin", str(self.fake_bin),
+                 "--pack-url", bad_url, "--pack-sha256", self.pack_sha],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+            self.assertIn("invalid pack filename", proc.stderr)
+            self.assertFalse(self.record.exists())
+
+    def test_file_url_local_pack_still_supported(self):
+        local_pack = self.root / "local.basalt"
+        local_pack.write_bytes(_PackHandler.pack_bytes)
+        proc = self._run("--pack-url", local_pack.as_uri(),
+                         "--pack-sha256", self.pack_sha)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
