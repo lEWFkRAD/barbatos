@@ -4275,6 +4275,39 @@ mod tests {
     }
 
     #[test]
+    fn stalled_active_donor_with_uncommitted_ring_yields_no_donor() {
+        // MOD-746: a round stalls mid-stream; the gateway retries it while
+        // the donor slot is still Decode (not Finished) and its drafter ring
+        // never committed (committed=0). A 30-token prefix match against
+        // such a donor must not be reported — admission takes a fresh slot
+        // instead of failing in copy_slot_ring_from.
+        let mut pool = GlimmerSlotPool::new(12, 16384);
+        let p: Vec<i32> = (1..=200).collect();
+        pool.admit_at(4, &p, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
+        pool.slots[4].pos = 200;
+        pool.slots[4].state = GlimmerSlotState::Decode;
+
+        let mut retry: Vec<i32> = (1..=30).collect();
+        retry.extend(500..600);
+        let committed = vec![0usize; 8];
+        let d = plan_prefix_admit_vision_df2(
+            &pool,
+            &retry,
+            None,
+            true,
+            Some(8),
+            Some((&committed, 4096, 2048)),
+            2048,
+            6144,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(d.donor, None, "uncommitted active donor must not be matched");
+        assert_eq!(d.start_pos, 0);
+    }
+
+    #[test]
     fn vision_admit_disables_prefix_reuse_and_vision_donors_are_skipped() {
         let img = GLIMMER_IMAGE_TOKEN_ID as i32;
         let mut prompt = vec![5i32; 64];
