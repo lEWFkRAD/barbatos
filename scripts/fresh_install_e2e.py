@@ -56,14 +56,39 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _validate_pack_url(url: str, *, allow_file: bool = False) -> bool:
+    """Validate pack URL scheme/host; return True if URL is a local file:// URI."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not host:
+            raise FreshInstallError(f"pack URL missing host: {url}")
+        return False
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if scheme == "file" and allow_file and host in ("", "localhost") and parsed.path:
+        return True
+    raise FreshInstallError(
+        f"unsupported pack URL scheme/host '{url}': require https://, loopback http://, or local file://"
+    )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_pack_url(newurl, allow_file=False)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_pack(url: str, dest: pathlib.Path, expected_sha256: str,
                timeout: float = 120.0,
                max_bytes: int = DEFAULT_MAX_PACK_BYTES) -> str:
     """Stream ``url`` to ``dest`` via ``*.part``, verifying SHA-256.
 
-    Fail-closed: on hash mismatch, size cap breach, or any error the ``.part``
-    file is removed and ``dest`` is never created/replaced.
+    Fail-closed: on hash mismatch, disallowed scheme/redirect, size cap breach,
+    or any error the ``.part`` file is removed and ``dest`` is never created/replaced.
     """
+    is_file = _validate_pack_url(url, allow_file=True)
     if not expected_sha256 or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
         raise FreshInstallError("pack-sha256 must be a 64-hex SHA-256 digest")
     if max_bytes <= 0:
@@ -73,8 +98,10 @@ def fetch_pack(url: str, dest: pathlib.Path, expected_sha256: str,
     digest = hashlib.sha256()
     total_bytes = 0
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp, \
+        opener = urllib.request.build_opener(_SafeRedirectHandler)
+        with opener.open(url, timeout=timeout) as resp, \
                 open(part, "wb") as out:
+            _validate_pack_url(resp.geturl(), allow_file=is_file)
             content_len = resp.headers.get("Content-Length")
             if content_len and content_len.isdigit() and int(content_len) > max_bytes:
                 raise FreshInstallError(
@@ -201,9 +228,19 @@ def run(args: argparse.Namespace) -> tuple[int, dict]:
         step("pack", "no --pack-url given; skipping download (profile-only run)")
         pack_dest = None
     else:
-        url_name = pathlib.PurePosixPath(urllib.parse.urlparse(args.pack_url).path).name or "pack.basalt"
-        pack_dest = pathlib.Path(args.pack_dest) if args.pack_dest else \
-            config_dir / "packs" / url_name
+        if args.pack_dest:
+            pack_dest = pathlib.Path(args.pack_dest)
+        else:
+            raw_path = urllib.parse.unquote(urllib.parse.urlparse(args.pack_url).path)
+            leaf = raw_path.rstrip("/").rsplit("/", 1)[-1] if raw_path else ""
+            if leaf in ("", ".", "..") or "/" in leaf or "\\" in leaf:
+                raise FreshInstallError(
+                    f"invalid pack filename derived from URL {args.pack_url!r}: {leaf!r}")
+            packs_dir = config_dir / "packs"
+            pack_dest = packs_dir / leaf
+            if not pack_dest.resolve().is_relative_to(packs_dir.resolve()):
+                raise FreshInstallError(
+                    f"derived pack destination escapes packs_dir: {pack_dest}")
         if not args.pack_sha256:
             raise FreshInstallError("--pack-sha256 is required with --pack-url")
         actual = fetch_pack(
