@@ -2212,6 +2212,38 @@ mod bm_prefix_snap_tests {
             Some((SnapHitSource::Pooled, 12))
         );
     }
+
+    #[test]
+    fn bm_prefix_snap_one_space_final_delimiter_evicted_and_cancelled_branch() {
+        let sys_toks = [10u32, 20, 30, 40];
+        let conv_toks = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let fp1 = fp(1, 0);
+        let sys = Some((4, 1, fp1, sys_toks.as_slice()));
+        let conv = Some((8, 1, fp1, conv_toks.as_slice()));
+        // Change by one space: token 20 -> 21 breaks the prefix at pos 1.
+        let one_space = [10u32, 21, 30, 40, 50, 60, 70, 80, 90];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &one_space, fp1), None);
+        // Changed final delimiter of the conv snap: conv (8) is invalidated,
+        // but the shorter system snap (4) still matches exactly.
+        let bad_delim = [10u32, 20, 30, 40, 50, 60, 70, 81, 90];
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &bad_delim, fp1),
+            Some((false, 4))
+        );
+        // Changed final delimiter of the system snap itself -> no hit at all.
+        let bad_sys_delim = [10u32, 20, 30, 41, 50, 60, 70, 80, 90];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &bad_sys_delim, fp1), None);
+        // Evicted slot: no snaps resident -> cold replay, never a phantom hit.
+        let warm = [10u32, 20, 30, 40, 50, 60, 70, 80, 90];
+        assert_eq!(select_recurrent_snap_hit(None, None, &warm, fp1), None);
+        // Cancelled branch: conv snap under passes=2 must not serve a passes=1 prompt;
+        // only the system-prompt snap (pos 4) may be reused.
+        let conv_cancelled = Some((8, 2, fp(2, 0), conv_toks.as_slice()));
+        assert_eq!(
+            select_recurrent_snap_hit(conv_cancelled, sys, &warm, fp1),
+            Some((false, 4))
+        );
+    }
 }
 
 #[cfg(test)]
