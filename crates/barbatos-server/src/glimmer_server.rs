@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,7 +32,7 @@ use barbatos_core::glimmer::{
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
     GlimmerSamplingParams as CoreSamplingParams, GlimmerStopReason,
 };
-use barbatos_cuda_sys::CudaStream;
+use barbatos_cuda_sys::{CudaError, CudaStream};
 use barbatos_loader::glimmer_tokenizer::{
     format_tool_response, GlimmerChatMessage, GlimmerParseEvent, GlimmerReasoningEffort,
     GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
@@ -45,7 +45,7 @@ use barbatos_tir::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::server::{
     configured_cors_layer, health_ok_json, openai_error, require_control_auth, shutdown_signal,
@@ -3560,6 +3560,80 @@ struct GlimmerLiveCounters {
     tir_hops: AtomicU64,
     tir_intercepted_calls: AtomicU64,
     shutdown: AtomicBool,
+    fatal_cuda_code: AtomicI32,
+    fatal_notify: Notify,
+}
+
+/// CUDA Runtime error codes that indicate a sticky / corrupted GPU context or lost device.
+/// Once any of these occurs, subsequent CUDA calls on the same context fail indefinitely,
+/// so the server must exit non-zero for systemd to restart or mark the unit failed.
+fn is_fatal_sticky_cuda_code(code: i32) -> bool {
+    matches!(
+        code,
+        46      // cudaErrorDevicesUnavailable
+            | 100 // cudaErrorNoDevice
+            | 214 // cudaErrorUncorrectableECCError
+            | 216 // cudaErrorNvlinkUncorrectable
+            | 700 // cudaErrorIllegalAddress
+            | 702 // cudaErrorLaunchTimeout
+            | 710 // cudaErrorAssert
+            | 714 // cudaErrorHardwareStackError
+            | 715 // cudaErrorIllegalInstruction
+            | 716 // cudaErrorMisalignedAddress
+            | 717 // cudaErrorInvalidAddressSpace
+            | 718 // cudaErrorInvalidPc
+            | 719 // cudaErrorLaunchFailure (unspecified launch failure / GPU fallen off bus)
+            | 999 // cudaErrorUnknown (often returned after Xid 79)
+    )
+}
+
+/// Extract a fatal sticky CUDA error code from an `anyhow::Error`, checking both typed
+/// `CudaError::Runtime` causes and formatted FFI messages (e.g. `CUDA error (719)` or `rc=719`).
+fn fatal_cuda_error_code(err: &anyhow::Error) -> Option<i32> {
+    for cause in err.chain() {
+        if let Some(CudaError::Runtime { code, .. }) = cause.downcast_ref::<CudaError>() {
+            if is_fatal_sticky_cuda_code(*code) {
+                return Some(*code);
+            }
+        }
+    }
+    let text = format!("{err:#}");
+    for prefix in ["CUDA error (", "rc="] {
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                if is_fatal_sticky_cuda_code(code) {
+                    return Some(code);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+fn trigger_fatal_cuda_shutdown(
+    counters: &GlimmerLiveCounters,
+    code: i32,
+    stage: &str,
+    err: &anyhow::Error,
+) {
+    let _ = counters.fatal_cuda_code.compare_exchange(
+        0,
+        code,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    counters.shutdown.store(true, Ordering::Release);
+    counters.fatal_notify.notify_one();
+    tracing::error!(
+        cuda_code = code,
+        stage = stage,
+        error = %err,
+        "fatal sticky CUDA error in glimmer GPU worker; shutting down server to fail fast"
+    );
 }
 
 struct LiveTurnJob {
@@ -3726,6 +3800,8 @@ impl LiveGlimmerEngine {
             tir_hops: AtomicU64::new(0),
             tir_intercepted_calls: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            fatal_cuda_code: AtomicI32::new(0),
+            fatal_notify: Notify::new(),
         });
 
         let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
@@ -3917,6 +3993,9 @@ fn admit_live_job(
             );
         }
         Err(e) => {
+            if let Some(code) = fatal_cuda_error_code(&e) {
+                trigger_fatal_cuda_shutdown(counters, code, "admit", &e);
+            }
             let _ = job
                 .tx
                 .send(GlimmerEngineEvent::Error(format!("admit: {e}")));
@@ -3934,6 +4013,11 @@ fn handle_live_worker_job(
         LiveWorkerJob::Turn(turn_job) => admit_live_job(exec, active, turn_job, counters),
         LiveWorkerJob::Probe(probe_job) => {
             let res = exec.probe_hidden_tokens(&probe_job.tokens, probe_job.top_k);
+            if let Err(ref e) = res {
+                if let Some(code) = fatal_cuda_error_code(e) {
+                    trigger_fatal_cuda_shutdown(counters, code, "probe", e);
+                }
+            }
             let _ = probe_job.reply.send(res);
         }
     }
@@ -3947,7 +4031,7 @@ fn run_live_glimmer_worker(
 ) {
     let mut active: HashMap<usize, ActiveLiveTurn> = HashMap::new();
 
-    while !counters.shutdown.load(Ordering::Relaxed) {
+    while !counters.shutdown.load(Ordering::Acquire) {
         // 1. Admit queued turns/probes; block while idle so the thread sleeps at zero cost.
         if active.is_empty() {
             match job_rx.recv() {
@@ -3955,8 +4039,14 @@ fn run_live_glimmer_worker(
                 Err(_) => break,
             }
         }
-        while let Ok(job) = job_rx.try_recv() {
-            handle_live_worker_job(&mut exec, &mut active, job, &counters);
+        while !counters.shutdown.load(Ordering::Acquire) {
+            match job_rx.try_recv() {
+                Ok(job) => handle_live_worker_job(&mut exec, &mut active, job, &counters),
+                Err(_) => break,
+            }
+        }
+        if counters.shutdown.load(Ordering::Acquire) {
+            break;
         }
         if active.is_empty() {
             continue;
@@ -3970,6 +4060,10 @@ fn run_live_glimmer_worker(
                     let _ = turn
                         .tx
                         .send(GlimmerEngineEvent::Error(format!("step: {e}")));
+                }
+                if let Some(code) = fatal_cuda_error_code(&e) {
+                    trigger_fatal_cuda_shutdown(&counters, code, "step", &e);
+                    break;
                 }
                 tracing::error!(error = %e, "glimmer executor step failed; active turns aborted");
                 continue;
@@ -4059,7 +4153,9 @@ fn run_live_glimmer_worker(
             "glimmer worker shutting down".into(),
         ));
     }
-    exec.shutdown();
+    if counters.fatal_cuda_code.load(Ordering::Acquire) == 0 {
+        exec.shutdown();
+    }
 }
 
 impl GlimmerSessionEngine for LiveGlimmerEngine {
@@ -4219,6 +4315,7 @@ pub async fn serve_glimmer_standalone(
         tir.worker_client.is_some()
     );
     let shutdown_counters = Arc::clone(&engine.counters);
+    let exit_counters = Arc::clone(&engine.counters);
     let app = build_glimmer_router_with_gate(engine, security_gate, tir);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -4228,10 +4325,18 @@ pub async fn serve_glimmer_standalone(
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        shutdown_counters.shutdown.store(true, Ordering::Relaxed);
+        tokio::select! {
+            _ = shutdown_signal() => {
+                shutdown_counters.shutdown.store(true, Ordering::Release);
+            }
+            _ = shutdown_counters.fatal_notify.notified() => {}
+        }
     })
     .await?;
+    let fatal_code = exit_counters.fatal_cuda_code.load(Ordering::Acquire);
+    if fatal_code != 0 {
+        bail!("glimmer server exiting due to fatal CUDA error ({fatal_code})");
+    }
     Ok(())
 }
 
@@ -6252,5 +6357,38 @@ mod tests {
         );
         assert!(decoded.contains("[image]"));
         assert!(!decoded.contains(GLIMMER_IMAGE_SENTINEL));
+    }
+
+    #[test]
+    fn fatal_cuda_error_code_detects_sticky_typed_and_formatted_errors() {
+        let typed_719: anyhow::Error = CudaError::Runtime {
+            code: 719,
+            message: "cudaStreamSynchronize: unspecified launch failure (719)".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&typed_719), Some(719));
+
+        let typed_700: anyhow::Error = CudaError::Runtime {
+            code: 700,
+            message: "illegal memory access".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&typed_700), Some(700));
+
+        let formatted_rc = anyhow!("glimmer dflash2 clear_slot_ring failed rc=719");
+        assert_eq!(fatal_cuda_error_code(&formatted_rc), Some(719));
+
+        let formatted_msg = anyhow!("step failed: CUDA error (999): unknown error");
+        assert_eq!(fatal_cuda_error_code(&formatted_msg), Some(999));
+
+        let non_fatal_oom: anyhow::Error = CudaError::Runtime {
+            code: 2,
+            message: "out of memory".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&non_fatal_oom), None);
+
+        let non_cuda = anyhow!("GlimmerSlotPool: cannot admit an empty prompt");
+        assert_eq!(fatal_cuda_error_code(&non_cuda), None);
     }
 }
