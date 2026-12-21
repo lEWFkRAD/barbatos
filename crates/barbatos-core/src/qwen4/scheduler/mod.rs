@@ -2187,6 +2187,54 @@ fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32)
     rows.position(|(background, bypasses)| background && bypasses >= limit)
 }
 
+/// Like `due_background_index`, but optionally restricted to one `passes` value.
+fn due_background_index_for_passes(
+    mut rows: impl Iterator<Item = (bool, u32, usize)>,
+    limit: u32,
+    passes: Option<usize>,
+) -> Option<usize> {
+    if limit == 0 {
+        return None;
+    }
+    rows.position(|(background, bypasses, p)| {
+        background && bypasses >= limit && passes.map_or(true, |want| p == want)
+    })
+}
+
+/// Promote the oldest due background request to the head, preserving the
+/// relative order of every other request. Prefer a due request whose
+/// `passes` match the current head so it can join the head's batch; fall
+/// back to the oldest due request of any `passes` so an incompatible-passes
+/// background request still cannot starve behind recurring interactive work.
+/// Returns whether a request was promoted.
+fn promote_due_background(
+    queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
+    limit: u32,
+) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let head_passes = queue.front().map(|r| r.passes);
+    let index = due_background_index_for_passes(
+        queue.iter().map(|r| (r.is_background, r.bypasses, r.passes)),
+        limit,
+        head_passes,
+    )
+    .or_else(|| {
+        due_background_index_for_passes(
+            queue.iter().map(|r| (r.is_background, r.bypasses, r.passes)),
+            limit,
+            None,
+        )
+    });
+    if let Some(index) = index {
+        queue.make_contiguous()[..=index].rotate_right(1);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 fn select_decode_batch(
     queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
@@ -2252,19 +2300,10 @@ fn select_decode_batch_with_policy(
             .position(|r| r.max_drafts == 0 && r.zero_draft_bypasses >= ZERO_DRAFT_BYPASS_LIMIT)
         {
             queue.make_contiguous()[..=zd_idx].rotate_right(1);
-        } else if let Some(index) = due_background_index(
-            queue.iter().map(|r| (r.is_background, r.bypasses)),
-            bypass_limit,
-        ) {
-            queue.make_contiguous()[..=index].rotate_right(1);
+        } else if promote_due_background(queue, bypass_limit) {
             promoted_due_bg = true;
         }
-    } else if let Some(index) = due_background_index(
-        queue.iter().map(|r| (r.is_background, r.bypasses)),
-        bypass_limit,
-    ) {
-        // Preserve relative order of every other request.
-        queue.make_contiguous()[..=index].rotate_right(1);
+    } else if promote_due_background(queue, bypass_limit) {
         promoted_due_bg = true;
     }
 
@@ -2333,7 +2372,9 @@ fn select_decode_batch_with_policy(
     }
     // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
     b.sort_by_key(|r| r.slot_ptr as usize);
-    if bypass_limit > 0 && (interactive_head || defer_bg) {
+    if bypass_limit > 0
+        && (interactive_head || defer_bg || b.iter().any(|r| !r.is_background))
+    {
         for r in queue.iter_mut().filter(|r| r.is_background) {
             r.bypasses = r.bypasses.saturating_add(1);
         }
@@ -2795,6 +2836,84 @@ mod bm_queue_tests {
             "B=17 > df2_max_batch must keep zero-draft lane in the same batch"
         );
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn bm_queue_promotes_compatible_due_bg_before_incompatible_due_bg() {
+        // Head is interactive passes=1. Both background lanes are due, but the
+        // first due lane is passes=2 (cannot join the head's batch) while a
+        // later due lane is passes=1. Promotion must prefer the compatible
+        // due lane so it joins the head's batch; the incompatible lane stays
+        // queued (aged by the interactive batch) and runs next.
+        let mut q = VecDeque::from([
+            mk_req(1, false, 1, 3, 0),
+            mk_req(100, true, 2, 3, 3),
+            mk_req(101, true, 1, 3, 3),
+        ]);
+        let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+        assert_eq!(
+            b.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![1, 101],
+            "compatible due background must join the head's batch"
+        );
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 100);
+        assert_eq!(q[0].bypasses, 4, "remaining bg aged by interactive batch");
+    }
+
+    #[test]
+    fn bm_queue_bg_head_interactive_join_ages_remaining_bg() {
+        // Background head joins an interactive request, but max_b=2 truncates
+        // the batch before the trailing background lane. That lane was
+        // bypassed by an interactive request in this selection, so it ages.
+        let mut q = VecDeque::from([
+            mk_req(10, true, 1, 3, 0),
+            mk_req(1, false, 1, 3, 0),
+            mk_req(20, true, 1, 3, 0),
+        ]);
+        let b = select_decode_batch(&mut q, |_| false, 2, 4, 3);
+        assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 10]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 20);
+        assert_eq!(q[0].bypasses, 1);
+    }
+
+    #[test]
+    fn bm_queue_empty_prefill_only_and_incompatible_due_bg() {
+        // Empty queue: no panic, empty batch.
+        let mut empty: VecDeque<Qwen4BatchReq> = VecDeque::new();
+        assert!(select_decode_batch(&mut empty, |_| false, 8, 6, 3).is_empty());
+
+        // Prefill-only (background only): all compatible lanes merge.
+        let mut q = VecDeque::from([
+            mk_req(10, true, 1, 3, 0),
+            mk_req(20, true, 1, 3, 0),
+        ]);
+        let b = select_decode_batch(&mut q, |p| p == 1, 8, 6, 3);
+        assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20]);
+        assert!(q.is_empty());
+
+        // Incompatible due bg (passes=2) with no compatible due bg: oldest
+        // due lane is promoted as fallback and runs alone; the interactive
+        // head and fresh compatible bg keep FIFO order and do not age.
+        let mut q2 = VecDeque::from([
+            mk_req(1, false, 1, 3, 0),
+            mk_req(100, true, 2, 3, 3),
+            mk_req(101, true, 1, 3, 0),
+        ]);
+        let b2 = select_decode_batch(&mut q2, |_| false, 8, 4, 3);
+        assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![100]);
+        assert_eq!(
+            q2.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![1, 101]
+        );
+        assert_eq!(q2[1].bypasses, 0);
+        let b3 = select_decode_batch(&mut q2, |_| false, 8, 4, 3);
+        assert_eq!(b3.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1]);
+        // Fresh background is deferred behind the interactive head, then runs.
+        let b4 = select_decode_batch(&mut q2, |_| false, 8, 4, 3);
+        assert_eq!(b4.iter().map(|r| r.token).collect::<Vec<_>>(), vec![101]);
+        assert!(q2.is_empty());
     }
 
     #[test]
