@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -471,6 +473,168 @@ def cmd_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _sha256_file(path: pathlib.Path) -> Optional[str]:
+    try:
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _load_json_safe(path: pathlib.Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_idle_session(args: argparse.Namespace) -> int:
+    """MOD-811: one idle-gated hillclimb session on a scratch bind only."""
+    config_dir = pathlib.Path(args.config_dir).expanduser()
+    active_path = config_dir / ACTIVE_PROFILE_NAME
+    out_receipt = pathlib.Path(args.out_receipt).expanduser()
+    scratch_bind = str(getattr(args, "scratch_bind", "127.0.0.1:8123"))
+    # Never touch the live serving endpoint; scratch bind must be distinct.
+    try:
+        _host, _port_s = scratch_bind.rsplit(":", 1)
+        assert int(_port_s) == 8123, f"scratch bind must be 127.0.0.1:8123, got {scratch_bind}"
+    except Exception:
+        assert False, f"invalid scratch bind {scratch_bind!r} (expected 127.0.0.1:8123)"
+    min_gain_pct = float(args.min_gain_pct)
+    max_trials = int(args.max_trials)
+    timeout = int(getattr(args, "timeout", 600))
+    before_sha = _sha256_file(active_path)
+
+    def _write_receipt(payload: Dict[str, Any]) -> None:
+        _atomic_write_json(out_receipt, payload)
+
+    def _base(reasons: List[str], **kw: Any) -> Dict[str, Any]:
+        r: Dict[str, Any] = {
+            "status": kw.pop("status", "completed"),
+            "idle_ready": bool(kw.get("idle_ready")),
+            "promoted": bool(kw.get("promoted", False)),
+            "live_server_touched": False,
+            "trials_run": int(kw.get("trials_run", 0)),
+            "tune_exit": kw.get("tune_exit"),
+            "promote_exit": kw.get("promote_exit"),
+            "active_profile_before_sha256": before_sha,
+            "active_profile_after_sha256": _sha256_file(active_path),
+            "before_sha256": before_sha,
+            "after_sha256": _sha256_file(active_path),
+            "scratch_bind": scratch_bind,
+            "max_trials": max_trials,
+            "min_gain_pct": min_gain_pct,
+            "dry_run": bool(kw.get("dry_run", False)),
+            "config_dir": str(config_dir),
+            "reasons": list(reasons),
+        }
+        r.update(kw)
+        return r
+
+    # Stage 1: idle gate via existing subcommand (JSON on stdout, 0/10).
+    idle_result: Dict[str, Any] = {}
+    idle_rc: Optional[int] = None
+    try:
+        proc = subprocess.run(
+            [sys.executable, __file__, "idle-check"],
+            capture_output=True, text=True, timeout=min(timeout, 60),
+        )
+        idle_rc = proc.returncode
+        try:
+            idle_result = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            idle_result = {}
+    except Exception as exc:  # OSError / TimeoutExpired
+        idle_result = {"reasons": [f"idle_check_error: {exc}"]}
+        idle_rc = 1
+    idle_ready = bool(idle_result.get("idle_ready")) if idle_result else (idle_rc == 0)
+    if not idle_ready:
+        reasons = list(idle_result.get("reasons") or []) or ["not_idle"]
+        _write_receipt(_base(reasons, status="skipped", idle_ready=False,
+                            trials_run=0, tune_exit=None, promote_exit=None,
+                            idle_check_exit=idle_rc))
+        return EXIT_NOT_IDLE
+
+    dry_run = bool(getattr(args, "dry_run", False)) and not bool(getattr(args, "live", False))
+    tune_cmd_base = [sys.executable, str(_TOOLS_DIR / "barbatos_tune.py"), "run"]
+    with tempfile.TemporaryDirectory(prefix="mod811-") as td:
+        tmpdir = pathlib.Path(td)
+        candidate_path = tmpdir / "candidate.json"
+        tune_receipt_path = tmpdir / "tune-receipt.json"
+        cmd = list(tune_cmd_base)
+        if dry_run:
+            cmd.append("--dry-run")
+        cmd += ["--bind", scratch_bind, "--max-trials", str(max_trials),
+                "--min-gain-pct", str(min_gain_pct),
+                "--out-profile", str(candidate_path),
+                "--out-receipt", str(tune_receipt_path)]
+        if getattr(args, "barbatos_bin", None):
+            cmd += ["--barbatos-bin", str(args.barbatos_bin)]
+        if getattr(args, "model_path", None):
+            cmd += ["--model-path", str(args.model_path)]
+        for extra in getattr(args, "extra_arg", []) or []:
+            cmd += ["--extra-arg", str(extra)]
+        try:
+            tune_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            tune_exit = tune_proc.returncode
+        except Exception as exc:
+            tune_exit = 1
+            tune_receipt: Dict[str, Any] = {}
+        else:
+            tune_receipt = _load_json_safe(tune_receipt_path) if tune_receipt_path.is_file() else {}
+        trials_run = int(tune_receipt.get("trials_run", 0)) if isinstance(tune_receipt.get("trials_run"), int) else 0
+        if tune_exit != 0 or not candidate_path.is_file() or not tune_receipt_path.is_file():
+            reasons = ["tune_failed"] if tune_exit != 0 else ["tune_output_missing"]
+            _write_receipt(_base(reasons, status="tune_failed", idle_ready=True,
+                                  trials_run=trials_run, tune_exit=tune_exit))
+            return 1
+        # Local parity + gain gate; fall back to promote's gate when scores absent.
+        reasons: List[str] = []
+        parity_ok = tune_receipt.get("parity_canary_passed") is True
+        if not parity_ok:
+            reasons.append("parity_canary_failed")
+        gain_pct: Optional[float] = None
+        win_sc = tune_receipt.get("winning_scorecard") if isinstance(tune_receipt.get("winning_scorecard"), dict) else None
+        incumbent = _load_json_safe(active_path)
+        inc_sc = incumbent.get("scorecard") if isinstance(incumbent.get("scorecard"), dict) else None
+        win_score = win_sc.get("composite_score") if win_sc else None
+        inc_score = inc_sc.get("composite_score") if inc_sc else None
+        if isinstance(win_score, (int, float)) and isinstance(inc_score, (int, float)) and inc_score > 0:
+            gain_pct = (float(win_score) - float(inc_score)) / float(inc_score) * 100.0
+            if gain_pct < min_gain_pct:
+                reasons.append(f"gain_below_min: {gain_pct:.2f}% < {min_gain_pct}%")
+        if reasons:
+            _write_receipt(_base(reasons, status="completed", idle_ready=True,
+                                trials_run=trials_run, tune_exit=tune_exit,
+                                gain_pct=gain_pct, parity_canary_passed=parity_ok))
+            return 0
+        promote_cmd = [sys.executable, __file__, "promote",
+                       "--candidate-profile", str(candidate_path),
+                       "--candidate-receipt", str(tune_receipt_path),
+                       "--config-dir", str(config_dir),
+                       "--min-gain-pct", str(min_gain_pct)]
+        try:
+            pproc = subprocess.run(promote_cmd, capture_output=True, text=True, timeout=timeout)
+            promote_exit: Optional[int] = pproc.returncode
+        except Exception:
+            promote_exit = 1
+        promoted = promote_exit == 0
+        if not promoted:
+            reasons.append("promote_failed")
+        _write_receipt(_base(reasons, status="completed", idle_ready=True,
+                            trials_run=trials_run, tune_exit=tune_exit,
+                            promote_exit=promote_exit, promoted=promoted,
+                            gain_pct=gain_pct, parity_canary_passed=parity_ok))
+        return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -502,6 +666,20 @@ def build_parser() -> argparse.ArgumentParser:
     promo.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% composite-score gain required over the incumbent")
     promo.add_argument("--force", action="store_true", help="Skip the minimum-gain gate")
     promo.set_defaults(func=cmd_promote)
+
+    sess = sub.add_parser("idle-session", help="One idle-gated hillclimb session on a scratch bind; live server untouched")
+    sess.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR), help=f"Config directory (default: {DEFAULT_CONFIG_DIR})")
+    sess.add_argument("--out-receipt", required=True, help="Session receipt JSON path (written exactly once)")
+    sess.add_argument("--scratch-bind", default="127.0.0.1:8123", help="Scratch host:port for staging (default: 127.0.0.1:8123)")
+    sess.add_argument("--max-trials", type=int, default=12, help="Max hillclimb trials (default: 12)")
+    sess.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% composite-score gain (default: 1.0)")
+    sess.add_argument("--dry-run", action="store_true", help="Run tune with deterministic mock evaluator")
+    sess.add_argument("--live", action="store_true", help="Run tune live instead of --dry-run")
+    sess.add_argument("--timeout", type=int, default=600, help="Timeout seconds for subprocess stages (default: 600)")
+    sess.add_argument("--barbatos-bin", default=None, help="Path to barbatos binary (passed to tune)")
+    sess.add_argument("--model-path", default=None, help="Path to .basalt model pack (passed to tune)")
+    sess.add_argument("--extra-arg", action="append", default=[], help="Extra flag forwarded to barbatos serve (repeatable)")
+    sess.set_defaults(func=cmd_idle_session)
 
     return ap
 
