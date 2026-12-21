@@ -54,9 +54,55 @@ from barbatos_tune import (  # noqa: E402
     select_starting_prior,
 )
 
+def default_config_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos config/profile dir (MOD-808: %LOCALAPPDATA%\\Barbatos on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_CONFIG_DIR") or env_map.get("MODESTY_BARBATOS_CONFIG_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos"
+    xdg_cfg = (env_map.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg_cfg:
+        return pathlib.Path(xdg_cfg).expanduser() / "barbatos"
+    return (home or pathlib.Path.home()) / ".config" / "barbatos"
+
+
+def default_packs_dir(
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve Barbatos packs dir (MOD-808: %LOCALAPPDATA%\\Barbatos\\packs on Windows)."""
+    plat = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    override = (env_map.get("BARBATOS_PACKS_DIR") or env_map.get("MODESTY_PACKS_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if plat == "win32":
+        local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return pathlib.Path(local_app_data) / "Barbatos" / "packs"
+        base = home or pathlib.Path.home()
+        return base / "AppData" / "Local" / "Barbatos" / "packs"
+    xdg_data = (env_map.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        return pathlib.Path(xdg_data).expanduser() / "barbatos" / "packs"
+    return (home or pathlib.Path.home()) / ".local" / "share" / "barbatos" / "packs"
+
+
 DEFAULT_REGISTRY = _REPO_ROOT / "profiles" / "initial-priors.v1.json"
-DEFAULT_CONFIG_DIR = pathlib.Path.home() / ".config" / "barbatos"
-DEFAULT_PACKS_DIR = pathlib.Path.home() / ".local" / "share" / "barbatos" / "packs"
+DEFAULT_CONFIG_DIR = default_config_dir()
+DEFAULT_PACKS_DIR = default_packs_dir()
 DEFAULT_HF_BASE_URL = "https://huggingface.co"
 DEFAULT_HF_REPO = "lEWFkRAD/Barbatos-Packs"
 ACTIVE_PROFILE_NAME = "active-profile.json"
