@@ -1,4 +1,5 @@
 import hashlib, json, pathlib, subprocess, sys
+import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
 import barbatos_install as bi
 
@@ -38,6 +39,20 @@ def test_not_idle(monkeypatch, tmp_path):
     assert rec["live_server_touched"] is False and rec["trials_run"]==0
     assert (cfg/"active-profile.json").read_bytes()==before
     assert rec["active_profile_before_sha256"]==rec["active_profile_after_sha256"]
+
+def test_scratch_bind_must_be_loopback(tmp_path):
+    _seed_active(tmp_path)
+    with pytest.raises(AssertionError):
+        bi.cmd_idle_session(_args(tmp_path, scratch_bind="0.0.0.0:8123"))
+
+def test_caps_clamped(monkeypatch, tmp_path):
+    cfg=_seed_active(tmp_path); before=(cfg/"active-profile.json").read_bytes()
+    def fake(cmd, **kw):
+        return _cp(10, json.dumps({"idle_ready":False,"reasons":["gpu_busy"]}))
+    monkeypatch.setattr(bi.subprocess, "run", fake)
+    assert bi.cmd_idle_session(_args(tmp_path, max_trials=100000, timeout=86400))==10
+    rec=json.loads((tmp_path/"receipt.json").read_text())
+    assert rec["max_trials"]==12 and (cfg/"active-profile.json").read_bytes()==before
 
 def _run_idle_win(monkeypatch, tmp_path, tune_receipt, expect_promote):
     cfg=_seed_active(tmp_path); before=(cfg/"active-profile.json").read_bytes()
