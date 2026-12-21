@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0.0",
+  "profile_id": "sm86-rtx3060-12g-qwen4-v1",
+  "provenance": {
+    "status": "estimated_prior",
+    "source": "MOD-874 matrix prior (2026-12-21); RTX 3060 12GB sm_86 partial-residency Qwen4 profile (10.0 GiB ceiling - 1.5 GiB reserve = 8.5 GiB expert budget)",
+    "engine_commit": null,
+    "recorded_at": "2026-12-21T16:00:00Z",
+    "profile_sha256": "d0f426e320dee6383a0242124a015034bbbdc48634cd605f06089351c52191e9"
+  },
+  "hardware_fingerprint": {
+    "vendor": "nvidia",
+    "backend": "barbatos-cuda",
+    "arch_tag": "sm_86",
+    "gpu_model": "RTX 3060",
+    "gpu_count": 1,
+    "mem_class": "dedicated",
+    "vram_gib": 12,
+    "bandwidth_gbps": 360,
+    "interconnect": "pcie4",
+    "host_ram_gib": 32,
+    "driver_min": "550.0",
+    "cuda_min": "12.4",
+    "native_dtypes": [
+      "fp16",
+      "bf16",
+      "tf32",
+      "int8"
+    ]
+  },
+  "model_target": {
+    "mode": "single_qwen4",
+    "primary_model": "Qwen4-35B-A3B-Obliterated",
+    "primary_quant": "NVFP4-q8coda",
+    "primary_pack_sha256": null,
+    "peer_model": null,
+    "peer_quant": null,
+    "dflash2_drafter": null,
+    "loop_adapter": null,
+    "platos_key": null
+  },
+  "runtime_config": {
+    "max_ctx": 16384,
+    "slots": 1,
+    "kv_quant": "fp8",
+    "auto_residual_compact": false,
+    "dflash2_enabled": false,
+    "dflash2_draft_conf": null,
+    "dflash2_batch_conf": null,
+    "dflash2_verify_block": null,
+    "qwen4_default_passes": 1,
+    "cuda_graphs": true,
+    "prefill_chunk_rows": 512,
+    "qsa_split_k": null,
+    "moe_m_tile": null,
+    "moe_expert_budget_gib": 8.5,
+    "tir_enabled": true,
+    "nvme_kv_slab": false,
+    "extra_env": {}
+  },
+  "safety_envelope": {
+    "estimated_vram_gib": 10.0,
+    "min_free_vram_gib": 1.5,
+    "host_ram_reserve_pct": 5.0,
+    "max_temp_c": 83,
+    "turbofit_ceiling_tier": "12gb-dedicated",
+    "stepdown_ladder": [
+      "max_ctx:8192",
+      "kv_quant:q4_0",
+      "turbofit:12gb-dense"
+    ]
+  },
+  "scorecard": {
+    "workload_preset": "interactive",
+    "short_ttft_ms": null,
+    "cold_6k_prefill_tok_s": null,
+    "warm_prefix_reuse_tok_s": null,
+    "c1_decode_tok_s": null,
+    "c1_code_tir_decode_tok_s": null,
+    "c4_aggregate_tok_s": null,
+    "c8_aggregate_tok_s": null,
+    "parity_canary_passed": null,
+    "composite_score": null
+  }
+}
