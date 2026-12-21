@@ -510,6 +510,7 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
     min_gain_pct = float(args.min_gain_pct)
     max_trials = int(args.max_trials)
     timeout = int(getattr(args, "timeout", 600))
+    requested_dry_run = bool(getattr(args, "dry_run", False)) and not bool(getattr(args, "live", False))
     before_sha = _sha256_file(active_path)
 
     def _write_receipt(payload: Dict[str, Any]) -> None:
@@ -531,7 +532,7 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
             "scratch_bind": scratch_bind,
             "max_trials": max_trials,
             "min_gain_pct": min_gain_pct,
-            "dry_run": bool(kw.get("dry_run", False)),
+            "dry_run": bool(kw.get("dry_run", requested_dry_run)),
             "config_dir": str(config_dir),
             "reasons": list(reasons),
         }
