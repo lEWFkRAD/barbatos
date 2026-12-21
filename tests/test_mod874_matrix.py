@@ -133,6 +133,7 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         pack_name = "Muse-Glimmer-1.5-30B-NVFP4.basalt"
         bad_name = "Tampered-Pack.basalt"
         missing_sha_name = "No-Sha-Pack.basalt"
+        line2_sha_name = "Line2-Sha-Pack.basalt"
 
         srv, base_url = _start_test_hf_server({
             f"/lEWFkRAD/Barbatos-Packs/resolve/main/{pack_name}": (200, pack_bytes),
@@ -146,10 +147,36 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
                 f"{bad_sha}  {bad_name}\n".encode("utf-8"),
             ),
             f"/lEWFkRAD/Barbatos-Packs/resolve/main/{missing_sha_name}": (200, pack_bytes),
+            f"/lEWFkRAD/Barbatos-Packs/resolve/main/{line2_sha_name}": (200, pack_bytes),
+            f"/lEWFkRAD/Barbatos-Packs/resolve/main/{line2_sha_name}.sha256": (
+                200,
+                f"# comment first line\n{good_sha}  {line2_sha_name}\n".encode("utf-8"),
+            ),
         })
         try:
             packs_dir = self.tmp_path / "packs"
-            # 1. Valid fetch-pack
+            # 0. Omitting --expected-sha256 fails closed by default (never silently trusts same-origin sidecar)
+            unpinned_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "barbatos_install.py"),
+                    "fetch-pack",
+                    "--pack-file",
+                    pack_name,
+                    "--hf-base-url",
+                    base_url,
+                    "--packs-dir",
+                    str(packs_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(unpinned_proc.returncode, bi.EXIT_SHA_MISMATCH)
+            self.assertIn("expected SHA-256 pin is required", unpinned_proc.stderr)
+            self.assertFalse((packs_dir / pack_name).exists())
+
+            # 1. Valid fetch-pack with explicit --expected-sha256
             ok_proc = subprocess.run(
                 [
                     sys.executable,
@@ -161,6 +188,8 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
                     base_url,
                     "--packs-dir",
                     str(packs_dir),
+                    "--expected-sha256",
+                    good_sha,
                     "--json",
                 ],
                 capture_output=True,
@@ -187,6 +216,8 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
                     base_url,
                     "--packs-dir",
                     str(packs_dir),
+                    "--expected-sha256",
+                    bad_sha,
                 ],
                 capture_output=True,
                 text=True,
@@ -197,7 +228,28 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
             self.assertFalse((packs_dir / bad_name).exists())
             self.assertEqual(list(packs_dir.glob("*.part")), [])
 
-            # 3. Missing .sha256 fails closed without installing
+            # 3. Explicit --allow-unauthenticated-sidecar accepts valid first-token hash, rejects missing or line-2 hash
+            sidecar_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "barbatos_install.py"),
+                    "fetch-pack",
+                    "--pack-file",
+                    pack_name,
+                    "--hf-base-url",
+                    base_url,
+                    "--packs-dir",
+                    str(packs_dir),
+                    "--allow-unauthenticated-sidecar",
+                    "--force",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sidecar_ok.returncode, 0, msg=sidecar_ok.stderr)
+
             miss_proc = subprocess.run(
                 [
                     sys.executable,
@@ -209,6 +261,7 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
                     base_url,
                     "--packs-dir",
                     str(packs_dir),
+                    "--allow-unauthenticated-sidecar",
                 ],
                 capture_output=True,
                 text=True,
@@ -216,6 +269,26 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
             )
             self.assertEqual(miss_proc.returncode, bi.EXIT_SHA_MISMATCH)
             self.assertFalse((packs_dir / missing_sha_name).exists())
+
+            line2_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "barbatos_install.py"),
+                    "fetch-pack",
+                    "--pack-file",
+                    line2_sha_name,
+                    "--hf-base-url",
+                    base_url,
+                    "--packs-dir",
+                    str(packs_dir),
+                    "--allow-unauthenticated-sidecar",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(line2_proc.returncode, bi.EXIT_SHA_MISMATCH)
+            self.assertFalse((packs_dir / line2_sha_name).exists())
         finally:
             srv.shutdown()
             srv.server_close()
@@ -434,6 +507,7 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         self.assertFalse(payload["gates"][1]["passed"])
         self.assertEqual(payload["gates"][2]["status"], "SKIPPED_UPSTREAM_FAILED")
         self.assertFalse(payload["gates"][2]["passed"])
+        self.assertFalse(payload["zero_kill_invariant"])
 
     def test_d3_refusal_short_circuits_mod5_and_probe_hardware(self) -> None:
         report_dir = self.tmp_path / "short_circuit_d3"
@@ -458,6 +532,7 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         self.assertEqual(payload["gates"][1]["status"], "REFUSED_BUSINESS_HOURS")
         self.assertEqual(payload["gates"][2]["status"], "SKIPPED_UPSTREAM_FAILED")
         self.assertFalse(payload["gates"][2]["passed"])
+        self.assertFalse(payload["zero_kill_invariant"])
 
         # Also verify D3 failure on rtx3090 short-circuits MOD-5 and _probe_xid62_limits_readonly
         failed_d3 = {
@@ -503,6 +578,10 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
             il.MODEL_PACK_SPECS["muse-glimmer"]["pack_file"]: b"BASALTMF\x02GLIMMER_LIVE_TEST" * 16,
             il.MODEL_PACK_SPECS["qwen4"]["pack_file"]: b"BASALTMF\x02QWEN4_LIVE_TEST" * 16,
         }
+        expected_shas = {
+            mk: hashlib.sha256(blobs[il.MODEL_PACK_SPECS[mk]["pack_file"]]).hexdigest()
+            for mk in ("muse-glimmer", "qwen4")
+        }
         srv, _thread, mock_hf_url = il._start_mock_hf_server(blobs)
         try:
             t0 = time.monotonic()
@@ -514,6 +593,7 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
                 config_dir=config_dir,
                 barbatos_bin=str(mock_bin),
                 hf_base_url=mock_hf_url,
+                expected_shas=expected_shas,
             )
             elapsed = time.monotonic() - t0
         finally:
@@ -566,6 +646,27 @@ class TestMod874ProfilesAndMatrix(unittest.TestCase):
         g1_mac = m874._run_gate_mod84(m874.MATRIX_ROWS["mac-m4pro"], live=False, skip_compile_gate=False)
         for cmd in g1_mac["commands"]:
             self.assertNotIn("--features metal", cmd)
+
+    def test_install_loop_failure_sets_zero_kill_invariant_false(self) -> None:
+        report_dir = self.tmp_path / "loop_fail_reports"
+        rc, summary = il.run_install_loop(
+            isolated=False,
+            model_arg="qwen4",
+            report_dir=report_dir,
+            packs_dir=self.tmp_path / "p",
+            config_dir=self.tmp_path / "c",
+            hf_base_url="http://127.0.0.1:1",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(summary["verdict"], "FAIL")
+        self.assertFalse(summary["zero_kill_invariant"])
+
+    def test_windows_localappdata_default_dirs(self) -> None:
+        env = {"LOCALAPPDATA": r"C:\Users\alice\AppData\Local"}
+        cfg = bi.default_config_dir(platform="win32", env=env)
+        packs = bi.default_packs_dir(platform="win32", env=env)
+        self.assertEqual(cfg.parts[-1], "Barbatos")
+        self.assertEqual(packs.parts[-2:], ("Barbatos", "packs"))
 
 
 if __name__ == "__main__":
