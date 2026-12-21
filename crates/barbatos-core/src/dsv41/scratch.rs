@@ -902,6 +902,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real CUDA/C++ dsv41 FFI (not available under CPU fake-nvcc stub)"]
     fn scratch_bytes_are_dynamic_and_wide_ready() {
         let geom = test_geometry_1214();
         const MIB: f64 = 1024.0 * 1024.0;
