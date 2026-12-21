@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
 use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
@@ -38,6 +38,7 @@ use barbatos_loader::glimmer_tokenizer::{
     GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
 };
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
+use barbatos_rsi::{DenseLoraBundle, DenseOverlayInfo, DenseOverlayRegistry};
 use barbatos_tir::glimmer_tir::GlimmerTirDetector;
 use barbatos_tir::{
     execute_tir_batch, AuthDecision, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode,
@@ -783,6 +784,10 @@ pub struct GlimmerEngineRequest {
     pub pre_opened_recipient: Option<String>,
     /// Vision-tower embeddings for this prompt's `<|patch|>` positions, if any.
     pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
+    /// Resolved `BARBRSI3` dense LoRA overlay ID (`0` = base model).
+    pub overlay_id: u64,
+    /// Raw `X-Barbatos-Overlay` tag requested by the caller (if any).
+    pub overlay_tag: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -863,6 +868,9 @@ pub struct GlimmerTelemetrySnapshot {
     pub tir_hops: u64,
     pub tir_intercepted_calls: u64,
     pub vision_enabled: bool,
+    pub active_overlay_id: u64,
+    pub active_overlay_tag: String,
+    pub loaded_overlays: Vec<DenseOverlayInfo>,
     pub uptime_secs: u64,
 }
 
@@ -880,6 +888,9 @@ impl GlimmerTelemetrySnapshot {
         } else {
             0.0
         };
+        if self.active_overlay_tag.is_empty() && self.active_overlay_id == 0 {
+            self.active_overlay_tag = "base".to_string();
+        }
         self
     }
 }
@@ -928,6 +939,49 @@ pub trait GlimmerSessionEngine: Send + Sync {
         Err(anyhow!(
             "glimmer engine does not support hidden-state probing"
         ))
+    }
+
+    /// Resolve a requested `X-Barbatos-Overlay` tag (or active default when `None`) to `overlay_id`.
+    fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+        match tag.map(str::trim) {
+            None | Some("") | Some("base") => Ok(0),
+            Some(other) => Err(anyhow!("unknown muse_glimmer overlay tag '{other}'")),
+        }
+    }
+
+    /// List currently loaded `BARBRSI3` dense LoRA overlays (plus base `0`).
+    fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+        Vec::new()
+    }
+
+    /// Load a validated `BARBRSI3` overlay bundle from `path` in shadow mode.
+    fn load_rsi_overlay(&self, _path: &Path) -> Result<DenseOverlayInfo> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Promote mounted overlay `id` as the active default.
+    fn promote_rsi_overlay(&self, _id: u64) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Roll back active default overlay to base (`0`).
+    fn rollback_rsi_overlay(&self, _id: Option<u64>) -> Result<u64> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Pin mounted overlay `id` under `holder`.
+    fn pin_rsi_overlay(&self, _id: u64, _holder: &str) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Unpin mounted overlay `id` under `holder`.
+    fn unpin_rsi_overlay(&self, _id: u64, _holder: &str) -> bool {
+        false
+    }
+
+    /// Unload a non-active, unpinned overlay `id`.
+    fn unload_rsi_overlay(&self, _id: u64) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
     }
 }
 
@@ -2078,6 +2132,8 @@ pub fn translate_chat_request_with_image_counts_and_tir(
             thinking,
             pre_opened_recipient: opts.pre_opened_recipient(),
             vision_embeddings: None,
+            overlay_id: 0,
+            overlay_tag: None,
         },
         effort,
         thinking,
@@ -2608,6 +2664,19 @@ pub fn build_glimmer_router_with_gate(
         .route("/v1/models", get(handle_models))
         .route("/v1/telemetry", get(handle_telemetry))
         .route("/v1/hidden", post(handle_hidden_probe))
+        .route("/v1/rsi/overlays", get(handle_list_overlays))
+        .route("/v1/rsi/overlays/load", post(handle_load_overlay))
+        .route("/v1/rsi/overlays/rollback", post(handle_rollback_overlay))
+        .route("/v1/rsi/overlays/:id/promote", post(handle_promote_overlay))
+        .route(
+            "/v1/rsi/overlays/:id/rollback",
+            post(handle_rollback_overlay_id),
+        )
+        .route(
+            "/v1/rsi/overlays/:id/pin",
+            post(handle_pin_overlay).delete(handle_unpin_overlay),
+        )
+        .route("/v1/rsi/overlays/:id", delete(handle_unload_overlay))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
         .with_state(state);
@@ -2883,6 +2952,356 @@ async fn handle_hidden_probe(
     Ok(Json(out))
 }
 
+// ---------------------------------------------------------------------------
+// Live Dense LoRA RSI Overlay Endpoints (/v1/rsi/overlays*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GlimmerLoadOverlayReq {
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct GlimmerOverlayPinReq {
+    holder: String,
+}
+
+/// Mirror `server/auth.rs::validate_overlay_path` for Glimmer standalone routes.
+fn validate_overlay_path(raw: &Path) -> std::result::Result<PathBuf, &'static str> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') {
+        return Err("overlay path must be non-empty");
+    }
+    if barbatos_tir::is_denied_sensitive_path(&raw_str) {
+        return Err("overlay path is denied by sensitive-path policy");
+    }
+
+    let canon = std::fs::canonicalize(raw)
+        .map_err(|_| "overlay path does not exist or cannot be resolved")?;
+    let canon_str = canon.to_string_lossy();
+    if barbatos_tir::is_denied_sensitive_path(&canon_str) {
+        return Err("overlay path resolves to a denied sensitive path");
+    }
+
+    let meta = std::fs::metadata(&canon).map_err(|_| "overlay path metadata unavailable")?;
+    if !meta.is_file() {
+        return Err("overlay path must reference a regular file");
+    }
+
+    if let Ok(root_env) = std::env::var("BARBATOS_OVERLAY_ROOT") {
+        let trimmed = root_env.trim();
+        if !trimmed.is_empty() {
+            let root_canon = std::fs::canonicalize(trimmed)
+                .map_err(|_| "configured BARBATOS_OVERLAY_ROOT cannot be resolved")?;
+            if !canon.starts_with(&root_canon) {
+                return Err("overlay path is outside BARBATOS_OVERLAY_ROOT");
+            }
+            return Ok(canon);
+        }
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        if let Ok(p) = std::fs::canonicalize(home) {
+            allowed_roots.push(p);
+        }
+    }
+    if std::env::var("BARBATOS_ALLOW_TMP_OVERLAY").as_deref() == Ok("1") {
+        if let Ok(p) = std::fs::canonicalize(std::env::temp_dir()) {
+            allowed_roots.push(p);
+        }
+        if let Ok(p) = std::fs::canonicalize("/tmp") {
+            if !allowed_roots.contains(&p) {
+                allowed_roots.push(p);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(p) = std::fs::canonicalize(cwd) {
+            if !allowed_roots.contains(&p) {
+                allowed_roots.push(p);
+            }
+        }
+    }
+
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err("overlay path is outside allowed directories");
+    }
+    Ok(canon)
+}
+
+async fn handle_list_overlays(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let overlays = tokio::task::spawn_blocking(move || eng.list_rsi_overlays())
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "failed to list Glimmer RSI overlays",
+            )
+        })?;
+    Ok(Json(json!({
+        "model": state.engine.model_id(),
+        "arch": "muse_glimmer",
+        "overlays": overlays,
+    })))
+}
+
+async fn handle_load_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<GlimmerLoadOverlayReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let raw_path = req.path;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || {
+        let canon = validate_overlay_path(&raw_path)
+            .map_err(|msg| (StatusCode::BAD_REQUEST, "invalid_overlay_path", msg.to_string()))?;
+        eng.load_rsi_overlay(&canon).map_err(|e| {
+            tracing::warn!(error = %e, path = %canon.display(), "failed to load Glimmer BARBRSI3 overlay");
+            (
+                StatusCode::BAD_REQUEST,
+                "overlay_load_failed",
+                format!("failed to load Glimmer RSI overlay: {e}"),
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "internal_error",
+            "internal error loading Glimmer RSI overlay",
+        )
+    })?;
+
+    match res {
+        Ok(info) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "arch": "muse_glimmer",
+            "overlay": info,
+        }))),
+        Err((status, code, msg)) => Err(openai_error(status, "invalid_request_error", code, msg)),
+    }
+}
+
+async fn handle_promote_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.promote_rsi_overlay(id))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error promoting Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "promoted": id,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_promote_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_rollback_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.rollback_rsi_overlay(None))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error rolling back Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(prev) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "previous_overlay_id": prev,
+            "active_overlay_id": 0,
+            "active_overlay": 0,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_rollback_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_rollback_overlay_id(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.rollback_rsi_overlay(Some(id)))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error rolling back Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(prev) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "rolled_back": id,
+            "previous_overlay_id": prev,
+            "active_overlay_id": 0,
+            "active_overlay": 0,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_rollback_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_pin_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(body): Json<GlimmerOverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let holder = body.holder.clone();
+    let res = tokio::task::spawn_blocking(move || eng.pin_rsi_overlay(id, &holder))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error pinning Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "pinned": id,
+            "holder": body.holder,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_pin_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_unpin_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(body): Json<GlimmerOverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let holder = body.holder.clone();
+    let removed = tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(id, &holder))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error unpinning Glimmer RSI overlay",
+            )
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "unpinned": id,
+        "holder": body.holder,
+        "removed": removed,
+    })))
+}
+
+async fn handle_unload_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.unload_rsi_overlay(id))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error unloading Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "unloaded": id,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_unload_failed",
+            e.to_string(),
+        )),
+    }
+}
+
 async fn handle_chat_completions(
     State(state): State<GlimmerRouterState>,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -2897,6 +3316,39 @@ async fn handle_chat_completions(
     request_tir.tier1_authorized = auth.tier1_authorized;
     request_tir.cwd = auth.cwd.clone();
     let _ = &auth.scope;
+
+    // ---- Dense LoRA overlay routing (X-Barbatos-Overlay: <tag>) ----------------------
+    let overlay_tag = headers
+        .get("x-barbatos-overlay")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if overlay_tag.is_some()
+        && state.security_gate.is_configured()
+        && !auth.tier1_authorized
+        && std::env::var("BARBATOS_ALLOW_PUBLIC_OVERLAY").as_deref() != Ok("1")
+    {
+        tracing::warn!(peer = ?peer_addr, "denying unauthenticated x-barbatos-overlay");
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "overlay_auth_required",
+            "x-barbatos-overlay requires kernel control authentication",
+        )
+        .into_response();
+    }
+    let resolved_overlay_id = match state.engine.resolve_overlay_id(overlay_tag.as_deref()) {
+        Ok(id) => id,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unknown_overlay",
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
 
     // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
     // shadow  = score the prompt and log the predicted action, behavior unchanged
@@ -3029,6 +3481,8 @@ async fn handle_chat_completions(
         }
     };
     engine_req.vision_embeddings = vision_embeddings;
+    engine_req.overlay_id = resolved_overlay_id;
+    engine_req.overlay_tag = overlay_tag;
 
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
@@ -3264,6 +3718,7 @@ async fn handle_chat_completions(
                 "reasoning_effort": effort,
                 "barbatos_tir_hops": hops,
                 "barbatos_tir_intercepted_calls": intercepted_calls,
+                "barbatos_overlay_id": resolved_overlay_id,
             }
         }))
         .into_response();
@@ -3486,6 +3941,7 @@ async fn handle_chat_completions(
                                     "reasoning_effort": effort,
                                     "barbatos_tir_hops": hops,
                                     "barbatos_tir_intercepted_calls": intercepted_calls,
+                                    "barbatos_overlay_id": resolved_overlay_id,
                                 }),
                             ));
                         }
@@ -3648,9 +4104,15 @@ struct LiveProbeJob {
     reply: std::sync::mpsc::SyncSender<Result<GlimmerHiddenProbeSummary>>,
 }
 
+struct LiveLoadOverlayJob {
+    path: PathBuf,
+    reply: std::sync::mpsc::SyncSender<Result<DenseOverlayInfo>>,
+}
+
 enum LiveWorkerJob {
     Turn(LiveTurnJob),
     Probe(LiveProbeJob),
+    LoadOverlay(LiveLoadOverlayJob),
 }
 
 /// Incremental UTF-8 decoder for streamed token bytes.
@@ -3734,6 +4196,7 @@ pub struct LiveGlimmerEngine {
     ablation_rank: u32,
     ablation_recipe: String,
     tokenizer: Arc<GlimmerTokenizer>,
+    overlay_registry: Arc<DenseOverlayRegistry>,
     job_tx: std::sync::mpsc::Sender<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
     started_at: Instant,
@@ -3804,10 +4267,12 @@ impl LiveGlimmerEngine {
             fatal_notify: Notify::new(),
         });
 
+        let overlay_registry = Arc::new(DenseOverlayRegistry::new());
         let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let worker_tok = Arc::clone(&tokenizer);
         let worker_counters = Arc::clone(&counters);
+        let worker_overlays = Arc::clone(&overlay_registry);
 
         std::thread::Builder::new()
             .name("barbatos-glimmer-gpu".to_string())
@@ -3816,7 +4281,12 @@ impl LiveGlimmerEngine {
                     let _gpu =
                         barbatos_cuda_sys::init_device(0).context("initializing CUDA device 0")?;
                     let stream = CudaStream::new()?;
-                    GlimmerExecutor::new(&pack, exec_cfg, stream)
+                    GlimmerExecutor::new_with_overlay_registry(
+                        &pack,
+                        exec_cfg,
+                        stream,
+                        worker_overlays,
+                    )
                 })();
                 match init_res {
                     Ok(executor) => {
@@ -3871,10 +4341,24 @@ impl LiveGlimmerEngine {
             ablation_rank: geom.ablation_rank as u32,
             ablation_recipe: geom.ablation_recipe.clone(),
             tokenizer,
+            overlay_registry,
             job_tx,
             counters,
             started_at: Instant::now(),
         })
+    }
+
+    fn load_overlay_job(&self, path: PathBuf) -> Result<DenseOverlayInfo> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.job_tx
+            .send(LiveWorkerJob::LoadOverlay(LiveLoadOverlayJob {
+                path,
+                reply: reply_tx,
+            }))
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker dropped load_overlay reply"))?
     }
 
     fn submit_job(
@@ -3962,7 +4446,13 @@ fn admit_live_job(
         has_vision = vision.is_some(),
         "admitting glimmer turn"
     );
-    match exec.admit_with_vision(&prompt, sampling, job.req.max_tokens.max(1), vision) {
+    match exec.admit_with_vision_and_overlay(
+        &prompt,
+        sampling,
+        job.req.max_tokens.max(1),
+        vision,
+        job.req.overlay_id,
+    ) {
         Ok(slot) => {
             let reused = exec
                 .pool
@@ -4019,6 +4509,20 @@ fn handle_live_worker_job(
                 }
             }
             let _ = probe_job.reply.send(res);
+        }
+        LiveWorkerJob::LoadOverlay(ov_job) => {
+            let g = &exec.weights.geometry;
+            let res = exec.overlay_registry.load_from_path_gpu_for_dims(
+                &ov_job.path,
+                &exec.stream,
+                g.n_layers,
+                g.n_embd,
+                g.q_dim(),
+                g.kv_dim(),
+                g.n_ff,
+                barbatos_rsi::MAX_DENSE_LORA_RANK as usize,
+            );
+            let _ = ov_job.reply.send(res);
         }
     }
 }
@@ -4240,6 +4744,15 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             tir_hops: self.counters.tir_hops.load(Ordering::Relaxed),
             tir_intercepted_calls: self.counters.tir_intercepted_calls.load(Ordering::Relaxed),
             vision_enabled: vision_url_from_env().is_some(),
+            active_overlay_id: {
+                let h = self.overlay_registry.active_default_handle();
+                h.id()
+            },
+            active_overlay_tag: {
+                let h = self.overlay_registry.active_default_handle();
+                h.tag().to_string()
+            },
+            loaded_overlays: self.overlay_registry.list_overlays(),
             uptime_secs: self.started_at.elapsed().as_secs(),
         };
         snap.finalize()
@@ -4257,6 +4770,22 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
         req: GlimmerEngineRequest,
         extra_tokens: Vec<i32>,
     ) -> Result<mpsc::UnboundedReceiver<GlimmerEngineEvent>> {
+        if req.overlay_id != 0 && self.overlay_registry.get_by_id(req.overlay_id).is_none() {
+            bail!(
+                "submit_continuation: overlay_id {} is no longer loaded",
+                req.overlay_id
+            );
+        }
+        if let Some(ref tag) = req.overlay_tag {
+            let resolved = self.overlay_registry.resolve(Some(tag))?;
+            if resolved.id() != req.overlay_id {
+                bail!(
+                    "submit_continuation: overlay tag '{tag}' resolved to {} != {}",
+                    resolved.id(),
+                    req.overlay_id
+                );
+            }
+        }
         self.submit_job(req, Some(extra_tokens))
     }
 
@@ -4273,6 +4802,41 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
         top_k: usize,
     ) -> Result<GlimmerHiddenProbeSummary> {
         self.probe_job(tokens, top_k)
+    }
+
+    fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+        Ok(self.overlay_registry.resolve(tag)?.id())
+    }
+
+    fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+        self.overlay_registry.list_overlays()
+    }
+
+    fn load_rsi_overlay(&self, path: &Path) -> Result<DenseOverlayInfo> {
+        self.load_overlay_job(path.to_path_buf())
+    }
+
+    fn promote_rsi_overlay(&self, id: u64) -> Result<()> {
+        self.overlay_registry.promote(id)
+    }
+
+    fn rollback_rsi_overlay(&self, id: Option<u64>) -> Result<u64> {
+        match id {
+            Some(ov_id) => self.overlay_registry.rollback_id(ov_id),
+            None => Ok(self.overlay_registry.rollback()),
+        }
+    }
+
+    fn pin_rsi_overlay(&self, id: u64, holder: &str) -> Result<()> {
+        self.overlay_registry.pin(id, holder)
+    }
+
+    fn unpin_rsi_overlay(&self, id: u64, holder: &str) -> bool {
+        self.overlay_registry.unpin(id, holder)
+    }
+
+    fn unload_rsi_overlay(&self, id: u64) -> Result<()> {
+        self.overlay_registry.unload(id)
     }
 }
 
@@ -4417,6 +4981,7 @@ mod tests {
         script: std::sync::Mutex<std::collections::VecDeque<String>>,
         seen_continuations: std::sync::Mutex<Vec<String>>,
         seen_requests: std::sync::Mutex<Vec<GlimmerEngineRequest>>,
+        overlay_registry: Arc<DenseOverlayRegistry>,
         active: AtomicUsize,
         completed: AtomicU64,
         graphs: (u64, u64, u64),
@@ -4432,6 +4997,7 @@ mod tests {
                 script: std::sync::Mutex::new(script.into()),
                 seen_continuations: std::sync::Mutex::new(Vec::new()),
                 seen_requests: std::sync::Mutex::new(Vec::new()),
+                overlay_registry: Arc::new(DenseOverlayRegistry::new()),
                 active: AtomicUsize::new(0),
                 completed: AtomicU64::new(0),
                 graphs: (12, 340, 4),
@@ -4516,6 +5082,13 @@ mod tests {
                 tir_hops: 0,
                 tir_intercepted_calls: 0,
                 vision_enabled: false,
+                active_overlay_id: self.overlay_registry.active_default_handle().id(),
+                active_overlay_tag: self
+                    .overlay_registry
+                    .active_default_handle()
+                    .tag()
+                    .to_string(),
+                loaded_overlays: self.overlay_registry.list_overlays(),
                 uptime_secs: 7,
             };
             snap.finalize()
@@ -4560,6 +5133,42 @@ mod tests {
                 entropy: 0.6109,
                 margin: 0.4,
             })
+        }
+
+        fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+            Ok(self.overlay_registry.resolve(tag)?.id())
+        }
+
+        fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+            self.overlay_registry.list_overlays()
+        }
+
+        fn load_rsi_overlay(&self, path: &Path) -> Result<DenseOverlayInfo> {
+            let bundle = DenseLoraBundle::load_binary(path)?;
+            self.overlay_registry.load_bundle_mock(bundle)
+        }
+
+        fn promote_rsi_overlay(&self, id: u64) -> Result<()> {
+            self.overlay_registry.promote(id)
+        }
+
+        fn rollback_rsi_overlay(&self, id: Option<u64>) -> Result<u64> {
+            match id {
+                Some(ov_id) => self.overlay_registry.rollback_id(ov_id),
+                None => Ok(self.overlay_registry.rollback()),
+            }
+        }
+
+        fn pin_rsi_overlay(&self, id: u64, holder: &str) -> Result<()> {
+            self.overlay_registry.pin(id, holder)
+        }
+
+        fn unpin_rsi_overlay(&self, id: u64, holder: &str) -> bool {
+            self.overlay_registry.unpin(id, holder)
+        }
+
+        fn unload_rsi_overlay(&self, id: u64) -> Result<()> {
+            self.overlay_registry.unload(id)
         }
     }
 
@@ -6359,6 +6968,7 @@ mod tests {
         assert!(!decoded.contains(GLIMMER_IMAGE_SENTINEL));
     }
 
+<<<<<<< Updated upstream
     #[test]
     fn fatal_cuda_error_code_detects_sticky_typed_and_formatted_errors() {
         let typed_719: anyhow::Error = CudaError::Runtime {
@@ -6390,5 +7000,261 @@ mod tests {
 
         let non_cuda = anyhow!("GlimmerSlotPool: cannot admit an empty prompt");
         assert_eq!(fatal_cuda_error_code(&non_cuda), None);
+=======
+    async fn http_method_raw_with_headers(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = if body.is_empty() && !matches!(method, "POST" | "PUT" | "PATCH") {
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n")
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    fn make_test_barbrsi3_file(tag: &str) -> PathBuf {
+        use barbatos_rsi::{encode_f32_to_lora_bytes, DenseLoraDtype, DenseLoraEntry, DenseLoraTarget};
+
+        let rank = 2u16;
+        let in_dim = 8usize;
+        let out_dim = 8usize;
+        let a_bytes = encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &vec![0.25f32; rank as usize * in_dim]);
+        let b_bytes = encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &vec![0.5f32; out_dim * rank as usize]);
+        let bundle = DenseLoraBundle::new(
+            tag,
+            rank,
+            4.0,
+            DenseLoraDtype::Bf16,
+            vec![DenseLoraTarget::OProj],
+            vec![DenseLoraEntry {
+                layer: 0,
+                target: DenseLoraTarget::OProj,
+                rank,
+                in_dim,
+                out_dim,
+                dtype: DenseLoraDtype::Bf16,
+                a_bytes,
+                b_bytes,
+            }],
+        );
+        let dir = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!(
+            "test_glimmer_server_{}_{}.barbrsi3",
+            tag,
+            uuid::Uuid::new_v4().simple()
+        ));
+        bundle.save_binary(&path).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn rsi_overlay_endpoints_require_control_auth_and_validate_paths() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![], tok));
+        let gate = Arc::new(TirSecurityGate::from_token("overlay-secret-token"));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            gate,
+            GlimmerTirRuntime::disabled(),
+        );
+        let (addr, srv) = spawn_server(app);
+
+        let bundle_path = make_test_barbrsi3_file("shadow-v1");
+        let auth_hdr = [("X-Basalt-Kernel-Token", "overlay-secret-token")];
+
+        // 1. Missing/invalid token rejected with 403 across all overlay routes.
+        for (method, path, body) in [
+            ("GET", "/v1/rsi/overlays", String::new()),
+            (
+                "POST",
+                "/v1/rsi/overlays/load",
+                json!({ "path": bundle_path }).to_string(),
+            ),
+            ("POST", "/v1/rsi/overlays/1/promote", "{}".to_string()),
+            ("POST", "/v1/rsi/overlays/1/rollback", "{}".to_string()),
+            ("DELETE", "/v1/rsi/overlays/1", String::new()),
+        ] {
+            let raw = http_method_raw_with_headers(addr, method, path, &body, &[]).await;
+            let (st, _) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(st, 403, "{method} {path} must reject unauthenticated caller");
+        }
+
+        // 2. Path validation rejects sensitive / outside-root / nonexistent paths (400).
+        for bad_path in ["", "/etc/passwd", "/etc/shadow", "/nonexistent/foo.barbrsi3"] {
+            let body = json!({ "path": bad_path }).to_string();
+            let raw = http_post_raw_with_headers(addr, "/v1/rsi/overlays/load", &body, &auth_hdr)
+                .await;
+            let (st, payload) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(st, 400, "bad path {bad_path:?} must be rejected: {payload}");
+        }
+
+        // 3. Valid load -> list -> promote -> telemetry -> rollback -> unload lifecycle.
+        let load_raw = http_post_raw_with_headers(
+            addr,
+            "/v1/rsi/overlays/load",
+            &json!({ "path": bundle_path }).to_string(),
+            &auth_hdr,
+        )
+        .await;
+        let (st, load_body) = strip_http_headers_and_unchunk(&load_raw);
+        assert_eq!(st, 200, "{load_body}");
+        let load_json: Value = serde_json::from_str(&load_body).unwrap();
+        assert_eq!(load_json["ok"], true);
+        let ov_id = load_json["overlay"]["id"].as_u64().unwrap();
+        assert_eq!(ov_id, 1);
+        assert_eq!(load_json["overlay"]["tag"], "shadow-v1");
+
+        let prom_raw = http_post_raw_with_headers(
+            addr,
+            &format!("/v1/rsi/overlays/{ov_id}/promote"),
+            "{}",
+            &auth_hdr,
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&prom_raw).0, 200);
+
+        let tel_raw =
+            http_get_raw_with_token(addr, "/v1/telemetry", Some(auth_hdr[0])).await;
+        let (tst, tel_body) = strip_http_headers_and_unchunk(&tel_raw);
+        assert_eq!(tst, 200);
+        let tel_json: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel_json["active_overlay_id"], 1);
+        assert_eq!(tel_json["active_overlay_tag"], "shadow-v1");
+        assert_eq!(tel_json["loaded_overlays"].as_array().unwrap().len(), 2);
+
+        let rb_raw = http_post_raw_with_headers(
+            addr,
+            &format!("/v1/rsi/overlays/{ov_id}/rollback"),
+            "{}",
+            &auth_hdr,
+        )
+        .await;
+        let (rb_st, rb_body) = strip_http_headers_and_unchunk(&rb_raw);
+        assert_eq!(rb_st, 200, "{rb_body}");
+        assert_eq!(serde_json::from_str::<Value>(&rb_body).unwrap()["active_overlay_id"], 0);
+
+        let del_raw = http_method_raw_with_headers(
+            addr,
+            "DELETE",
+            &format!("/v1/rsi/overlays/{ov_id}"),
+            "",
+            &auth_hdr,
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&del_raw).0, 200);
+
+        let _ = std::fs::remove_file(&bundle_path);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn x_barbatos_overlay_header_propagates_to_engine_request_and_usage() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![atem_final_turn("shadow ok"), atem_final_turn("stream ok")],
+            tok,
+        ));
+        let bundle_path = make_test_barbrsi3_file("ab-shadow");
+        let loaded = engine.load_rsi_overlay(&bundle_path).unwrap();
+        assert_eq!(loaded.id, 1);
+
+        let gate = Arc::new(TirSecurityGate::from_token("overlay-secret-token"));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            gate,
+            GlimmerTirRuntime::disabled(),
+        );
+        let (addr, srv) = spawn_server(app);
+
+        let req_body = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        })
+        .to_string();
+
+        // 1. Unauthenticated X-Barbatos-Overlay rejected with 403 when gate is configured.
+        let unauth = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &req_body,
+            &[("X-Barbatos-Overlay", "ab-shadow")],
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&unauth).0, 403);
+
+        let headers = [
+            ("X-Basalt-Kernel-Token", "overlay-secret-token"),
+            ("X-Barbatos-Overlay", "ab-shadow"),
+        ];
+
+        // 2. Non-stream request propagates overlay_id + emits usage.barbatos_overlay_id.
+        let resp =
+            http_post_raw_with_headers(addr, "/v1/chat/completions", &req_body, &headers).await;
+        let (st, payload) = strip_http_headers_and_unchunk(&resp);
+        assert_eq!(st, 200, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["usage"]["barbatos_overlay_id"], 1);
+
+        // 3. Stream request propagates overlay_id + emits usage.barbatos_overlay_id in SSE.
+        let stream_body = json!({
+            "messages": [{ "role": "user", "content": "hi stream" }],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })
+        .to_string();
+        let s_resp =
+            http_post_raw_with_headers(addr, "/v1/chat/completions", &stream_body, &headers).await;
+        let (s_st, s_payload) = strip_http_headers_and_unchunk(&s_resp);
+        assert_eq!(s_st, 200);
+        let events = parse_sse_payloads(&s_payload);
+        let usage_ev = events
+            .iter()
+            .find(|e| e.get("usage").is_some_and(|u| !u.is_null()))
+            .expect("SSE usage event");
+        assert_eq!(usage_ev["usage"]["barbatos_overlay_id"], 1);
+
+        // 4. Unknown overlay tag returns 400.
+        let bad_resp = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &req_body,
+            &[
+                ("X-Basalt-Kernel-Token", "overlay-secret-token"),
+                ("X-Barbatos-Overlay", "does-not-exist"),
+            ],
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&bad_resp).0, 400);
+
+        let seen = engine.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].overlay_id, 1);
+        assert_eq!(seen[0].overlay_tag.as_deref(), Some("ab-shadow"));
+        assert_eq!(seen[1].overlay_id, 1);
+        assert_eq!(seen[1].overlay_tag.as_deref(), Some("ab-shadow"));
+
+        let _ = std::fs::remove_file(&bundle_path);
+        srv.abort();
+>>>>>>> Stashed changes
     }
 }

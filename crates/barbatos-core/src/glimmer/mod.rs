@@ -94,27 +94,29 @@ pub use scratch::{
     check_rc, download_i32_async, estimated_vram_bytes, fill_pinned_i32, meta_i32_bytes,
     nvfp4_scratch_for, parse_prefill_chunk, prefill_chunk_from_env, q8_1_bytes, read_pinned_i32,
     scratch_sizes, upload_f32_async, upload_i32_async, GlimmerSampleParamsGpu, GlimmerScratch,
-    GlimmerScratchSizes, GLIMMER_DEFAULT_PREFILL_CHUNK, GLIMMER_GRAPH_MAX_ROWS, GLIMMER_MAX_ROWS,
-    GLIMMER_MAX_SLOTS, GLIMMER_MAX_SLOTS_LIMIT, GLIMMER_PREFILL_CHUNK_ENV,
+    GlimmerScratchSizes, GLIMMER_DEFAULT_PREFILL_CHUNK, GLIMMER_GRAPH_MAX_ROWS, GLIMMER_MAX_LORA_RANK,
+    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_MAX_SLOTS_LIMIT, GLIMMER_PREFILL_CHUNK_ENV,
     GLIMMER_SAMPLE_CHUNK_ROWS, GLIMMER_SAMPLE_PARAMS_BYTES, GLIMMER_TAP_COUNT,
 };
 #[allow(unused_imports)]
 pub use forward::{
-    decode_batch_from_slices, forward_batch, forward_batch_with_graph_cache, graph_flags,
-    logits_row_offset, tap_index_for_layer, ForwardBatch, GlimmerSampleMode,
-    GLIMMER_TAP_LAYER_IDS,
+    decode_batch_from_slices, forward_batch, forward_batch_with_graph_cache,
+    forward_batch_with_graph_cache_overlay, forward_batch_with_graph_cache_vision_overlay,
+    forward_batch_with_vision_overlay, graph_flags, logits_row_offset, tap_index_for_layer,
+    ForwardBatch, GlimmerSampleMode, GLIMMER_TAP_LAYER_IDS,
 };
 #[allow(unused_imports)]
 pub use graphs::{
-    cuda_graphs_enabled_by_env, graph_key_for_batch, graphs_allowed, parse_cuda_graphs_env,
-    sample_params_bytes, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey,
-    GLIMMER_CUDA_GRAPHS_ENV, GLIMMER_GRAPH_MAX_CACHE_ENTRIES,
+    cuda_graphs_enabled_by_env, graph_key_for_batch, graph_key_for_batch_with_overlay,
+    graphs_allowed, parse_cuda_graphs_env, sample_params_bytes, GlimmerGraphCache,
+    GlimmerGraphFlags, GlimmerGraphKey, GLIMMER_CUDA_GRAPHS_ENV, GLIMMER_GRAPH_MAX_CACHE_ENTRIES,
 };
 #[allow(unused_imports)]
 pub use executor::{
-    common_prefix_len, commit_step, plan_step_batch, prefix_hash, stop_reason_for,
-    GlimmerBatchRow, GlimmerExecutor, GlimmerExecutorConfig, GlimmerPoolStats, GlimmerPrefixMatch,
-    GlimmerSamplingParams, GlimmerSlotOutput, GlimmerSlotPool, GlimmerSlotRuntime,
-    GlimmerSlotState, GlimmerStepBatch, GlimmerStepOutput, GlimmerStopConfig,
-    GlimmerStopReason, GLIMMER_DEFAULT_MAX_NEW_TOKENS, GLIMMER_MIN_PREFIX_REUSE,
+    common_prefix_len, commit_step, plan_prefix_admit_vision_df2_overlay, plan_step_batch,
+    prefix_hash, prefix_hash_with_overlay, stop_reason_for, GlimmerBatchRow, GlimmerExecutor,
+    GlimmerExecutorConfig, GlimmerPoolStats, GlimmerPrefixMatch, GlimmerSamplingParams,
+    GlimmerSlotOutput, GlimmerSlotPool, GlimmerSlotRequest, GlimmerSlotRuntime, GlimmerSlotState,
+    GlimmerStepBatch, GlimmerStepOutput, GlimmerStopConfig, GlimmerStopReason,
+    GLIMMER_DEFAULT_MAX_NEW_TOKENS, GLIMMER_MIN_PREFIX_REUSE,
 };
