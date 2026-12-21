@@ -43,8 +43,8 @@ typedef struct {
   const float *base[2];
   // BF16 [1664, H] kernel_projection.weight (row-major out x in)
   const uint16_t *projection[2];
-  // F32 [max_slots][ring_cap][1024] context KV rings (committed taps only)
-  float *keys, *values;
+  // BF16 [max_slots][ring_cap][1024] context KV rings (committed taps only)
+  uint16_t *keys, *values;
 } GdfLayer;
 
 typedef struct {
@@ -88,6 +88,15 @@ int barbatos_glimmer_df2_commit_slot(const GdfDescriptor *, int n,
                                      const float *taps, int token_stride,
                                      int tap_stride, int slot, int pos0,
                                      void *stream);
+
+// Multi-slot indexed strided commit: gathers non-contiguous tap rows
+// `src_rows[0..n]` from `taps` (element strides `token_stride` / `tap_stride`)
+// and commits them in one batched fc + 5-layer K/V pass into `pairs[r] =
+// {slot, pos}`.
+int barbatos_glimmer_df2_commit_indexed(const GdfDescriptor *, int n,
+                                        const float *taps, int token_stride,
+                                        int tap_stride, const int *src_rows,
+                                        const int *pairs, void *stream);
 
 // Run the 5-layer block diffusion forward for b=1..32 lanes and k=1..15 draft
 // tokens. `positions` are the anchor absolute positions (committed length).

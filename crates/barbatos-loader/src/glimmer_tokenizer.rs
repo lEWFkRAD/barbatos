@@ -1464,9 +1464,16 @@ impl GlimmerStreamParser {
         out
     }
 
-    fn parse_invokes(&self, body: &str) -> Vec<ParsedToolCall> {
+    fn parse_invokes_with_truncation(
+        &self,
+        body: &str,
+        tool_rcpt: &str,
+        allow_truncated: bool,
+    ) -> Vec<ParsedToolCall> {
         let mut calls = Vec::new();
+        let mut last_end = 0usize;
         for m in self.invoke_re.find_iter(body) {
+            last_end = m.end();
             let invoke = m.as_str();
             let Some(name_cap) = self.name_re.captures(invoke) else {
                 continue;
@@ -1502,6 +1509,29 @@ impl GlimmerStreamParser {
                 raw: invoke.to_string(),
             });
         }
+        if allow_truncated {
+            let tail = &body[last_end..];
+            let has_open_invoke = tail.contains(ATEM_INVOKE_OPEN);
+            let has_open_block = calls.is_empty() && tail.contains(ATEM_FUNCTION_CALLS_OPEN);
+            if has_open_invoke || has_open_block {
+                let name = self
+                    .name_re
+                    .captures(tail)
+                    .and_then(|c| c.get(1).map(|x| x.as_str().trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tool_rcpt.trim().to_string());
+                if !name.is_empty() {
+                    calls.push(ParsedToolCall {
+                        name,
+                        // Intentionally unclosed JSON so OpenAI tool harnesses
+                        // trigger their malformed/truncated-arguments recovery
+                        // instead of silently stopping after a commentary line.
+                        arguments_json: "{\"__barbatos_truncated_tool_call\":true".to_string(),
+                        raw: tail.trim().to_string(),
+                    });
+                }
+            }
+        }
         calls
     }
 
@@ -1533,9 +1563,15 @@ impl GlimmerStreamParser {
                 Some("self") => reasoning.push_str(&body),
                 Some("commentary") => commentary.push_str(&body),
                 None | Some("user") | Some("final") => content.push_str(&body),
-                Some(_tool) => {
-                    // Tool-call channel: only complete <atem:invoke> blocks count.
-                    calls.extend(self.parse_invokes(seg.body));
+                Some(tool) => {
+                    // Tool-call channel: emit only complete <atem:invoke> blocks while
+                    // streaming; on finish(), surface any truncated trailing invoke so
+                    // clients do not silently stop on a preceding commentary line.
+                    calls.extend(self.parse_invokes_with_truncation(
+                        seg.body,
+                        tool,
+                        allow_untrimmed_open,
+                    ));
                 }
             }
         }
@@ -2131,4 +2167,41 @@ mod tests {
         assert!(tok.encode_prompt_with_images(&one, &[]).is_err());
         assert!(tok.encode_prompt_with_images(plain, &[1]).is_err());
     }
+    #[test]
+    fn stream_parser_surfaces_truncated_atem_invoke_on_finish() {
+        let truncated = " to=self<|message|>Write HTML file.<|eom|><|start|>assistant to=commentary<|message|>Building the dashboard page now.<|eom|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">/tmp/dash.html</atem:parameter>\n<atem:parameter name=\"content\"><html><body><h1>Long HTML";
+        let mut p = GlimmerStreamParser::new();
+        let mid = p.feed(truncated);
+        assert!(
+            !mid.iter().any(|e| matches!(e, GlimmerParseEvent::ToolCall { .. })),
+            "truncated invoke must not emit mid-stream: {mid:?}"
+        );
+        let fin = p.finish();
+        let tc = fin.iter().find_map(|e| match e {
+            GlimmerParseEvent::ToolCall {
+                name,
+                arguments_json,
+                ..
+            } => Some((name.as_str(), arguments_json.as_str())),
+            _ => None,
+        });
+        let (name, args) = tc.expect("finish() must surface truncated tool call");
+        assert_eq!(name, "write_file");
+        assert!(
+            serde_json::from_str::<Value>(args).is_err(),
+            "truncated tool call arguments must be invalid JSON so clients retry: {args}"
+        );
+    }
+
+    #[test]
+    fn stream_parser_does_not_emit_truncated_call_after_complete_invoke() {
+        let complete = " to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">/tmp/a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let events = GlimmerStreamParser::parse_complete(complete);
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, GlimmerParseEvent::ToolCall { .. }))
+            .collect();
+        assert_eq!(calls.len(), 1, "expected exactly 1 complete call: {calls:?}");
+    }
+
 }

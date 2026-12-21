@@ -132,8 +132,7 @@ pub fn adaptive_draft_k(b: usize, rate: f64) -> usize {
         return 0;
     }
     let cap = match b {
-        1 => 15,
-        2..=4 => 10,
+        1..=4 => 15,
         5..=8 => 6,
         9..=16 => 4,
         _ => 3,
@@ -142,10 +141,12 @@ pub fn adaptive_draft_k(b: usize, rate: f64) -> usize {
         cap
     } else if rate >= 0.55 {
         cap - 1
-    } else if b == 1 {
-        // B=1 always runs a K in 12..=15 bucket (a 16-row block draft pass is
-        // latency-dominated by fixed LM-head/5-layer cost, so shorter K does
-        // not pay off); BARBATOS_GLIMMER_DFLASH2_K still caps it.
+    } else if b <= 4 {
+        // B=1..=4 verify rows (B*(K+1) <= 64) all pad into the exact same M=64
+        // Blackwell SM120 cuBLASLt tile (`lt_padded_rows`), and DFlash-2 always
+        // runs a 16*B block forward regardless of K. Keep K in 12..=15 so low
+        // batch sizes do not leave free verify lanes empty; BARBATOS_GLIMMER_DFLASH2_K
+        // still caps the effective K.
         cap.saturating_sub(3)
     } else {
         cap / 2
@@ -1122,8 +1123,8 @@ struct GdfLayer {
     kn: *const f32,
     base: [*const f32; 2],
     projection: [*const u16; 2],
-    keys: *mut f32,
-    values: *mut f32,
+    keys: *mut u16,
+    values: *mut u16,
 }
 
 #[repr(C)]
@@ -1168,6 +1169,16 @@ unsafe extern "C" {
         pos0: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn barbatos_glimmer_df2_commit_indexed(
+        d: *const c_void,
+        n: i32,
+        taps: *const f32,
+        token_stride: i32,
+        tap_stride: i32,
+        src_rows: *const i32,
+        pairs: *const i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn barbatos_glimmer_df2_clear_cells(
         d: *const c_void,
         slot: i32,
@@ -1199,10 +1210,14 @@ pub struct GlimmerDflash2Runtime {
     positions_dev: DeviceBuf,
     slot_ids_dev: DeviceBuf,
     ids_dev: DeviceBuf,
+    commit_rows_dev: DeviceBuf,
+    commit_pairs_dev: DeviceBuf,
     anchors_pinned: PinnedBuf,
     positions_pinned: PinnedBuf,
     slot_ids_pinned: PinnedBuf,
     ids_pinned: PinnedBuf,
+    commit_rows_pinned: PinnedBuf,
+    commit_pairs_pinned: PinnedBuf,
     descriptor: Box<GdfDescriptor>,
     max_slots: usize,
     max_batch: usize,
@@ -1266,7 +1281,7 @@ impl GlimmerDflash2Runtime {
             .and_then(|v| v.checked_mul(DF2_KV_DIM))
             .ok_or_else(|| anyhow!("glimmer dflash2 ring element overflow"))?;
         let ring_bytes = ring_elems
-            .checked_mul(4)
+            .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| anyhow!("glimmer dflash2 ring byte overflow"))?;
         let mut rings = Vec::with_capacity(DF2_N_LAYERS);
         for l in 0..DF2_N_LAYERS {
@@ -1282,17 +1297,24 @@ impl GlimmerDflash2Runtime {
             rings.push(Dflash2Rings { keys, values });
         }
 
+        let workspace_rows = max_batch * DF2_BLOCK_SIZE;
         let mut anchors_dev = DeviceBuf::alloc(max_batch * 4).context("allocating df2 anchors")?;
         let mut positions_dev =
             DeviceBuf::alloc(max_batch * 4).context("allocating df2 positions")?;
         let mut slot_ids_dev = DeviceBuf::alloc(max_batch * 4).context("allocating df2 slot_ids")?;
         let mut ids_dev = DeviceBuf::alloc(max_batch * DF2_MAX_DRAFT_K * 4)
             .context("allocating df2 ids")?;
+        let mut commit_rows_dev = DeviceBuf::alloc(workspace_rows * 4)
+            .context("allocating df2 commit_rows")?;
+        let mut commit_pairs_dev = DeviceBuf::alloc(workspace_rows * 2 * 4)
+            .context("allocating df2 commit_pairs")?;
         // Zero metadata buffers so a first launch before upload is deterministic.
         anchors_dev.zero_async(stream)?;
         positions_dev.zero_async(stream)?;
         slot_ids_dev.zero_async(stream)?;
         ids_dev.zero_async(stream)?;
+        commit_rows_dev.zero_async(stream)?;
+        commit_pairs_dev.zero_async(stream)?;
 
         let anchors_pinned = PinnedBuf::alloc(max_batch * 4)
             .context("allocating df2 pinned anchors")?;
@@ -1302,6 +1324,10 @@ impl GlimmerDflash2Runtime {
             .context("allocating df2 pinned slot_ids")?;
         let ids_pinned = PinnedBuf::alloc(max_batch * DF2_MAX_DRAFT_K * 4)
             .context("allocating df2 pinned ids")?;
+        let commit_rows_pinned = PinnedBuf::alloc(workspace_rows * 4)
+            .context("allocating df2 pinned commit_rows")?;
+        let commit_pairs_pinned = PinnedBuf::alloc(workspace_rows * 2 * 4)
+            .context("allocating df2 pinned commit_pairs")?;
 
         let mut layer_arr = Vec::with_capacity(DF2_N_LAYERS);
         for (l, lw) in weights.layers.iter().enumerate() {
@@ -1336,8 +1362,8 @@ impl GlimmerDflash2Runtime {
                     lw.attn_proj.as_ptr() as *const u16,
                     lw.mlp_proj.as_ptr() as *const u16,
                 ],
-                keys: rings[l].keys.as_ptr() as *mut f32,
-                values: rings[l].values.as_ptr() as *mut f32,
+                keys: rings[l].keys.as_ptr() as *mut u16,
+                values: rings[l].values.as_ptr() as *mut u16,
             });
         }
         let layers: [GdfLayer; DF2_N_LAYERS] = layer_arr
@@ -1408,14 +1434,18 @@ impl GlimmerDflash2Runtime {
             positions_dev,
             slot_ids_dev,
             ids_dev,
+            commit_rows_dev,
+            commit_pairs_dev,
             anchors_pinned,
             positions_pinned,
             slot_ids_pinned,
             ids_pinned,
+            commit_rows_pinned,
+            commit_pairs_pinned,
             descriptor,
             max_slots,
             max_batch,
-            workspace_rows: max_batch * DF2_BLOCK_SIZE,
+            workspace_rows,
             embedding_addr,
             head_addr,
             slot_committed: vec![0; max_slots],
@@ -1654,6 +1684,105 @@ impl GlimmerDflash2Runtime {
         Ok(())
     }
 
+    /// Commit multiple per-slot tap segments `(slot, pos_start, n_tokens, row0)`
+    /// from `GlimmerScratch::tap_out` (`[5][tap_stride_rows][DF2_HIDDEN]`) in
+    /// ONE batched DFlash-2 fc + 5-layer K/V pass.
+    ///
+    /// For a single segment (`B = 1`), delegates directly to
+    /// [`commit_taps_tap_major`] with zero metadata upload. For multi-slot
+    /// batches (`B >= 2`), gathers all valid rows across slots on GPU so the
+    /// drafter weights (~165 MB) are read once per step instead of `B` times.
+    pub fn commit_taps_tap_major_batch(
+        &mut self,
+        segments: &[(usize, usize, usize, usize)],
+        tap_out: &DeviceBuf,
+        tap_stride_rows: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        if segments.len() == 1 {
+            let (slot, pos_start, n_tokens, row0) = segments[0];
+            return self.commit_taps_tap_major(
+                slot,
+                pos_start,
+                n_tokens,
+                tap_out,
+                tap_stride_rows,
+                row0,
+                stream,
+            );
+        }
+        let need = DF2_N_LAYERS
+            .checked_mul(tap_stride_rows)
+            .and_then(|v| v.checked_mul(DF2_HIDDEN))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow!("glimmer dflash2 tap major batch size overflow"))?;
+        if tap_out.bytes() < need {
+            bail!(
+                "glimmer dflash2 commit_taps_tap_major_batch: tap buffer {} B < required {need} B",
+                tap_out.bytes()
+            );
+        }
+        let (src_rows, pairs) = pack_batched_commit_rows(
+            segments,
+            &self.slot_committed,
+            self.max_slots,
+            tap_stride_rows,
+        )?;
+        let total = src_rows.len();
+        let taps_ptr = tap_out.as_ptr() as *const f32;
+        let mut done = 0usize;
+        while done < total {
+            let chunk = (total - done).min(self.workspace_rows);
+            if done > 0 {
+                // Ensure the prior chunk's async H2D finished reading pinned memory.
+                stream.sync().context("syncing between df2 batched commit chunks")?;
+            }
+            let row_bytes = chunk * 4;
+            let pair_bytes = chunk * 2 * 4;
+            {
+                let dst = &mut self.commit_rows_pinned.as_mut_slice()[..row_bytes];
+                for (i, &r) in src_rows[done..done + chunk].iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+            }
+            {
+                let dst = &mut self.commit_pairs_pinned.as_mut_slice()[..pair_bytes];
+                for (i, &v) in pairs[done * 2..(done + chunk) * 2].iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.commit_rows_dev
+                .copy_from_host_async(&self.commit_rows_pinned.as_slice()[..row_bytes], stream)
+                .context("uploading df2 batched commit row indices")?;
+            self.commit_pairs_dev
+                .copy_from_host_async(&self.commit_pairs_pinned.as_slice()[..pair_bytes], stream)
+                .context("uploading df2 batched commit (slot, pos) pairs")?;
+            let rc = unsafe {
+                barbatos_glimmer_df2_commit_indexed(
+                    &*self.descriptor as *const GdfDescriptor as *const c_void,
+                    chunk as i32,
+                    taps_ptr,
+                    DF2_HIDDEN as i32,
+                    (tap_stride_rows * DF2_HIDDEN) as i32,
+                    self.commit_rows_dev.as_ptr() as *const i32,
+                    self.commit_pairs_dev.as_ptr() as *const i32,
+                    stream.raw(),
+                )
+            };
+            if rc != 0 {
+                bail!("glimmer dflash2 batched commit failed rc={rc}");
+            }
+            done += chunk;
+        }
+        for &(slot, pos_start, n_tokens, _) in segments {
+            self.slot_committed[slot] = pos_start + n_tokens;
+        }
+        Ok(())
+    }
+
     /// Propose `draft_k <= 15` tokens for each lane in `slots` (`B = 1..=32`).
     ///
     /// `anchor_tokens[b]` is the next token to draft from (embedded at
@@ -1844,22 +1973,39 @@ impl GlimmerDflash2Runtime {
         };
         let rows = b * DF2_BLOCK_SIZE;
         let out_rows = b * draft_k;
-        let mut buckets = vec![
-            (rows, DF2_Q_DIM, DF2_HIDDEN),
-            (rows, DF2_KV_DIM, DF2_HIDDEN),
-            (rows, DF2_HIDDEN, DF2_Q_DIM),
-            (rows, DF2_INTERMEDIATE, DF2_HIDDEN),
-            (rows, DF2_HIDDEN, DF2_INTERMEDIATE),
+        let buckets = [
+            (rows, DF2_Q_DIM, DF2_HIDDEN, false),
+            (rows, DF2_KV_DIM, DF2_HIDDEN, false),
+            (rows, DF2_HIDDEN, DF2_Q_DIM, true),
+            (rows, DF2_INTERMEDIATE, DF2_HIDDEN, true),
+            (rows, DF2_HIDDEN, DF2_INTERMEDIATE, true),
         ];
-        if out_rows >= DF2_CUBLASLT_MIN_ROWS {
-            buckets.push((out_rows, DF2_VOCAB, DF2_HIDDEN));
-        }
-        for (r, out_dim, in_dim) in buckets {
-            ctx.prewarm(r, out_dim, in_dim, false)
+        for (r, out_dim, in_dim, out_bf16) in buckets {
+            ctx.prewarm(r, out_dim, in_dim, out_bf16)
                 .with_context(|| {
-                    format!("prewarming glimmer dflash2 lt bucket ({r}, {out_dim}, {in_dim})")
+                    format!("prewarming glimmer dflash2 lt bucket ({r}, {out_dim}, {in_dim}, bf16={out_bf16})")
                 })?;
         }
+        if out_rows >= DF2_CUBLASLT_MIN_ROWS {
+            let head_rows = if b == 4 && out_rows >= 5 && out_rows < 64 {
+                64
+            } else {
+                out_rows
+            };
+            ctx.prewarm(head_rows, DF2_VOCAB, DF2_HIDDEN, true)
+                .with_context(|| {
+                    format!("prewarming glimmer dflash2 bf16 lm_head ({head_rows}, {DF2_VOCAB}, {DF2_HIDDEN})")
+                })?;
+        }
+        // Prewarm BF16 Tensor Core GEMMs for the 10 conv projections and selector.
+        ctx.prewarm_bf16(rows, DF2_CONV_PROJ_DIM, DF2_HIDDEN)
+            .with_context(|| {
+                format!("prewarming glimmer dflash2 bf16 conv proj ({rows}, {DF2_CONV_PROJ_DIM}, {DF2_HIDDEN})")
+            })?;
+        ctx.prewarm_bf16(out_rows, DF2_SELECTOR_RANK, DF2_HIDDEN)
+            .with_context(|| {
+                format!("prewarming glimmer dflash2 bf16 selector ({out_rows}, {DF2_SELECTOR_RANK}, {DF2_HIDDEN})")
+            })?;
         Ok(())
     }
 
@@ -1959,7 +2105,7 @@ impl GlimmerDflash2Runtime {
             self.slot_committed[dst_slot] = matched_len;
             return Ok(true);
         }
-        let per_slot_bytes = DF2_RING_CAP * DF2_KV_DIM * std::mem::size_of::<f32>();
+        let per_slot_bytes = DF2_RING_CAP * DF2_KV_DIM * std::mem::size_of::<u16>();
         let src_off = (src_slot as u64) * per_slot_bytes as u64;
         let dst_off = (dst_slot as u64) * per_slot_bytes as u64;
         for (l, ring) in self.rings.iter().enumerate() {
@@ -2022,6 +2168,71 @@ impl Drop for GlimmerDflash2Runtime {
     }
 }
 
+/// Validate and flatten multi-slot tap-commit segments
+/// `(slot, pos_start, n_tokens, row0)` into contiguous `(src_rows, pairs)`
+/// arrays for `barbatos_glimmer_df2_commit_indexed`.
+pub fn pack_batched_commit_rows(
+    segments: &[(usize, usize, usize, usize)],
+    slot_committed: &[usize],
+    max_slots: usize,
+    tap_stride_rows: usize,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    if tap_stride_rows == 0 {
+        bail!("glimmer dflash2 batched commit: tap_stride_rows must be >= 1");
+    }
+    let mut seen_slots: Vec<usize> = Vec::with_capacity(segments.len());
+    let mut total = 0usize;
+    for &(slot, pos_start, n_tokens, row0) in segments {
+        if slot >= max_slots || slot >= slot_committed.len() {
+            bail!(
+                "glimmer dflash2 batched commit: slot {slot} out of range (max_slots={max_slots})"
+            );
+        }
+        if seen_slots.contains(&slot) {
+            bail!("glimmer dflash2 batched commit: duplicate slot {slot}");
+        }
+        seen_slots.push(slot);
+        if n_tokens == 0 {
+            bail!("glimmer dflash2 batched commit: n_tokens must be >= 1 for slot {slot}");
+        }
+        if n_tokens > DF2_RING_CAP {
+            bail!(
+                "glimmer dflash2 batched commit: n_tokens {n_tokens} exceeds ring cap {DF2_RING_CAP}"
+            );
+        }
+        if pos_start != slot_committed[slot] {
+            bail!(
+                "glimmer dflash2 batched commit: slot {slot} pos_start {pos_start} != committed length {}",
+                slot_committed[slot]
+            );
+        }
+        if pos_start
+            .checked_add(n_tokens)
+            .map_or(true, |e| e > 1_000_000_000)
+        {
+            bail!("glimmer dflash2 batched commit: position overflow for slot {slot}");
+        }
+        if row0.checked_add(n_tokens).map_or(true, |e| e > tap_stride_rows) {
+            bail!(
+                "glimmer dflash2 batched commit: rows {row0}+{n_tokens} out of {tap_stride_rows}"
+            );
+        }
+        total = total
+            .checked_add(n_tokens)
+            .ok_or_else(|| anyhow!("glimmer dflash2 batched commit: total row overflow"))?;
+    }
+    let mut src_rows = Vec::with_capacity(total);
+    let mut pairs = Vec::with_capacity(total * 2);
+    for &(slot, pos_start, n_tokens, row0) in segments {
+        for j in 0..n_tokens {
+            src_rows.push((row0 + j) as i32);
+            pairs.push(slot as i32);
+            pairs.push((pos_start + j) as i32);
+        }
+    }
+    Ok((src_rows, pairs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2037,9 +2248,10 @@ mod tests {
         // Never zero even for degenerate inputs.
         assert_eq!(ring_slots_for(0, 0), 1);
         // 16 rings = 16 * 5 layers * 4096 * 1024 * 4 B * 2 = 2.5 GiB.
-        let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 4 * 2;
-        assert_eq!(ring_bytes_per_slot, 160 * 1024 * 1024);
-        assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 2560 * 1024 * 1024);
+        // BF16 context rings: 5 layers * 4096 cells * 1024 dims * 2 B * 2 (K,V) = 80 MiB/slot.
+        let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 2 * 2;
+        assert_eq!(ring_bytes_per_slot, 80 * 1024 * 1024);
+        assert_eq!(ring_slots_for(256, 16) * ring_bytes_per_slot, 1280 * 1024 * 1024);
     }
 
     #[test]
@@ -2095,6 +2307,43 @@ mod tests {
         assert_eq!(adaptive_draft_k(1, 0.5), 12);
         // BARBATOS_GLIMMER_DFLASH2_K caps it at <= 15; full range reachable.
         assert_eq!(adaptive_draft_k(1, 1.0).min(15), 15);
+    }
+
+    #[test]
+    fn draft_k_b2_to_b4_allows_12_to_15_within_m64_tile() {
+        for b in 2..=4 {
+            for rate in [0.25, 0.4, 0.5, 0.55, 0.8, 1.0] {
+                let k = adaptive_draft_k(b, rate);
+                assert!((12..=15).contains(&k), "b={b} rate={rate} -> k={k}");
+                assert!(b * (k + 1) <= 64, "b={b} k={k} exceeds M=64 tile");
+            }
+            assert_eq!(adaptive_draft_k(b, 0.9), 15);
+            assert_eq!(adaptive_draft_k(b, 0.6), 14);
+            assert_eq!(adaptive_draft_k(b, 0.4), 12);
+        }
+    }
+
+    #[test]
+    fn pack_batched_commit_rows_flattens_and_validates() {
+        let committed = [100usize, 250, 42, 900];
+        let segs = [
+            (0usize, 100usize, 3usize, 0usize),
+            (1, 250, 1, 13),
+            (2, 42, 4, 26),
+            (3, 900, 2, 39),
+        ];
+        let (rows, pairs) = pack_batched_commit_rows(&segs, &committed, 4, 64).unwrap();
+        assert_eq!(rows, vec![0, 1, 2, 13, 26, 27, 28, 29, 39, 40]);
+        assert_eq!(
+            pairs,
+            vec![
+                0, 100, 0, 101, 0, 102, 1, 250, 2, 42, 2, 43, 2, 44, 2, 45, 3, 900, 3, 901
+            ]
+        );
+        // Reject duplicate slot, misaligned pos_start, out-of-range rows.
+        assert!(pack_batched_commit_rows(&[(0, 100, 1, 0), (0, 101, 1, 1)], &committed, 4, 64).is_err());
+        assert!(pack_batched_commit_rows(&[(1, 249, 1, 0)], &committed, 4, 64).is_err());
+        assert!(pack_batched_commit_rows(&[(2, 42, 5, 60)], &committed, 4, 64).is_err());
     }
 
     #[test]

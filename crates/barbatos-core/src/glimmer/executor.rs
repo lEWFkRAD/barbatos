@@ -45,7 +45,7 @@ use barbatos_loader::BasaltContainer;
 
 use super::dflash2::{
     adaptive_draft_k, df2_ring_intact, ring_slots_for, verify_drafts_greedy,
-    GlimmerDflash2Runtime, DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH,
+    GlimmerDflash2Runtime, DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH, DF2_RING_SLOTS_LIMIT,
 };
 use super::forward::{
     forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision,
@@ -90,6 +90,10 @@ pub const GLIMMER_DFLASH2_ENV: &str = "BARBATOS_GLIMMER_DFLASH2";
 pub const GLIMMER_DFLASH2_K_ENV: &str = "BARBATOS_GLIMMER_DFLASH2_K";
 /// Env override for the maximum speculative decode batch (`1..=32`).
 pub const GLIMMER_DFLASH2_MAX_B_ENV: &str = "BARBATOS_GLIMMER_DFLASH2_MAX_B";
+/// Optional override for the number of DFlash-2 context rings to allocate
+/// (decoupled from the speculative verify batch cap `BARBATOS_GLIMMER_DFLASH2_MAX_B`).
+/// Allows keeping warm prefix-cached slots in-ring across multi-tenant sessions.
+pub const GLIMMER_DFLASH2_RING_SLOTS_ENV: &str = "BARBATOS_GLIMMER_DFLASH2_RING_SLOTS";
 /// Default maximum speculative draft length.
 pub const GLIMMER_DFLASH2_DEFAULT_K: usize = 8;
 /// Default maximum speculative batch size.
@@ -130,6 +134,58 @@ pub fn dflash2_max_b_from_env() -> usize {
         1,
         DF2_MAX_BATCH,
     )
+}
+
+/// Resolve the number of DFlash-2 context rings to allocate for `max_slots`
+/// and speculative batch cap `dflash2_max_b`, honoring an optional
+/// `BARBATOS_GLIMMER_DFLASH2_RING_SLOTS` override.
+pub fn resolve_dflash2_ring_slots(
+    max_slots: usize,
+    dflash2_max_b: usize,
+    override_slots: Option<usize>,
+) -> usize {
+    let default = ring_slots_for(max_slots, dflash2_max_b);
+    let Some(req) = override_slots else {
+        return default;
+    };
+    let hi = max_slots.min(DF2_RING_SLOTS_LIMIT).max(1);
+    let lo = default.min(hi);
+    req.clamp(lo, hi)
+}
+
+pub fn dflash2_ring_slots_from_env(max_slots: usize, dflash2_max_b: usize) -> usize {
+    let ov = std::env::var(GLIMMER_DFLASH2_RING_SLOTS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    resolve_dflash2_ring_slots(max_slots, dflash2_max_b, ov)
+}
+
+/// Compute a safe fallback `start_pos` for recovering a DFlash-2 context ring
+/// when reusing target KV from a donor whose drafter ring wrapped or was
+/// out-of-ring. Re-prefilling the final `df2_window` tokens populates the
+/// drafter SWA ring so the turn still speculates instead of poisoning the batch.
+pub fn df2_tail_recovery_start(
+    prompt_len: usize,
+    matched_len: usize,
+    donor_pos: usize,
+    df2_window: usize,
+    target_sliding_window: usize,
+    target_swa_cap: usize,
+) -> Option<usize> {
+    if prompt_len == 0 || df2_window == 0 {
+        return None;
+    }
+    let new_start = prompt_len.saturating_sub(df2_window).min(matched_len);
+    if new_start == 0 {
+        return Some(0);
+    }
+    if target_swa_cap > 0
+        && donor_pos.saturating_sub(target_swa_cap)
+            > new_start.saturating_sub(target_sliding_window)
+    {
+        return None;
+    }
+    Some(new_start)
 }
 
 /// Decide whether a normal forward batch should capture/commit DFlash-2 taps.
@@ -442,6 +498,8 @@ pub struct GlimmerSlotRuntime {
     pub vision_row_map: Vec<u32>,
     /// Token-repetition and cyclic loop detector (same bounds as Qwen4).
     pub loop_guard: RepetitionLoopGuard,
+    /// Monotonic recency counter for true-LRU recycling of `Finished` slots.
+    pub last_used_seq: u64,
 }
 
 fn new_glimmer_loop_guard() -> RepetitionLoopGuard {
@@ -470,6 +528,7 @@ impl GlimmerSlotRuntime {
             vision_embeddings: None,
             vision_row_map: Vec::new(),
             loop_guard: new_glimmer_loop_guard(),
+            last_used_seq: 0,
         }
     }
 
@@ -487,6 +546,7 @@ impl GlimmerSlotRuntime {
         self.vision_embeddings = None;
         self.vision_row_map.clear();
         self.loop_guard = new_glimmer_loop_guard();
+        self.last_used_seq = 0;
     }
 
     /// Vision embedding row index for prompt position `pos`, if any.
@@ -1125,6 +1185,7 @@ pub struct GlimmerSlotPool {
     pub slots: Vec<GlimmerSlotRuntime>,
     pub max_slots: usize,
     pub max_ctx: usize,
+    pub use_seq: u64,
 }
 
 impl GlimmerSlotPool {
@@ -1134,10 +1195,20 @@ impl GlimmerSlotPool {
             slots,
             max_slots,
             max_ctx,
+            use_seq: 0,
         }
     }
 
-    /// Lowest free slot id, preferring reuse of a `Finished` slot's KV.
+    /// Mark `slot` as most-recently-used for LRU recycling of `Finished` slots.
+    pub fn touch(&mut self, slot: usize) {
+        self.use_seq = self.use_seq.wrapping_add(1);
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.last_used_seq = self.use_seq;
+        }
+    }
+
+    /// Lowest `Free` slot id, or the least-recently-used `Finished` slot when
+    /// no free slots remain (tie-breaking by lowest slot id).
     pub fn free_slot(&self) -> Option<usize> {
         if let Some(s) = self
             .slots
@@ -1146,11 +1217,11 @@ impl GlimmerSlotPool {
         {
             return Some(s.slot_id);
         }
-        // Recycle a finished slot when the pool is full (its KV is already
-        // dead for every live request unless a prefix reuse copied it).
+        // Recycle the least-recently-used finished slot when the pool is full.
         self.slots
             .iter()
-            .find(|s| s.state == GlimmerSlotState::Finished)
+            .filter(|s| s.state == GlimmerSlotState::Finished)
+            .min_by_key(|s| (s.last_used_seq, s.slot_id))
             .map(|s| s.slot_id)
     }
 
@@ -1220,6 +1291,7 @@ impl GlimmerSlotPool {
         s.prefix_hash = prefix_hash(prompt);
         s.vision_embeddings = vision;
         s.vision_row_map = vision_row_map;
+        self.touch(slot);
         Ok(())
     }
 
@@ -1247,11 +1319,16 @@ impl GlimmerSlotPool {
 
     /// Mark a slot `Finished` without changing its generated tokens.
     pub fn finish(&mut self, slot: usize, reason: GlimmerStopReason) {
+        let mut finished_now = false;
         if let Some(s) = self.slots.get_mut(slot) {
             if s.is_active() {
                 s.state = GlimmerSlotState::Finished;
                 s.stop_reason = Some(reason);
+                finished_now = true;
             }
+        }
+        if finished_now {
+            self.touch(slot);
         }
     }
 
@@ -1606,7 +1683,8 @@ pub fn plan_prefix_admit_vision_df2(
             .or_else(|| {
                 pool.slots[..ring_slots]
                     .iter()
-                    .find(|s| s.state == GlimmerSlotState::Finished)
+                    .filter(|s| s.state == GlimmerSlotState::Finished)
+                    .min_by_key(|s| (s.last_used_seq, s.slot_id))
             })
             .map(|s| s.slot_id)
             .or_else(|| pool.free_slot())
@@ -1831,7 +1909,7 @@ impl GlimmerExecutor {
         }
         let dflash2 = match resolved_dflash2_path.as_ref() {
             Some(path) => {
-                let ring_slots = ring_slots_for(config.max_slots, dflash2_max_b);
+                let ring_slots = dflash2_ring_slots_from_env(config.max_slots, dflash2_max_b);
                 Some(
                     GlimmerDflash2Runtime::load(path, &weights, ring_slots, &stream)
                         .with_context(|| {
@@ -1962,21 +2040,18 @@ impl GlimmerExecutor {
             GLIMMER_MIN_PREFIX_REUSE,
         )?;
         let slot = decision.slot;
-        let start_pos = decision.start_pos;
+        let mut start_pos = decision.start_pos;
         let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
 
         // Reuse target KV: zero-copy when the donor IS the target slot
-        // (Finished self-reuse), otherwise D2D-copy the matched prefix. A
-        // loaded DFlash-2 drafter does NOT veto prefix reuse: its SWA ring is
-        // synced alongside (zero-copy for self-reuse) when intact, and the slot
-        // is simply kept out of speculation when the ring wrapped.
+        // (Finished self-reuse), otherwise D2D-copy the matched prefix. When a
+        // loaded DFlash-2 drafter cannot copy the donor ring directly (wrapped
+        // or out-of-ring donor), re-prefill at most the final SWA-2048 window
+        // whenever target KV SWA bounds allow so the turn stays speculatable
+        // instead of poisoning the whole batch down to plain decode.
         let mut df2_synced = self.dflash2.is_none();
         if let Some(m) = decision.donor {
-            if !decision.zero_copy() {
-                self.kv_pool
-                    .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
-                self.stream.sync()?;
-            }
+            let donor_pos = self.pool.slots[m.slot].pos.max(0) as usize;
             if let Some(df2) = self.dflash2.as_mut() {
                 if in_ring {
                     if m.slot < df2.ring_slots() {
@@ -1986,18 +2061,36 @@ impl GlimmerExecutor {
                             m.matched_len,
                             &self.stream,
                         )?;
-                        if !df2_synced {
-                            // Source ring wrapped past the SWA-2048 window:
-                            // keep instant target-KV prefix reuse, but reset the
-                            // drafter slot so tap commits stay skipped and this
-                            // slot never speculates on stale ring entries.
+                    }
+                    if !df2_synced {
+                        if let Some(rec_start) = df2_tail_recovery_start(
+                            prompt.len(),
+                            m.matched_len,
+                            donor_pos,
+                            df2.sliding_window(),
+                            self.weights.geometry.sliding_window,
+                            self.kv_pool.swa_cap,
+                        ) {
+                            start_pos = rec_start;
+                            df2.clear_slot_ring(slot, &self.stream)?;
+                            if start_pos > 0 {
+                                df2.advance_committed_only(slot, 0, start_pos)?;
+                            }
+                            df2_synced = true;
+                        } else {
+                            // Target SWA guard prevents backing up start_pos:
+                            // keep instant target-KV prefix reuse, reset the
+                            // drafter slot, and run this turn non-speculatively.
                             df2.reset_slot(slot)?;
+                            df2_synced = false;
                         }
-                    } else {
-                        df2.reset_slot(slot)?;
-                        df2_synced = false;
                     }
                 }
+            }
+            if !decision.zero_copy() && start_pos > 0 {
+                self.kv_pool
+                    .copy_prefix_from_slot(m.slot, slot, start_pos, &self.stream)?;
+                self.stream.sync()?;
             }
         } else if let Some(df2) = self.dflash2.as_mut() {
             if in_ring {
@@ -2410,6 +2503,11 @@ impl GlimmerExecutor {
             &self.stop,
             self.config.max_ctx,
         )?;
+        for o in &outputs {
+            if o.finished {
+                self.pool.touch(o.slot);
+            }
+        }
         self.steps += 1;
         Ok(GlimmerStepOutput {
             rows,
@@ -2839,14 +2937,17 @@ impl GlimmerExecutor {
             commits.push((slot, pos_i as usize, verdict.n_commit, base));
         }
 
-        // 6. Commit the valid tap rows `0..n_commit` for each slot so the
-        //    drafter's committed length equals the target slot's new `pos`.
+        // 6. Commit the valid tap rows `0..n_commit` across all slots in ONE
+        //    batched DFlash-2 fc + 5-layer K/V pass so the drafter weights are
+        //    read once per step instead of B times.
         let tap_stride = self.scratch.max_rows;
         if let Some(tap_out) = self.scratch.tap_out.as_ref() {
             let df2 = self
                 .dflash2
                 .as_mut()
                 .ok_or_else(|| anyhow!("glimmer dflash2 speculative: drafter not loaded"))?;
+            let mut batch_segments: Vec<(usize, usize, usize, usize)> =
+                Vec::with_capacity(commits.len());
             for (slot, pos_start, n_commit, row0) in commits {
                 if n_commit == 0 || slot >= df2.ring_slots() {
                     continue;
@@ -2865,15 +2966,21 @@ impl GlimmerExecutor {
                         continue;
                     }
                 }
-                df2.commit_taps_tap_major(
-                    slot,
-                    pos_start,
-                    n_commit,
+                batch_segments.push((slot, pos_start, n_commit, row0));
+            }
+            if !batch_segments.is_empty() {
+                df2.commit_taps_tap_major_batch(
+                    &batch_segments,
                     tap_out,
                     tap_stride,
-                    row0,
                     &self.stream,
                 )?;
+            }
+        }
+
+        for o in &outputs {
+            if o.finished {
+                self.pool.touch(o.slot);
             }
         }
 
@@ -3848,7 +3955,8 @@ mod tests {
         assert_eq!(p15.draft_k, 15);
         assert_eq!(p15.rows, 16);
 
-        // Batched adaptive K (B=16 cap 4; B=4 cap 10 with rate 0.5 -> 10/2=5).
+        // Batched adaptive K (B=16 cap 4; B=4 stays in 12..=15 to fill the free
+        // M=64 cuBLASLt verify tile, capped by max_k; B=8 halves 6 -> 3 at rate 0.5).
         let b16 = spec_slots(16, 10, 100);
         let c16 = vec![10usize; 16];
         let p = can_speculate_batch(true, &b16, &c16, 4096, 512, 16, 8, 0.9, 16).unwrap();
@@ -3857,7 +3965,14 @@ mod tests {
         let b4 = spec_slots(4, 10, 100);
         let c4 = vec![10usize; 4];
         let p = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 8, 0.5, 16).unwrap();
-        assert_eq!(p.draft_k, 5);
+        assert_eq!(p.draft_k, 8, "B=4 low-rate adaptive 12 capped by max_k 8");
+        let p15 = can_speculate_batch(true, &b4, &c4, 4096, 512, 16, 15, 0.5, 16).unwrap();
+        assert_eq!(p15.draft_k, 12);
+        assert_eq!(p15.rows, 4 * 13);
+        let b8 = spec_slots(8, 10, 100);
+        let c8 = vec![10usize; 8];
+        let p8 = can_speculate_batch(true, &b8, &c8, 4096, 512, 16, 12, 0.5, 16).unwrap();
+        assert_eq!(p8.draft_k, 3);
 
         // min_remaining_budget - 1 caps k.
         let tight = spec_slots(1, 10, 3);
@@ -4490,4 +4605,69 @@ mod tests {
         assert_eq!(d_vis.donor, None);
         assert_eq!(d_vis.start_pos, 0);
     }
+    #[test]
+    fn lru_eviction_preserves_hot_slot0_and_evicts_oldest_finished() {
+        let mut pool = GlimmerSlotPool::new(4, 1024);
+        let p0: Vec<i32> = (10..50).collect();
+        let p1: Vec<i32> = (100..140).collect();
+        let p2: Vec<i32> = (200..240).collect();
+        let p3: Vec<i32> = (300..340).collect();
+        for (i, pr) in [&p0, &p1, &p2, &p3].iter().enumerate() {
+            pool.admit_at(i, pr, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+            pool.finish(i, GlimmerStopReason::StopToken);
+        }
+        // Refresh slot 0 so slot 1 becomes the least-recently-used finished slot.
+        pool.touch(0);
+        assert_eq!(pool.free_slot(), Some(1));
+
+        // plan_prefix_admit_vision_df2 with 3 ring slots must also evict LRU (slot 1),
+        // never clobbering freshly touched slot 0.
+        let p_new: Vec<i32> = (900..940).collect();
+        let dec = plan_prefix_admit_vision_df2(
+            &pool,
+            &p_new,
+            None,
+            true,
+            Some(3),
+            None,
+            4096,
+            6144,
+            16,
+        )
+        .unwrap();
+        assert_eq!(dec.slot, 1);
+    }
+
+    #[test]
+    fn resolve_dflash2_ring_slots_respects_override_and_bounds() {
+        assert_eq!(resolve_dflash2_ring_slots(32, 8, None), 8);
+        assert_eq!(resolve_dflash2_ring_slots(32, 8, Some(20)), 20);
+        assert_eq!(resolve_dflash2_ring_slots(32, 8, Some(64)), 32);
+        assert_eq!(resolve_dflash2_ring_slots(32, 8, Some(2)), 8);
+    }
+
+    #[test]
+    fn df2_tail_recovery_start_bounds_and_swa_guard() {
+        // Out-of-ring donor with small slack: backing up to prompt_len - 2048 fits SWA cap.
+        assert_eq!(
+            df2_tail_recovery_start(50_000, 49_500, 49_600, 2048, 4096, 6144),
+            Some(47_952)
+        );
+        // New tail already >= 2048 tokens: zero extra prefill required.
+        assert_eq!(
+            df2_tail_recovery_start(50_000, 47_000, 47_500, 2048, 4096, 6144),
+            Some(47_000)
+        );
+        // Donor ran far past matched_len: backing up violates target SWA ring -> None.
+        assert_eq!(
+            df2_tail_recovery_start(50_000, 49_500, 50_500, 2048, 4096, 6144),
+            None
+        );
+        // Short prompt <= df2_window -> restart from 0 cleanly.
+        assert_eq!(
+            df2_tail_recovery_start(1000, 900, 1200, 2048, 4096, 6144),
+            Some(0)
+        );
+    }
+
 }
