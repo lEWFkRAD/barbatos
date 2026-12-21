@@ -946,9 +946,14 @@ def fetch_pack(
     if not subpath or ".." in pathlib.PurePosixPath(subpath).parts:
         return EXIT_VALIDATION, {"error": f"invalid pack subpath: {pack_file}"}
 
-    filename = out_name or pathlib.PurePosixPath(subpath).name
-    if not filename or "/" in filename or "\\" in filename:
-        return EXIT_VALIDATION, {"error": f"invalid output filename: {filename}"}
+    if out_name is not None:
+        if out_name in ("", ".", "..") or "/" in out_name or "\\" in out_name:
+            return EXIT_VALIDATION, {"error": f"invalid output filename: {out_name!r}"}
+        filename = out_name
+    else:
+        filename = pathlib.PurePosixPath(subpath).name
+        if filename in ("", ".", "..") or "/" in filename or "\\" in filename:
+            return EXIT_VALIDATION, {"error": f"invalid output filename: {filename!r}"}
 
     resolved_url = pack_url or (
         f"{hf_base_url.rstrip('/')}/{hf_repo.strip('/')}/resolve/main/"
@@ -1009,6 +1014,11 @@ def fetch_pack(
 
         last_actual = actual_sha
         if actual_sha == expected_sha:
+            if target_path.exists():
+                try:
+                    os.chmod(target_path, 0o644)
+                except OSError:
+                    pass
             os.replace(part_path, target_path)
             dir_fd = os.open(packs_dir, os.O_RDONLY)
             try:
