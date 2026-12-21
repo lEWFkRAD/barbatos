@@ -111,6 +111,9 @@ pub struct GlimmerGraphKey {
     /// (`0` = disabled/scalar fallback, `1` = pure decode, `K+1` = speculative
     /// verify where every slot has `K+1` consecutive positions).
     pub fa2_run_len: usize,
+    /// Dense LoRA overlay ID (`0` = base model; `!= 0` isolates graph keys and
+    /// forces eager bypass in `graph_key_for_batch_with_overlay`).
+    pub overlay_id: u64,
 }
 
 impl GlimmerGraphKey {
@@ -122,6 +125,7 @@ impl GlimmerGraphKey {
             flags,
             n_layers,
             fa2_run_len: 0,
+            overlay_id: 0,
         }
     }
 
@@ -139,6 +143,32 @@ impl GlimmerGraphKey {
             flags,
             n_layers,
             fa2_run_len,
+            overlay_id: 0,
+        }
+    }
+
+    #[inline]
+    pub fn with_overlay(mut self, overlay_id: u64) -> Self {
+        self.overlay_id = overlay_id;
+        self
+    }
+
+    #[inline]
+    pub fn with_fa2_run_len_and_overlay(
+        rows: usize,
+        n_sample: usize,
+        flags: GlimmerGraphFlags,
+        n_layers: usize,
+        fa2_run_len: usize,
+        overlay_id: u64,
+    ) -> Self {
+        Self {
+            rows,
+            n_sample,
+            flags,
+            n_layers,
+            fa2_run_len,
+            overlay_id,
         }
     }
 }
@@ -205,6 +235,21 @@ pub fn graph_key_for_batch(
     flags: GlimmerGraphFlags,
     n_layers: usize,
 ) -> Option<GlimmerGraphKey> {
+    graph_key_for_batch_with_overlay(batch, flags, n_layers, 0)
+}
+
+/// Overlay-aware variant of [`graph_key_for_batch`]: forces eager bypass
+/// (`None`) whenever `overlay_id != 0` so base CUDA graphs never replay on
+/// dense LoRA slots or vice versa.
+pub fn graph_key_for_batch_with_overlay(
+    batch: &ForwardBatch<'_>,
+    flags: GlimmerGraphFlags,
+    n_layers: usize,
+    overlay_id: u64,
+) -> Option<GlimmerGraphKey> {
+    if overlay_id != 0 {
+        return None;
+    }
     let rows = batch.tokens.len();
     if rows == 0 || rows > GLIMMER_GRAPH_MAX_ROWS {
         return None;
@@ -228,12 +273,13 @@ pub fn graph_key_for_batch(
     } else {
         0
     };
-    Some(GlimmerGraphKey::with_fa2_run_len(
+    Some(GlimmerGraphKey::with_fa2_run_len_and_overlay(
         rows,
         rows,
         flags,
         n_layers,
         fa2_run_len,
+        overlay_id,
     ))
 }
 
@@ -657,5 +703,26 @@ mod tests {
         cache.record_replays(5);
         assert_eq!(cache.captures, 1);
         assert_eq!(cache.replays, 5);
+    }
+
+    #[test]
+    fn graph_key_isolates_overlay_id_and_forces_eager_bypass_for_lora() {
+        let f = flags();
+        let k_base = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(0);
+        let k_ov1 = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(1);
+        let k_ov2 = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(2);
+        assert_ne!(k_base, k_ov1);
+        assert_ne!(k_ov1, k_ov2);
+
+        let toks = vec![1i32; 4];
+        let slots = vec![0i32, 1, 2, 3];
+        let pos = vec![10i32; 4];
+        let b = batch_of(&slots, &pos, &toks, None);
+        assert_eq!(
+            graph_key_for_batch_with_overlay(&b, f, 52, 0),
+            Some(k_base)
+        );
+        assert_eq!(graph_key_for_batch_with_overlay(&b, f, 52, 1), None);
+        assert_eq!(graph_key_for_batch_with_overlay(&b, f, 52, 42), None);
     }
 }

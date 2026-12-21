@@ -1170,9 +1170,26 @@ impl TirSessionFsm {
                     .or(self.config.cwd.as_deref());
                 if let Some(c) = effective_cwd {
                     if is_denied_sensitive_path(c) {
+                        let reason = if is_kernel_virtual_fs_path(c, None) {
+                            format!(
+                                "fs_inspect refused: sensitive cwd is denied. {SYS_PROC_NON_RETRY_HINT}"
+                            )
+                        } else {
+                            "fs_inspect refused: sensitive cwd is denied".to_string()
+                        };
                         return TirDispatchDecision::RefusedTier1 {
                             tool_name: call.name.clone(),
-                            reason: "fs_inspect refused: sensitive cwd is denied".to_string(),
+                            reason,
+                        };
+                    }
+                    if is_kernel_virtual_fs_path(c, None)
+                        && !path_within_allowed_roots(c, None, &self.effective_allowed_roots())
+                    {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: format!(
+                                "fs_inspect refused: kernel/device cwd '{c}' is outside workspace roots. {SYS_PROC_NON_RETRY_HINT}"
+                            ),
                         };
                     }
                 }
@@ -1183,9 +1200,30 @@ impl TirSessionFsm {
                     .and_then(Value::as_str)
                 {
                     if is_denied_sensitive_path_in_cwd(p, effective_cwd) {
+                        let reason = if is_kernel_virtual_fs_path(p, effective_cwd) {
+                            format!(
+                                "fs_inspect refused: sensitive path '{p}' is denied. {SYS_PROC_NON_RETRY_HINT}"
+                            )
+                        } else {
+                            format!("fs_inspect refused: sensitive path '{p}' is denied")
+                        };
                         return TirDispatchDecision::RefusedTier1 {
                             tool_name: call.name.clone(),
-                            reason: format!("fs_inspect refused: sensitive path '{p}' is denied"),
+                            reason,
+                        };
+                    }
+                    if is_kernel_virtual_fs_path(p, effective_cwd)
+                        && !path_within_allowed_roots(
+                            p,
+                            effective_cwd,
+                            &self.effective_allowed_roots(),
+                        )
+                    {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: format!(
+                                "fs_inspect refused: kernel/device path '{p}' is outside workspace roots. {SYS_PROC_NON_RETRY_HINT}"
+                            ),
                         };
                     }
                 }
@@ -1337,10 +1375,17 @@ impl TirSessionFsm {
                 .iter()
                 .map(|o| {
                     let err_preview: String = o.output.replace('\n', " ").chars().take(220).collect();
+                    let extra_hint = if o.tool_name == "fs_inspect"
+                        && (has_sys_or_proc_segment(&o.summary) || has_sys_or_proc_segment(&o.output))
+                    {
+                        format!(" {SYS_PROC_NON_RETRY_HINT}")
+                    } else {
+                        String::new()
+                    };
                     format_inkling2_tool_result(
                         &o.tool_name,
                         &format!(
-                            "[KV-ROLLBACK] Previous attempt ({}) failed: {}. Rewound {} failed tokens; try a different approach.",
+                            "[KV-ROLLBACK] Previous attempt ({}) failed: {}. Rewound {} failed tokens; try a different approach.{extra_hint}",
                             o.summary, err_preview, tokens_burned
                         ),
                     )
@@ -1484,6 +1529,35 @@ impl TirSessionFsm {
 
         KvAction::None
     }
+}
+
+const SYS_PROC_NON_RETRY_HINT: &str =
+    "Do not retry fs_inspect on /sys/ or /proc/ paths; use `terminal` (e.g., `cat`/`head`) or `sys_probe` instead.";
+
+fn has_sys_or_proc_segment(text: &str) -> bool {
+    let t = text.trim();
+    t == "/sys"
+        || t == "/proc"
+        || t.starts_with("/sys/")
+        || t.starts_with("/proc/")
+        || t.contains(" /sys/")
+        || t.contains(" /proc/")
+        || t.contains("(/sys/")
+        || t.contains("(/proc/")
+}
+
+fn is_kernel_virtual_fs_path(raw: &str, cwd: Option<&str>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "/sys"
+        || trimmed == "/proc"
+        || trimmed.starts_with("/sys/")
+        || trimmed.starts_with("/proc/")
+    {
+        return true;
+    }
+    let resolved = resolve_path_best_effort(Path::new(trimmed), cwd);
+    let s = resolved.to_string_lossy();
+    s == "/sys" || s == "/proc" || s.starts_with("/sys/") || s.starts_with("/proc/")
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -2990,5 +3064,64 @@ mod readonly_policy_tests {
             callee_fsm.decide(&d),
             TirDispatchDecision::RefusedTier1 { .. }
         ));
+    }
+
+    #[test]
+    fn fs_inspect_on_sys_or_proc_surfaces_non_retry_terminal_or_sys_probe_hint() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/jeffrey-watts".to_string());
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            cwd: Some(home.clone()),
+            allowed_roots: vec![PathBuf::from(&home)],
+            ..Default::default()
+        });
+
+        for path in [
+            "/sys/class/input/event6/device/inhibited",
+            "/proc/cpuinfo",
+            "/proc/self/environ",
+        ] {
+            let dec = fsm.decide(&ToolCall {
+                name: "fs_inspect".into(),
+                arguments: json!({"op": "read_lines", "path": path}),
+                raw_payload: String::new(),
+            });
+            match dec {
+                TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+                    assert_eq!(tool_name, "fs_inspect");
+                    assert!(
+                        reason.contains("Do not retry fs_inspect")
+                            && reason.contains("terminal")
+                            && reason.contains("sys_probe"),
+                        "expected non-retry hint for {path}, got: {reason}"
+                    );
+                }
+                other => panic!("expected RefusedTier1 for {path}, got {other:?}"),
+            }
+        }
+
+        // Rollback on an fs_inspect error referencing /sys/ also surfaces the non-retry hint.
+        let act = fsm.record_pass(
+            &[PassOutcome {
+                tool_name: "fs_inspect".into(),
+                summary: "fs_inspect(read_lines /sys/class/input/event6/device/inhibited)".into(),
+                output: "POLICY_DENIED: path outside allowed roots".into(),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: true,
+            }],
+            48,
+        );
+        match act {
+            KvAction::Rollback {
+                tombstone_block, ..
+            } => {
+                assert!(tombstone_block.contains("Do not retry fs_inspect"));
+                assert!(tombstone_block.contains("terminal"));
+                assert!(tombstone_block.contains("sys_probe"));
+            }
+            other => panic!("expected KvAction::Rollback, got {other:?}"),
+        }
     }
 }

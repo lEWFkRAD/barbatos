@@ -49,12 +49,16 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{
     check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard,
 };
+use barbatos_rsi::{DenseLoraTarget, DenseOverlayHandle, DenseOverlayTargetSlot};
 
-use super::graphs::{detect_uniform_fa2_run_len, graph_key_for_batch, GlimmerGraphCache, GlimmerGraphFlags, GlimmerGraphKey};
+use super::graphs::{
+    detect_uniform_fa2_run_len, graph_key_for_batch_with_overlay, GlimmerGraphCache,
+    GlimmerGraphFlags, GlimmerGraphKey,
+};
 use super::kv_pool::GlimmerKvPoolGpu;
 use super::scratch::{
     check_rc, gqa_splitk_scratch_bytes, lt_act_codes_bytes, lt_act_scales_bytes, GlimmerScratch,
-    GLIMMER_GQA_MAX_SPLITS, GLIMMER_SAMPLE_CHUNK_ROWS,
+    GLIMMER_GQA_MAX_SPLITS, GLIMMER_MAX_LORA_RANK, GLIMMER_SAMPLE_CHUNK_ROWS,
 };
 use super::weights::{
     GlimmerLayerWeights, GlimmerLtWeight, GlimmerWeights, GATE_UP_PART_GATE, GATE_UP_PART_UP,
@@ -425,6 +429,223 @@ fn gemm_nvfp4_q8_1(
 }
 
 // ---------------------------------------------------------------------------
+// Dense LoRA scratch + delta helpers (BARBRSI3)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn layer_has_active_lora(
+    overlay: Option<&DenseOverlayHandle>,
+    layer: usize,
+    targets: &[DenseLoraTarget],
+) -> bool {
+    let Some(ov) = overlay else {
+        return false;
+    };
+    targets.iter().any(|&t| {
+        ov.target_slot(layer, t)
+            .is_some_and(|s| s.scale != 0.0)
+    })
+}
+
+pub(crate) fn validate_lora_slot_against_dims(
+    slot: &DenseOverlayTargetSlot,
+    n_layers: usize,
+    n_embd: usize,
+    n_ff: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Result<()> {
+    if (slot.layer as usize) >= n_layers {
+        bail!(
+            "glimmer LoRA slot (L{}, {:?}) layer >= model n_layers {n_layers}",
+            slot.layer,
+            slot.target
+        );
+    }
+    let rank = slot.rank as usize;
+    if rank == 0 || rank > GLIMMER_MAX_LORA_RANK {
+        bail!("glimmer LoRA rank {rank} out of bounds 1..={GLIMMER_MAX_LORA_RANK}");
+    }
+    let (exp_in, exp_out) = slot.target.expected_dims(n_embd, n_ff, q_dim, kv_dim);
+    if slot.in_dim != exp_in || slot.out_dim != exp_out {
+        bail!(
+            "glimmer LoRA slot (L{}, {:?}) dims ({}, {}) != expected ({exp_in}, {exp_out})",
+            slot.layer,
+            slot.target,
+            slot.in_dim,
+            slot.out_dim
+        );
+    }
+    Ok(())
+}
+
+fn compute_lora_delta_into(
+    slot: &DenseOverlayTargetSlot,
+    x_f32: *const f32,
+    rows: usize,
+    scratch: &mut GlimmerScratch,
+    stream: &CudaStream,
+) -> Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    validate_lora_slot_against_dims(
+        slot,
+        scratch.n_layers,
+        scratch.n_embd,
+        scratch.n_ff,
+        scratch.q_dim,
+        scratch.kv_dim,
+    )?;
+    let rank = slot.rank as usize;
+    let rank_bytes = rows * rank * std::mem::size_of::<f32>();
+    if rank_bytes > scratch.lora_rank_tmp.bytes() {
+        bail!(
+            "glimmer lora_rank_tmp need {rank_bytes} B > {} B",
+            scratch.lora_rank_tmp.bytes()
+        );
+    }
+    let delta_bytes = rows * slot.out_dim * std::mem::size_of::<f32>();
+    if delta_bytes > scratch.lora_delta_tmp.bytes() {
+        bail!(
+            "glimmer lora_delta_tmp need {delta_bytes} B > {} B",
+            scratch.lora_delta_tmp.bytes()
+        );
+    }
+    let rank_mut = f32m(&mut scratch.lora_rank_tmp);
+    if slot.a_is_f32 {
+        check_rc("barbatos_f32_gemm_f32(lora_A)", unsafe {
+            ffi::barbatos_f32_gemm_f32(
+                slot.a_device_addr as *const f32,
+                x_f32,
+                rank_mut,
+                rows as i32,
+                rank as i32,
+                slot.in_dim as i32,
+                stream.raw(),
+            )
+        })?;
+    } else {
+        check_rc("barbatos_bf16_gemm_f32(lora_A)", unsafe {
+            ffi::barbatos_bf16_gemm_f32(
+                slot.a_device_addr as *const u16,
+                x_f32,
+                rank_mut,
+                rows as i32,
+                rank as i32,
+                slot.in_dim as i32,
+                stream.raw(),
+            )
+        })?;
+    }
+    let rank_in = f32p(&scratch.lora_rank_tmp);
+    let delta_mut = f32m(&mut scratch.lora_delta_tmp);
+    if slot.b_is_f32 {
+        check_rc("barbatos_f32_gemm_f32(lora_B)", unsafe {
+            ffi::barbatos_f32_gemm_f32(
+                slot.b_device_addr as *const f32,
+                rank_in,
+                delta_mut,
+                rows as i32,
+                slot.out_dim as i32,
+                rank as i32,
+                stream.raw(),
+            )
+        })?;
+    } else {
+        check_rc("barbatos_bf16_gemm_f32(lora_B)", unsafe {
+            ffi::barbatos_bf16_gemm_f32(
+                slot.b_device_addr as *const u16,
+                rank_in,
+                delta_mut,
+                rows as i32,
+                slot.out_dim as i32,
+                rank as i32,
+                stream.raw(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn add_lora_delta_to(
+    slot: &DenseOverlayTargetSlot,
+    x_f32: *const f32,
+    out_inout: *mut f32,
+    rows: usize,
+    scratch: &mut GlimmerScratch,
+    stream: &CudaStream,
+) -> Result<()> {
+    if rows == 0 || slot.scale == 0.0 {
+        return Ok(());
+    }
+    compute_lora_delta_into(slot, x_f32, rows, scratch, stream)?;
+    let n = (rows * slot.out_dim) as i32;
+    check_rc("barbatos_cuda_vec_add_f32(lora_delta)", unsafe {
+        ffi::barbatos_cuda_vec_add_f32(
+            out_inout,
+            f32p(&scratch.lora_delta_tmp),
+            out_inout,
+            n,
+            stream.raw(),
+        )
+    })
+}
+
+/// Add a strided sub-slice `[col_off .. col_off + slice_dim]` of each row from
+/// `src_f32 [rows, src_stride]` onto `dst_inout [rows, dst_stride]` at `dst_col_off`.
+#[allow(clippy::too_many_arguments)]
+fn add_strided_f32_rows(
+    src_f32: *const f32,
+    src_stride: usize,
+    src_col_off: usize,
+    dst_inout: *mut f32,
+    dst_stride: usize,
+    dst_col_off: usize,
+    slice_dim: usize,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if rows == 0 || slice_dim == 0 {
+        return Ok(());
+    }
+    if rows == 1
+        || (src_stride == slice_dim
+            && dst_stride == slice_dim
+            && src_col_off == 0
+            && dst_col_off == 0)
+    {
+        let sp = unsafe { src_f32.add(src_col_off) };
+        let dp = unsafe { dst_inout.add(dst_col_off) };
+        return check_rc("barbatos_cuda_vec_add_f32(strided_1row)", unsafe {
+            ffi::barbatos_cuda_vec_add_f32(dp, sp, dp, (rows * slice_dim) as i32, stream.raw())
+        });
+    }
+    for r in 0..rows {
+        let sp = unsafe { src_f32.add(r * src_stride + src_col_off) };
+        let dp = unsafe { dst_inout.add(r * dst_stride + dst_col_off) };
+        check_rc("barbatos_cuda_vec_add_f32(strided_row)", unsafe {
+            ffi::barbatos_cuda_vec_add_f32(dp, sp, dp, slice_dim as i32, stream.raw())
+        })?;
+    }
+    Ok(())
+}
+
+fn convert_bf16_to_f32(
+    in_bf16: *const u16,
+    out_f32: *mut f32,
+    elems: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if elems == 0 {
+        return Ok(());
+    }
+    check_rc("barbatos_glimmer_bf16_to_f32", unsafe {
+        ffi::barbatos_glimmer_bf16_to_f32(in_bf16, out_f32, elems as i64, stream.raw())
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Native Blackwell cublasLt NVFP4 W4A4 dispatch
 // ---------------------------------------------------------------------------
 
@@ -762,6 +983,7 @@ fn qkvg_projection(
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
 ) -> Result<()> {
     let n_embd = scratch.n_embd;
@@ -808,7 +1030,6 @@ fn qkvg_projection(
         gemm_nvfp4_q8_1(w_k, g_k, q8_in, o_k, rows, kv_dim, n_embd, scratch, stream)?;
         gemm_nvfp4_q8_1(w_v, g_v, q8_in, o_v, rows, kv_dim, n_embd, scratch, stream)?;
         gemm_nvfp4_q8_1(w_g, g_g, q8_in, o_g, rows, q_dim, n_embd, scratch, stream)?;
-        Ok(())
     } else {
         // Split weights: each part has its own scale (and its own internal
         // activation quantization).
@@ -835,8 +1056,82 @@ fn qkvg_projection(
         gemm_nvfp4(w_k, g_k, x_norm, o_k, rows, kv_dim, n_embd, scratch, stream)?;
         gemm_nvfp4(w_v, g_v, x_norm, o_v, rows, kv_dim, n_embd, scratch, stream)?;
         gemm_nvfp4(w_g, g_g, x_norm, o_g, rows, q_dim, n_embd, scratch, stream)?;
-        Ok(())
     }
+
+    if let Some(ov) = overlay {
+        let x_in = f32p(&scratch.x_norm);
+        if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::QkvgProj) {
+            if slot.scale != 0.0 {
+                compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                let qkvg_dim = q_dim + 2 * kv_dim + q_dim;
+                let d_ptr = f32p(&scratch.lora_delta_tmp);
+                add_strided_f32_rows(
+                    d_ptr,
+                    qkvg_dim,
+                    0,
+                    f32m(&mut scratch.q),
+                    q_dim,
+                    0,
+                    q_dim,
+                    rows,
+                    stream,
+                )?;
+                add_strided_f32_rows(
+                    d_ptr,
+                    qkvg_dim,
+                    q_dim,
+                    f32m(&mut scratch.k),
+                    kv_dim,
+                    0,
+                    kv_dim,
+                    rows,
+                    stream,
+                )?;
+                add_strided_f32_rows(
+                    d_ptr,
+                    qkvg_dim,
+                    q_dim + kv_dim,
+                    f32m(&mut scratch.v),
+                    kv_dim,
+                    0,
+                    kv_dim,
+                    rows,
+                    stream,
+                )?;
+                add_strided_f32_rows(
+                    d_ptr,
+                    qkvg_dim,
+                    q_dim + 2 * kv_dim,
+                    f32m(&mut scratch.attn_gate),
+                    q_dim,
+                    0,
+                    q_dim,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+        if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::QProj) {
+            add_lora_delta_to(slot, x_in, f32m(&mut scratch.q), rows, scratch, stream)?;
+        }
+        if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::KProj) {
+            add_lora_delta_to(slot, x_in, f32m(&mut scratch.k), rows, scratch, stream)?;
+        }
+        if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::VProj) {
+            add_lora_delta_to(slot, x_in, f32m(&mut scratch.v), rows, scratch, stream)?;
+        }
+        if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::AttnGateProj) {
+            add_lora_delta_to(
+                slot,
+                x_in,
+                f32m(&mut scratch.attn_gate),
+                rows,
+                scratch,
+                stream,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// True when native Blackwell Tensor Core FlashAttention-2 prefill is enabled
@@ -1310,8 +1605,9 @@ fn post_norm_add_bf16(
 }
 
 /// Native cublasLt attention sublayer:
-/// fused QKVG GEMM (BF16) -> split_qkvg (QK-norm + RoPE + KV write) ->
-/// gated GQA -> O_proj GEMM (BF16) -> BF16 post-ablate/post-norm/add.
+/// fused QKVG GEMM (BF16) -> optional LoRA delta -> split_qkvg (QK-norm + RoPE + KV write) ->
+/// gated GQA -> O_proj GEMM (BF16) -> optional LoRA delta -> post-ablate/post-norm/add.
+/// Returns `true` when `lt_act` already holds the quantized input for the FFN sublayer.
 #[allow(clippy::too_many_arguments)]
 fn attn_sublayer_lt(
     weights: &GlimmerWeights,
@@ -1323,8 +1619,9 @@ fn attn_sublayer_lt(
     fuse_next_ffn_quant: bool,
     fa2_runs: Option<&[AttnBatchRun]>,
     fa2_verify_run_len: Option<usize>,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
-) -> Result<()> {
+) -> Result<bool> {
     let geom = &weights.geometry;
     let layer = lw.layer;
     let (Some(lt_qkvg), Some(lt_o)) = (lw.lt_qkvg.as_ref(), lw.lt_o.as_ref()) else {
@@ -1367,33 +1664,152 @@ fn attn_sublayer_lt(
         stream,
     )?;
 
-    // 3. Split + QK-norm + RoPE + KV write from the BF16 QKVG buffer.
-    let qkvg_in = scratch.lt_qkvg_bf16.as_ptr() as *const u16;
-    check_rc(
-        "barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16",
-        unsafe {
-            ffi::barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
-                qkvg_in,
-                f32m(&mut scratch.q),
-                f32m(&mut scratch.attn_gate),
-                i32p(&scratch.slot_ids_dev),
-                i32p(&scratch.positions_dev),
-                k_ptrs,
-                v_ptrs,
-                rows as i32,
-                geom.n_head as i32,
-                geom.n_head_kv as i32,
-                geom.head_dim as i32,
-                geom.rms_norm_eps,
-                geom.qk_scale_factor,
-                lw.rope_theta,
-                is_swa,
-                kv_cap,
-                kv_nvfp4,
-                stream.raw(),
-            )
-        },
-    )?;
+    // 3. Split + QK-norm + RoPE + KV write (with optional FP32 LoRA delta on QKVG).
+    let has_qkvg_lora = layer_has_active_lora(
+        overlay,
+        layer,
+        &[
+            DenseLoraTarget::QkvgProj,
+            DenseLoraTarget::QProj,
+            DenseLoraTarget::KProj,
+            DenseLoraTarget::VProj,
+            DenseLoraTarget::AttnGateProj,
+        ],
+    );
+    if has_qkvg_lora {
+        let ov = overlay.expect("checked active");
+        let qkvg_dim = geom.qkvg_dim();
+        scratch.ensure_ffn_split_fallback()?;
+        let qkvg_f32 = scratch.ffn_split_fallback.as_mut().unwrap().as_mut_ptr() as *mut f32;
+        convert_bf16_to_f32(
+            scratch.lt_qkvg_bf16.as_ptr() as *const u16,
+            qkvg_f32,
+            rows * qkvg_dim,
+            stream,
+        )?;
+        let x_in = f32p(&scratch.x_norm);
+        if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::QkvgProj) {
+            add_lora_delta_to(slot, x_in, qkvg_f32, rows, scratch, stream)?;
+        }
+        let q_dim = geom.q_dim();
+        let kv_dim = geom.kv_dim();
+        if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::QProj) {
+            if slot.scale != 0.0 {
+                compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                add_strided_f32_rows(
+                    f32p(&scratch.lora_delta_tmp),
+                    q_dim,
+                    0,
+                    qkvg_f32,
+                    qkvg_dim,
+                    0,
+                    q_dim,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+        if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::KProj) {
+            if slot.scale != 0.0 {
+                compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                add_strided_f32_rows(
+                    f32p(&scratch.lora_delta_tmp),
+                    kv_dim,
+                    0,
+                    qkvg_f32,
+                    qkvg_dim,
+                    q_dim,
+                    kv_dim,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+        if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::VProj) {
+            if slot.scale != 0.0 {
+                compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                add_strided_f32_rows(
+                    f32p(&scratch.lora_delta_tmp),
+                    kv_dim,
+                    0,
+                    qkvg_f32,
+                    qkvg_dim,
+                    q_dim + kv_dim,
+                    kv_dim,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+        if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::AttnGateProj) {
+            if slot.scale != 0.0 {
+                compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                add_strided_f32_rows(
+                    f32p(&scratch.lora_delta_tmp),
+                    q_dim,
+                    0,
+                    qkvg_f32,
+                    qkvg_dim,
+                    q_dim + 2 * kv_dim,
+                    q_dim,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+        check_rc(
+            "barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32",
+            unsafe {
+                ffi::barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32(
+                    qkvg_f32 as *const f32,
+                    f32m(&mut scratch.q),
+                    f32m(&mut scratch.attn_gate),
+                    i32p(&scratch.slot_ids_dev),
+                    i32p(&scratch.positions_dev),
+                    k_ptrs,
+                    v_ptrs,
+                    rows as i32,
+                    geom.n_head as i32,
+                    geom.n_head_kv as i32,
+                    geom.head_dim as i32,
+                    geom.rms_norm_eps,
+                    geom.qk_scale_factor,
+                    lw.rope_theta,
+                    is_swa,
+                    kv_cap,
+                    kv_nvfp4,
+                    stream.raw(),
+                )
+            },
+        )?;
+    } else {
+        let qkvg_in = scratch.lt_qkvg_bf16.as_ptr() as *const u16;
+        check_rc(
+            "barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16",
+            unsafe {
+                ffi::barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
+                    qkvg_in,
+                    f32m(&mut scratch.q),
+                    f32m(&mut scratch.attn_gate),
+                    i32p(&scratch.slot_ids_dev),
+                    i32p(&scratch.positions_dev),
+                    k_ptrs,
+                    v_ptrs,
+                    rows as i32,
+                    geom.n_head as i32,
+                    geom.n_head_kv as i32,
+                    geom.head_dim as i32,
+                    geom.rms_norm_eps,
+                    geom.qk_scale_factor,
+                    lw.rope_theta,
+                    is_swa,
+                    kv_cap,
+                    kv_nvfp4,
+                    stream.raw(),
+                )
+            },
+        )?;
+    }
 
     // 4. Gated GQA (Tensor Core FA2 prefill or device-indirect FA2 verify, Split-K fallback).
     gqa_attention(
@@ -1422,9 +1838,7 @@ fn attn_sublayer_lt(
         stream,
     )?;
 
-    // 6. Fused post-ablate + post-norm + residual add from BF16
-    //    (and when the FFN runs on cublasLt, immediately pre-quantize ffn_norm in SMEM!).
-    let sub = scratch.lt_o_bf16.as_ptr();
+    // 6. Optional O_proj LoRA + fused post-ablate + post-norm + residual add.
     let norm_w = f32p(&lw.post_attn_norm);
     let rank = lw.attn_ablation_rank();
     let (av, as_) = match (&lw.ablate_attn, rank) {
@@ -1434,8 +1848,43 @@ fn attn_sublayer_lt(
         ),
         _ => (None, None),
     };
+    let has_o_lora = layer_has_active_lora(overlay, layer, &[DenseLoraTarget::OProj]);
+    if has_o_lora {
+        let ov = overlay.expect("checked active");
+        let slot = ov.target_slot(layer, DenseLoraTarget::OProj).expect("checked active");
+        convert_bf16_to_f32(
+            scratch.lt_o_bf16.as_ptr() as *const u16,
+            f32m(&mut scratch.o_out),
+            rows * geom.n_embd,
+            stream,
+        )?;
+        add_lora_delta_to(
+            slot,
+            f32p(&scratch.attn_out),
+            f32m(&mut scratch.o_out),
+            rows,
+            scratch,
+            stream,
+        )?;
+        post_norm_add(
+            f32p(&scratch.o_out),
+            norm_w,
+            av,
+            as_,
+            rank,
+            scratch,
+            rows,
+            geom.post_norm_eps,
+            stream,
+        )?;
+        return Ok(false);
+    }
+
+    let sub = scratch.lt_o_bf16.as_ptr();
     if fuse_next_ffn_quant {
-        let gate_static = if weights.static_mlp_scale {
+        // When an overlay is active, pass 0.0 static scale so `scratch.x_norm` is
+        // populated in FP32 for any FFN LoRA projections in this layer.
+        let gate_static = if weights.static_mlp_scale && overlay.is_none() {
             lw.ffn_gate_input_scale
         } else {
             0.0
@@ -1454,7 +1903,8 @@ fn attn_sublayer_lt(
             rows,
             geom.n_embd,
             stream,
-        )
+        )?;
+        Ok(true)
     } else {
         post_norm_add_bf16(
             sub as *const u16,
@@ -1466,16 +1916,18 @@ fn attn_sublayer_lt(
             rows,
             geom.post_norm_eps,
             stream,
-        )
+        )?;
+        Ok(false)
     }
 }
 
-/// Post-attention sublayer: `o_proj` then fused post-norm + residual add.
+/// Post-attention sublayer: `o_proj` (with optional LoRA delta) then fused post-norm + residual add.
 fn attn_sublayer(
     weights: &GlimmerWeights,
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1484,6 +1936,16 @@ fn attn_sublayer(
     let in_o = f32p(&scratch.attn_out);
     let out_o = f32m(&mut scratch.o_out);
     gemm_nvfp4(w_o, gs_o, in_o, out_o, rows, geom.n_embd, geom.q_dim(), scratch, stream)?;
+    if let Some(slot) = overlay.and_then(|ov| ov.target_slot(lw.layer, DenseLoraTarget::OProj)) {
+        add_lora_delta_to(
+            slot,
+            f32p(&scratch.attn_out),
+            f32m(&mut scratch.o_out),
+            rows,
+            scratch,
+            stream,
+        )?;
+    }
 
     let sub = f32p(&scratch.o_out);
     let norm_w = f32p(&lw.post_attn_norm);
@@ -1508,12 +1970,14 @@ fn attn_sublayer(
     )
 }
 
-/// FFN sublayer: `ffn_norm` -> gate/up + SwiGLU -> `ffn_down` -> post-norm add.
+/// FFN sublayer: `ffn_norm` -> gate/up (+ pre-activation LoRA, bypassing fused
+/// `gate_up_swiglu` whenever `overlay` is active) -> SwiGLU -> `ffn_down` (+ LoRA) -> post-norm add.
 fn ffn_sublayer(
     weights: &GlimmerWeights,
     lw: &GlimmerLayerWeights,
     scratch: &mut GlimmerScratch,
     rows: usize,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
@@ -1535,7 +1999,8 @@ fn ffn_sublayer(
         },
     )?;
 
-    if lw.gate_up.fused {
+    let bypass_fused_swiglu = overlay.is_some_and(|ov| ov.id() != 0);
+    if lw.gate_up.fused && !bypass_fused_swiglu {
         // ONE launch: quantize x -> gate & up -> SwiGLU into `ffn_act`.
         let need = unsafe {
             ffi::barbatos_glimmer_nvfp4_fused_gate_up_swiglu_scratch_bytes(
@@ -1578,8 +2043,9 @@ fn ffn_sublayer(
             },
         )?;
     } else {
-        // Split fallback: two GEMMs into the `[2][max_rows][n_ff]` workspace,
-        // then one elementwise SwiGLU into `ffn_act`.
+        // Split fallback (also forced whenever `overlay_id != 0` so gate/up LoRA
+        // deltas apply pre-activation): two GEMMs into `[2][max_rows][n_ff]`,
+        // optional pre-activation LoRA deltas, then elementwise SwiGLU into `ffn_act`.
         scratch.ensure_ffn_split_fallback()?;
         let half_elems = scratch.max_rows * n_ff;
         let (gate_ptr, up_ptr) = {
@@ -1596,6 +2062,43 @@ fn ffn_sublayer(
         );
         gemm_nvfp4(w_gate, gs_gate, x_norm, gate_ptr, rows, n_ff, n_embd, scratch, stream)?;
         gemm_nvfp4(w_up, gs_up, x_norm, up_ptr, rows, n_ff, n_embd, scratch, stream)?;
+        if let Some(ov) = overlay {
+            let x_in = f32p(&scratch.x_norm);
+            if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::GateUpProj) {
+                if slot.scale != 0.0 {
+                    compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                    let d_ptr = f32p(&scratch.lora_delta_tmp);
+                    add_strided_f32_rows(
+                        d_ptr,
+                        2 * n_ff,
+                        0,
+                        gate_ptr,
+                        n_ff,
+                        0,
+                        n_ff,
+                        rows,
+                        stream,
+                    )?;
+                    add_strided_f32_rows(
+                        d_ptr,
+                        2 * n_ff,
+                        n_ff,
+                        up_ptr,
+                        n_ff,
+                        0,
+                        n_ff,
+                        rows,
+                        stream,
+                    )?;
+                }
+            }
+            if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::FfnGateProj) {
+                add_lora_delta_to(slot, x_in, gate_ptr, rows, scratch, stream)?;
+            }
+            if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::FfnUpProj) {
+                add_lora_delta_to(slot, x_in, up_ptr, rows, scratch, stream)?;
+            }
+        }
         let n = rows * n_ff;
         let out = f32m(&mut scratch.ffn_act);
         check_rc(
@@ -1617,6 +2120,16 @@ fn ffn_sublayer(
     let w_down = cvoidp(&lw.down);
     let gs_down = lw.down_gscale;
     gemm_nvfp4(w_down, gs_down, down_in, down_out, rows, n_embd, n_ff, scratch, stream)?;
+    if let Some(slot) = overlay.and_then(|ov| ov.target_slot(lw.layer, DenseLoraTarget::FfnDown)) {
+        add_lora_delta_to(
+            slot,
+            f32p(&scratch.ffn_act),
+            f32m(&mut scratch.ffn_out),
+            rows,
+            scratch,
+            stream,
+        )?;
+    }
 
     let (av, as_) = match (&lw.ablate_mlp, lw.mlp_ablation_rank()) {
         (Some(ab), r) if r > 0 => (
@@ -1642,8 +2155,9 @@ fn ffn_sublayer(
 }
 
 /// Native cublasLt FFN sublayer:
-/// `ffn_norm` -> quant -> ONE fused GateUp GEMM (BF16) -> fused SwiGLU +
-/// NVFP4 quantize -> ONE Down GEMM (BF16) -> BF16 post-ablate/post-norm/add.
+/// `ffn_norm` -> quant -> ONE fused GateUp GEMM (BF16) -> optional pre-activation LoRA ->
+/// fused SwiGLU + NVFP4 quantize -> ONE Down GEMM (BF16) -> optional LoRA -> post-ablate/norm/add.
+#[allow(clippy::too_many_arguments)]
 fn ffn_sublayer_lt(
     weights: &GlimmerWeights,
     lw: &GlimmerLayerWeights,
@@ -1651,8 +2165,9 @@ fn ffn_sublayer_lt(
     rows: usize,
     prequantized_input: bool,
     next_layer_attn_norm: Option<*const f32>,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
-) -> Result<()> {
+) -> Result<bool> {
     let geom = &weights.geometry;
     let n_embd = geom.n_embd;
     let n_ff = geom.n_ff;
@@ -1663,7 +2178,7 @@ fn ffn_sublayer_lt(
 
     // 1. Fused ffn_norm + NVFP4 quantize (skipped if attn post-add already populated it).
     if !prequantized_input {
-        let gate_static = if weights.static_mlp_scale {
+        let gate_static = if weights.static_mlp_scale && overlay.is_none() {
             lw.ffn_gate_input_scale
         } else {
             0.0
@@ -1693,14 +2208,149 @@ fn ffn_sublayer_lt(
         stream,
     )?;
 
-    // 3. Fused SwiGLU + direct NVFP4 quantize (1-pass when static_mlp_scale enabled).
-    let down_static = if weights.static_mlp_scale {
-        lw.ffn_down_input_scale
+    // 3. Optional pre-activation GateUp LoRA + SwiGLU + direct NVFP4 quantize.
+    let has_gu_lora = layer_has_active_lora(
+        overlay,
+        layer,
+        &[
+            DenseLoraTarget::GateUpProj,
+            DenseLoraTarget::FfnGateProj,
+            DenseLoraTarget::FfnUpProj,
+        ],
+    );
+    let has_down_lora = layer_has_active_lora(overlay, layer, &[DenseLoraTarget::FfnDown]);
+    if has_gu_lora || has_down_lora {
+        let gu_dim = geom.gate_up_dim();
+        scratch.ensure_ffn_split_fallback()?;
+        let gu_f32 = scratch.ffn_split_fallback.as_mut().unwrap().as_mut_ptr() as *mut f32;
+        convert_bf16_to_f32(
+            scratch.lt_gate_up_bf16.as_ptr() as *const u16,
+            gu_f32,
+            rows * gu_dim,
+            stream,
+        )?;
+        if has_gu_lora {
+            let ov = overlay.expect("checked active");
+            let x_in = f32p(&scratch.x_norm);
+            if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::GateUpProj) {
+                add_lora_delta_to(slot, x_in, gu_f32, rows, scratch, stream)?;
+            }
+            if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::FfnGateProj) {
+                if slot.scale != 0.0 {
+                    compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                    add_strided_f32_rows(
+                        f32p(&scratch.lora_delta_tmp),
+                        n_ff,
+                        0,
+                        gu_f32,
+                        gu_dim,
+                        0,
+                        n_ff,
+                        rows,
+                        stream,
+                    )?;
+                }
+            }
+            if let Some(slot) = ov.target_slot(layer, DenseLoraTarget::FfnUpProj) {
+                if slot.scale != 0.0 {
+                    compute_lora_delta_into(slot, x_in, rows, scratch, stream)?;
+                    add_strided_f32_rows(
+                        f32p(&scratch.lora_delta_tmp),
+                        n_ff,
+                        0,
+                        gu_f32,
+                        gu_dim,
+                        n_ff,
+                        n_ff,
+                        rows,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        // Quantize FP32 GateUp -> SwiGLU NVFP4 activations for `lt_down`.
+        let codes_need = lt_act_codes_bytes(rows, n_ff);
+        let scales_need = lt_act_scales_bytes(rows, n_ff);
+        if codes_need > scratch.lt_act_codes.bytes() as u64
+            || scales_need > scratch.lt_act_scales.bytes() as u64
+        {
+            bail!(
+                "glimmer cublasLt swiglu_quant_f32 scratch too small for rows={rows}, n_ff={n_ff}"
+            );
+        }
+        check_rc(
+            "barbatos_glimmer_lt_swiglu_quant_f32",
+            unsafe {
+                ffi::barbatos_glimmer_lt_swiglu_quant_f32(
+                    gu_f32 as *const f32,
+                    scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                    scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                    scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                    rows as i32,
+                    n_ff as i32,
+                    stream.raw(),
+                )
+            },
+        )?;
+        // If `ffn_down` has an active LoRA, also populate FP32 `scratch.ffn_act`.
+        if has_down_lora {
+            if rows == 1 {
+                let gate_p = gu_f32 as *const f32;
+                let up_p = unsafe { gate_p.add(n_ff) };
+                check_rc("barbatos_qwen4_nvfp4_dense_swiglu_f32(lt_1row)", unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                        gate_p,
+                        up_p,
+                        f32m(&mut scratch.ffn_act),
+                        n_ff as i32,
+                        stream.raw(),
+                    )
+                })?;
+            } else {
+                let row_bytes = n_ff * std::mem::size_of::<f32>();
+                let gate_dst = scratch.ffn_act.as_mut_ptr() as *mut u8;
+                let up_dst = scratch.lora_delta_tmp.as_mut_ptr() as *mut u8;
+                let gu_src = gu_f32 as *const u8;
+                for r in 0..rows {
+                    let src_base = r * gu_dim * std::mem::size_of::<f32>();
+                    let dst_off = r * row_bytes;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            gate_dst.add(dst_off) as *mut c_void,
+                            gu_src.add(src_base) as *const c_void,
+                            row_bytes,
+                            stream.raw(),
+                        )
+                    })?;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            up_dst.add(dst_off) as *mut c_void,
+                            gu_src.add(src_base + row_bytes) as *const c_void,
+                            row_bytes,
+                            stream.raw(),
+                        )
+                    })?;
+                }
+                check_rc("barbatos_qwen4_nvfp4_dense_swiglu_f32(lt_multi)", unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                        f32p(&scratch.ffn_act),
+                        f32p(&scratch.lora_delta_tmp),
+                        f32m(&mut scratch.ffn_act),
+                        (rows * n_ff) as i32,
+                        stream.raw(),
+                    )
+                })?;
+            }
+        }
     } else {
-        0.0
-    };
-    let gu_in = scratch.lt_gate_up_bf16.as_ptr();
-    lt_swiglu_quant_bf16_ex(scratch, gu_in, down_static, rows, n_ff, stream)?;
+        let down_static = if weights.static_mlp_scale {
+            lw.ffn_down_input_scale
+        } else {
+            0.0
+        };
+        let gu_in = scratch.lt_gate_up_bf16.as_ptr();
+        lt_swiglu_quant_bf16_ex(scratch, gu_in, down_static, rows, n_ff, stream)?;
+    }
 
     // 4. ONE Down GEMM with BF16 output.
     let d_out = scratch.lt_down_bf16.as_mut_ptr();
@@ -1715,9 +2365,7 @@ fn ffn_sublayer_lt(
         stream,
     )?;
 
-    // 5. Fused post-ablate + post-norm + residual add from BF16
-    //    (and when the next layer runs cublasLt attn, pre-quantize next_attn_norm in SMEM!).
-    let sub = scratch.lt_down_bf16.as_ptr();
+    // 5. Optional FfnDown LoRA + fused post-ablate + post-norm + residual add.
     let norm_w = f32p(&lw.post_ffn_norm);
     let rank = lw.mlp_ablation_rank();
     let (av, as_) = match (&lw.ablate_mlp, rank) {
@@ -1727,6 +2375,38 @@ fn ffn_sublayer_lt(
         ),
         _ => (None, None),
     };
+    if has_down_lora {
+        let ov = overlay.expect("checked active");
+        let slot = ov.target_slot(layer, DenseLoraTarget::FfnDown).expect("checked active");
+        convert_bf16_to_f32(
+            scratch.lt_down_bf16.as_ptr() as *const u16,
+            f32m(&mut scratch.ffn_out),
+            rows * n_embd,
+            stream,
+        )?;
+        add_lora_delta_to(
+            slot,
+            f32p(&scratch.ffn_act),
+            f32m(&mut scratch.ffn_out),
+            rows,
+            scratch,
+            stream,
+        )?;
+        post_norm_add(
+            f32p(&scratch.ffn_out),
+            norm_w,
+            av,
+            as_,
+            rank,
+            scratch,
+            rows,
+            geom.post_norm_eps,
+            stream,
+        )?;
+        return Ok(false);
+    }
+
+    let sub = scratch.lt_down_bf16.as_ptr();
     if let Some(next_norm) = next_layer_attn_norm {
         lt_post_add_rmsnorm_quant_bf16(
             sub,
@@ -1742,7 +2422,8 @@ fn ffn_sublayer_lt(
             rows,
             n_embd,
             stream,
-        )
+        )?;
+        Ok(true)
     } else {
         post_norm_add_bf16(
             sub as *const u16,
@@ -1754,7 +2435,8 @@ fn ffn_sublayer_lt(
             rows,
             geom.post_norm_eps,
             stream,
-        )
+        )?;
+        Ok(false)
     }
 }
 
@@ -1797,6 +2479,7 @@ fn layer_forward(
     attn_prequantized: bool,
     fa2_runs: Option<&[AttnBatchRun]>,
     fa2_verify_run_len: Option<usize>,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
 ) -> Result<bool> {
     let geom = &weights.geometry;
@@ -1816,9 +2499,9 @@ fn layer_forward(
             use_lt_mlp,
             fa2_runs,
             fa2_verify_run_len,
+            overlay,
             stream,
-        )?;
-        use_lt_mlp
+        )?
     } else {
         check_rc(
             "barbatos_glimmer_rmsnorm_f32(attn_norm)",
@@ -1834,9 +2517,9 @@ fn layer_forward(
                 )
             },
         )?;
-        qkvg_projection(lw, scratch, rows, stream)?;
+        qkvg_projection(lw, scratch, rows, overlay, stream)?;
         attention(weights, kv_pool, lw, scratch, rows, fa2_runs, fa2_verify_run_len, stream)?;
-        attn_sublayer(weights, lw, scratch, rows, stream)?;
+        attn_sublayer(weights, lw, scratch, rows, overlay, stream)?;
         false
     };
 
@@ -1859,11 +2542,11 @@ fn layer_forward(
             rows,
             ffn_prequantized,
             next_attn_norm,
+            overlay,
             stream,
-        )?;
-        next_attn_norm.is_some()
+        )?
     } else {
-        ffn_sublayer(weights, lw, scratch, rows, stream)?;
+        ffn_sublayer(weights, lw, scratch, rows, overlay, stream)?;
         false
     };
 
@@ -2195,11 +2878,23 @@ fn forward_inner(
     sample_mode: GlimmerSampleMode,
     allow_fa2_prefill: bool,
     fa2_verify_run_len: Option<usize>,
+    overlay: Option<&DenseOverlayHandle>,
     stream: &CudaStream,
 ) -> Result<()> {
     let rows = batch.tokens.len();
     let n_sample = batch.n_sample();
     scratch.validate_batch(rows, n_sample)?;
+    if let Some(ov) = overlay {
+        let g = &weights.geometry;
+        ov.validate_against_dims(
+            g.n_layers,
+            g.n_embd,
+            g.q_dim(),
+            g.kv_dim(),
+            g.n_ff,
+            GLIMMER_MAX_LORA_RANK,
+        )?;
+    }
 
     embed_and_norm(weights, scratch, rows, stream)?;
     splice_vision_rows(scratch, rows, vision_rows, stream)?;
@@ -2229,6 +2924,7 @@ fn forward_inner(
             prequantized,
             fa2_runs,
             effective_verify_run_len,
+            overlay,
             stream,
         )?;
     }
@@ -2410,6 +3106,7 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
                 prequantized,
                 fa2_runs,
                 probe_verify_run_len,
+                None,
                 stream,
             )?;
         }
@@ -2530,7 +3227,18 @@ pub fn forward_batch(
     stream: &CudaStream,
 ) -> Result<()> {
     batch.validate()?;
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, None, stream)
+    forward_inner(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        &[],
+        sample_mode,
+        true,
+        None,
+        None,
+        stream,
+    )
 }
 
 /// Eager forward with optional prefill vision rows spliced into `scratch.x`
@@ -2547,6 +3255,30 @@ pub fn forward_batch_with_vision(
     sample_mode: GlimmerSampleMode,
     stream: &CudaStream,
 ) -> Result<()> {
+    forward_batch_with_vision_overlay(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        vision_rows,
+        sample_mode,
+        None,
+        stream,
+    )
+}
+
+/// Eager forward with optional vision rows and optional dense LoRA overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_with_vision_overlay(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    batch: &ForwardBatch<'_>,
+    vision_rows: &[VisionSpliceRow<'_>],
+    sample_mode: GlimmerSampleMode,
+    overlay: Option<&DenseOverlayHandle>,
+    stream: &CudaStream,
+) -> Result<()> {
     batch.validate()?;
     forward_inner(
         weights,
@@ -2557,6 +3289,7 @@ pub fn forward_batch_with_vision(
         sample_mode,
         true,
         None,
+        overlay,
         stream,
     )
 }
@@ -2621,10 +3354,40 @@ pub fn forward_batch_with_graph_cache(
     cache: &mut GlimmerGraphCache,
     stream: &CudaStream,
 ) -> Result<()> {
+    forward_batch_with_graph_cache_overlay(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        sample_mode,
+        cache,
+        None,
+        stream,
+    )
+}
+
+/// Overlay-aware graph-cached forward: forces eager bypass whenever
+/// `overlay_id != 0` so base CUDA graphs never replay on LoRA slots or vice versa.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_with_graph_cache_overlay(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    batch: &ForwardBatch<'_>,
+    sample_mode: GlimmerSampleMode,
+    cache: &mut GlimmerGraphCache,
+    overlay: Option<&DenseOverlayHandle>,
+    stream: &CudaStream,
+) -> Result<()> {
     batch.validate()?;
+    let overlay_id = overlay.map_or(0, DenseOverlayHandle::id);
     let flags = graph_flags(weights, kv_pool, scratch, sample_mode);
-    let key: Option<GlimmerGraphKey> =
-        graph_key_for_batch(batch, flags, weights.geometry.n_layers);
+    let key: Option<GlimmerGraphKey> = graph_key_for_batch_with_overlay(
+        batch,
+        flags,
+        weights.geometry.n_layers,
+        overlay_id,
+    );
 
     if let (Some(key), false) = (key, cache.capture_disabled()) {
         if !cache.contains_key(key) {
@@ -2651,6 +3414,7 @@ pub fn forward_batch_with_graph_cache(
                     sample_mode,
                     false,
                     verify_run_len,
+                    None,
                     stream,
                 )
             }) {
@@ -2675,7 +3439,18 @@ pub fn forward_batch_with_graph_cache(
             return Ok(());
         }
     }
-    forward_inner(weights, kv_pool, scratch, batch, &[], sample_mode, true, None, stream)
+    forward_inner(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        &[],
+        sample_mode,
+        true,
+        None,
+        overlay,
+        stream,
+    )
 }
 
 /// Forward with CUDA Graph replay/capture PLUS optional prefill vision rows.
@@ -2694,7 +3469,34 @@ pub fn forward_batch_with_graph_cache_vision(
     cache: &mut GlimmerGraphCache,
     stream: &CudaStream,
 ) -> Result<()> {
-    if !vision_rows.is_empty() {
+    forward_batch_with_graph_cache_vision_overlay(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        vision_rows,
+        sample_mode,
+        cache,
+        None,
+        stream,
+    )
+}
+
+/// Overlay-aware vision + CUDA Graph forward: bypasses graphs when
+/// `vision_rows` is non-empty OR `overlay_id != 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_with_graph_cache_vision_overlay(
+    weights: &GlimmerWeights,
+    kv_pool: &GlimmerKvPoolGpu,
+    scratch: &mut GlimmerScratch,
+    batch: &ForwardBatch<'_>,
+    vision_rows: &[VisionSpliceRow<'_>],
+    sample_mode: GlimmerSampleMode,
+    cache: &mut GlimmerGraphCache,
+    overlay: Option<&DenseOverlayHandle>,
+    stream: &CudaStream,
+) -> Result<()> {
+    if !vision_rows.is_empty() || overlay.is_some_and(|o| o.id() != 0) {
         batch.validate()?;
         return forward_inner(
             weights,
@@ -2705,10 +3507,20 @@ pub fn forward_batch_with_graph_cache_vision(
             sample_mode,
             true,
             None,
+            overlay,
             stream,
         );
     }
-    forward_batch_with_graph_cache(weights, kv_pool, scratch, batch, sample_mode, cache, stream)
+    forward_batch_with_graph_cache_overlay(
+        weights,
+        kv_pool,
+        scratch,
+        batch,
+        sample_mode,
+        cache,
+        overlay,
+        stream,
+    )
 }
 
 /// The batch a captured decode graph expects: all rows sampled in flat order.
@@ -2970,5 +3782,143 @@ mod tests {
         assert!(validate_vision_rows(3, 4, &bad_w).is_err());
         // Empty is a no-op.
         validate_vision_rows(0, 4, &[]).unwrap();
+    }
+
+    #[test]
+    fn lora_cpu_scale_zero_identity_parity_and_preactivation_swiglu() {
+        use barbatos_rsi::{apply_dense_lora_delta_cpu, encode_f32_to_lora_bytes, DenseLoraDtype};
+
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let rows = 2usize;
+        let in_dim = 4usize;
+        let n_ff = 3usize;
+        let rank = 2usize;
+
+        let x = vec![0.5f32, -1.0, 0.25, 0.75, -0.5, 0.2, 1.1, -0.3];
+        let base_gate = vec![0.4f32, -0.2, 0.9, -0.1, 0.3, 0.7];
+        let base_up = vec![1.0f32, 0.5, -0.4, 0.2, -0.6, 0.8];
+
+        let a_vals = vec![0.25f32; rank * in_dim];
+        let b_gate_vals = vec![0.5f32; n_ff * rank];
+        let b_up_vals = vec![-0.25f32; n_ff * rank];
+        let a_raw = encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &a_vals);
+        let bg_raw = encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &b_gate_vals);
+        let bu_raw = encode_f32_to_lora_bytes(DenseLoraDtype::F16, &b_up_vals);
+
+        // 1) scale = 0.0 -> exact bit-for-bit identity parity with base SwiGLU.
+        let mut gate_zero = base_gate.clone();
+        let mut up_zero = base_up.clone();
+        apply_dense_lora_delta_cpu(
+            &x,
+            rows,
+            in_dim,
+            n_ff,
+            rank,
+            0.0,
+            DenseLoraDtype::Bf16,
+            &a_raw,
+            DenseLoraDtype::Bf16,
+            &bg_raw,
+            &mut gate_zero,
+        )
+        .unwrap();
+        apply_dense_lora_delta_cpu(
+            &x,
+            rows,
+            in_dim,
+            n_ff,
+            rank,
+            0.0,
+            DenseLoraDtype::Bf16,
+            &a_raw,
+            DenseLoraDtype::F16,
+            &bu_raw,
+            &mut up_zero,
+        )
+        .unwrap();
+        assert_eq!(gate_zero, base_gate);
+        assert_eq!(up_zero, base_up);
+        let base_swiglu: Vec<f32> = base_gate
+            .iter()
+            .zip(base_up.iter())
+            .map(|(&g, &u)| silu(g) * u)
+            .collect();
+        let zero_swiglu: Vec<f32> = gate_zero
+            .iter()
+            .zip(up_zero.iter())
+            .map(|(&g, &u)| silu(g) * u)
+            .collect();
+        assert_eq!(zero_swiglu, base_swiglu);
+
+        // 2) non-zero scale -> pre-activation delta alters SwiGLU strictly differently from post-activation.
+        let mut gate_act = base_gate.clone();
+        let mut up_act = base_up.clone();
+        apply_dense_lora_delta_cpu(
+            &x,
+            rows,
+            in_dim,
+            n_ff,
+            rank,
+            1.0,
+            DenseLoraDtype::Bf16,
+            &a_raw,
+            DenseLoraDtype::Bf16,
+            &bg_raw,
+            &mut gate_act,
+        )
+        .unwrap();
+        apply_dense_lora_delta_cpu(
+            &x,
+            rows,
+            in_dim,
+            n_ff,
+            rank,
+            1.0,
+            DenseLoraDtype::Bf16,
+            &a_raw,
+            DenseLoraDtype::F16,
+            &bu_raw,
+            &mut up_act,
+        )
+        .unwrap();
+        let pre_swiglu: Vec<f32> = gate_act
+            .iter()
+            .zip(up_act.iter())
+            .map(|(&g, &u)| silu(g) * u)
+            .collect();
+        assert_ne!(pre_swiglu, base_swiglu);
+    }
+
+    #[test]
+    fn validate_lora_slot_against_dims_rejects_mismatched_dims_and_layer() {
+        let make_slot = |layer: u16, target: DenseLoraTarget, in_dim: usize, out_dim: usize, rank: u16| {
+            DenseOverlayTargetSlot {
+                layer,
+                target,
+                rank,
+                in_dim,
+                out_dim,
+                scale: 1.0,
+                a_device_addr: 0,
+                a_is_f32: false,
+                b_device_addr: 0,
+                b_is_f32: true,
+            }
+        };
+        // Model dims: n_layers=52, n_embd=6656, n_ff=19968, q_dim=4096, kv_dim=256
+        let ok = make_slot(0, DenseLoraTarget::KProj, 6656, 256, 16);
+        assert!(validate_lora_slot_against_dims(&ok, 52, 6656, 19968, 4096, 256).is_ok());
+
+        let bad_in = make_slot(0, DenseLoraTarget::OProj, 9999, 6656, 16);
+        assert!(validate_lora_slot_against_dims(&bad_in, 52, 6656, 19968, 4096, 256).is_err());
+
+        let bad_out = make_slot(0, DenseLoraTarget::KProj, 6656, 4096, 16);
+        assert!(validate_lora_slot_against_dims(&bad_out, 52, 6656, 19968, 4096, 256).is_err());
+
+        let bad_layer = make_slot(52, DenseLoraTarget::KProj, 6656, 256, 16);
+        assert!(validate_lora_slot_against_dims(&bad_layer, 52, 6656, 19968, 4096, 256).is_err());
+
+        let bad_rank = make_slot(0, DenseLoraTarget::KProj, 6656, 256, (GLIMMER_MAX_LORA_RANK + 1) as u16);
+        assert!(validate_lora_slot_against_dims(&bad_rank, 52, 6656, 19968, 4096, 256).is_err());
     }
 }

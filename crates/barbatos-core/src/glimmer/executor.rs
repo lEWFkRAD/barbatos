@@ -37,19 +37,21 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream};
 use barbatos_loader::glimmer_tokenizer::GLIMMER_IMAGE_TOKEN_ID;
 use barbatos_loader::BasaltContainer;
+use barbatos_rsi::{DenseOverlayHandle, DenseOverlayRegistry};
 
 use super::dflash2::{
     adaptive_draft_k, df2_ring_intact, ring_slots_for, verify_drafts_greedy,
     GlimmerDflash2Runtime, DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH, DF2_RING_SLOTS_LIMIT,
 };
 use super::forward::{
-    forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision,
-    forward_batch_with_vision, probe_last_token_hidden_and_logits_from_pos, ForwardBatch,
+    forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision_overlay,
+    forward_batch_with_vision_overlay, probe_last_token_hidden_and_logits_from_pos, ForwardBatch,
     GlimmerSampleMode, GlimmerVisionEmbeddings, VisionSpliceRow,
 };
 pub use super::forward::GlimmerHiddenProbeSummary;
@@ -198,6 +200,24 @@ pub fn df2_tail_recovery_start(
 #[inline]
 pub fn should_commit_dflash2_taps(has_df2: bool, n_active: usize, max_b: usize) -> bool {
     has_df2 && n_active >= 1 && max_b >= 1 && n_active <= max_b
+}
+
+/// Decide whether a normal `step_normal` batch should commit DFlash-2 taps to
+/// the drafter ring. Requires base-model execution (`overlay_id == 0`) so
+/// LoRA-active steps never populate or commit stale taps onto ring slots.
+#[inline]
+pub fn should_commit_dflash2_taps_for_batch(
+    has_df2: bool,
+    n_active: usize,
+    n_prefill: usize,
+    max_b: usize,
+    any_ring_slot: bool,
+    overlay_id: u64,
+) -> bool {
+    should_commit_dflash2_taps(has_df2, n_active, max_b)
+        && n_prefill <= max_b
+        && any_ring_slot
+        && overlay_id == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -380,9 +400,17 @@ pub fn stop_reason_for(
 // Prefix cache helpers
 // ---------------------------------------------------------------------------
 
-/// FNV-1a 64 hash over the token ids (used as a cheap slot prefix key).
-pub fn prefix_hash(tokens: &[i32]) -> u64 {
+/// FNV-1a 64 hash over `overlay_id` + token ids (used as an overlay-isolated slot prefix key).
+pub fn prefix_hash_with_overlay(overlay_id: u64, tokens: &[i32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if overlay_id != 0 {
+        for b in overlay_id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xFFu64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     for &t in tokens {
         for b in t.to_le_bytes() {
             h ^= b as u64;
@@ -390,6 +418,11 @@ pub fn prefix_hash(tokens: &[i32]) -> u64 {
         }
     }
     h
+}
+
+/// FNV-1a 64 hash over the token ids for base (`overlay_id = 0`).
+pub fn prefix_hash(tokens: &[i32]) -> u64 {
+    prefix_hash_with_overlay(0, tokens)
 }
 
 /// Longest common prefix length of two token slices.
@@ -472,11 +505,51 @@ pub enum GlimmerSlotState {
     Finished,
 }
 
+/// Request submitted to [`GlimmerExecutor::admit_request`], tagged with `overlay_id`.
+#[derive(Clone, Debug)]
+pub struct GlimmerSlotRequest {
+    pub prompt: Vec<i32>,
+    pub sampling: GlimmerSamplingParams,
+    pub max_new_tokens: usize,
+    pub vision: Option<GlimmerVisionEmbeddings>,
+    pub overlay_id: u64,
+}
+
+impl GlimmerSlotRequest {
+    pub fn new(
+        prompt: Vec<i32>,
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+    ) -> Self {
+        Self {
+            prompt,
+            sampling,
+            max_new_tokens,
+            vision: None,
+            overlay_id: 0,
+        }
+    }
+
+    pub fn with_overlay_id(mut self, overlay_id: u64) -> Self {
+        self.overlay_id = overlay_id;
+        self
+    }
+
+    pub fn with_vision(mut self, vision: Option<GlimmerVisionEmbeddings>) -> Self {
+        self.vision = vision;
+        self
+    }
+}
+
 /// Per-slot conversational state.
 #[derive(Clone, Debug)]
 pub struct GlimmerSlotRuntime {
     pub slot_id: usize,
     pub state: GlimmerSlotState,
+    /// Active dense LoRA overlay ID (`0` = base model).
+    pub overlay_id: u64,
+    /// Refcounted handle to the active overlay's GPU allocations (`None` when base).
+    pub overlay_handle: Option<Arc<DenseOverlayHandle>>,
     /// Full prompt token ids.
     pub prompt: Vec<i32>,
     /// Index of the next prompt token to feed (`== pos` during prefill).
@@ -490,7 +563,7 @@ pub struct GlimmerSlotRuntime {
     pub max_new_tokens: usize,
     pub sampling: GlimmerSamplingParams,
     pub stop_reason: Option<GlimmerStopReason>,
-    /// `prefix_hash(&prompt)`.
+    /// `prefix_hash_with_overlay(overlay_id, &prompt)`.
     pub prefix_hash: u64,
     /// Optional vision-tower rows for this prompt's `<|patch|>` positions.
     pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
@@ -516,6 +589,8 @@ impl GlimmerSlotRuntime {
         Self {
             slot_id,
             state: GlimmerSlotState::Free,
+            overlay_id: 0,
+            overlay_handle: None,
             prompt: Vec::new(),
             prompt_cursor: 0,
             generated: Vec::new(),
@@ -534,6 +609,8 @@ impl GlimmerSlotRuntime {
 
     pub fn reset(&mut self) {
         self.state = GlimmerSlotState::Free;
+        self.overlay_id = 0;
+        self.overlay_handle = None;
         self.prompt.clear();
         self.prompt_cursor = 0;
         self.generated.clear();
@@ -609,6 +686,9 @@ pub struct GlimmerBatchRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlimmerStepBatch {
     pub rows: Vec<GlimmerBatchRow>,
+    /// Single-overlay homogeneity tag (`0` = base model). Every slot in `rows`
+    /// shares this `overlay_id`.
+    pub overlay_id: u64,
 }
 
 impl GlimmerStepBatch {
@@ -718,7 +798,8 @@ pub fn plan_step_batch(
 
 /// Plan one step with an explicit per-slot consecutive-row cap
 /// (`max_chunk_per_slot`), enforcing the SWA ring invariant
-/// `chunk <= swa_cap - sliding_window` for every slot in the batch.
+/// `chunk <= swa_cap - sliding_window` AND single-`overlay_id` batch
+/// homogeneity across all scheduled rows.
 pub fn plan_step_batch_with_max_chunk(
     slots: &[GlimmerSlotRuntime],
     max_rows: usize,
@@ -728,12 +809,43 @@ pub fn plan_step_batch_with_max_chunk(
 ) -> GlimmerStepBatch {
     let mut rows: Vec<GlimmerBatchRow> = Vec::new();
     if max_rows == 0 || max_ctx == 0 {
-        return GlimmerStepBatch { rows };
+        return GlimmerStepBatch {
+            rows,
+            overlay_id: 0,
+        };
     }
 
-    // Phase A: one decode row per Decode slot.
+    // Pick a single `overlay_id` for this step (first runnable Decode slot, else
+    // first runnable Prefill slot) so LoRA overlays never mix in one forward batch.
+    let mut batch_overlay_id: Option<u64> = None;
     for s in slots {
-        if s.state != GlimmerSlotState::Decode {
+        if s.state == GlimmerSlotState::Decode && s.pos >= 0 && (s.pos as usize) < max_ctx {
+            batch_overlay_id = Some(s.overlay_id);
+            break;
+        }
+    }
+    if batch_overlay_id.is_none() {
+        for s in slots {
+            if s.state == GlimmerSlotState::Prefill
+                && s.prompt.len() > s.prompt_cursor
+                && s.pos >= 0
+                && (s.pos as usize) < max_ctx
+            {
+                batch_overlay_id = Some(s.overlay_id);
+                break;
+            }
+        }
+    }
+    let Some(target_overlay_id) = batch_overlay_id else {
+        return GlimmerStepBatch {
+            rows,
+            overlay_id: 0,
+        };
+    };
+
+    // Phase A: one decode row per Decode slot matching `target_overlay_id`.
+    for s in slots {
+        if s.state != GlimmerSlotState::Decode || s.overlay_id != target_overlay_id {
             continue;
         }
         if rows.len() >= max_rows {
@@ -751,10 +863,10 @@ pub fn plan_step_batch_with_max_chunk(
         });
     }
 
-    // Phase B: chunked prefill for Prefill slots.
+    // Phase B: chunked prefill for Prefill slots matching `target_overlay_id`.
     let chunk_cap = prefill_chunk.max(1).min(max_chunk_per_slot.max(1));
     for s in slots {
-        if s.state != GlimmerSlotState::Prefill {
+        if s.state != GlimmerSlotState::Prefill || s.overlay_id != target_overlay_id {
             continue;
         }
         if rows.len() >= max_rows {
@@ -789,7 +901,10 @@ pub fn plan_step_batch_with_max_chunk(
             });
         }
     }
-    GlimmerStepBatch { rows }
+    GlimmerStepBatch {
+        rows,
+        overlay_id: target_overlay_id,
+    }
 }
 
 /// A token produced for one slot in a step.
@@ -1024,8 +1139,9 @@ pub fn can_speculate_batch(
         match s.state {
             GlimmerSlotState::Prefill => return None,
             GlimmerSlotState::Decode => {
-                // Slots beyond the drafter's context rings run normal decode.
-                if s.slot_id >= ring_slots {
+                // Slots beyond the drafter's context rings or running a dense
+                // LoRA overlay (`overlay_id != 0`) run normal target decode.
+                if s.slot_id >= ring_slots || s.overlay_id != 0 {
                     return None;
                 }
                 decode.push(s);
@@ -1250,6 +1366,31 @@ impl GlimmerSlotPool {
         start_pos: usize,
         vision: Option<GlimmerVisionEmbeddings>,
     ) -> Result<()> {
+        self.admit_at_with_vision_and_overlay(
+            slot,
+            prompt,
+            sampling,
+            max_new_tokens,
+            start_pos,
+            vision,
+            0,
+            None,
+        )
+    }
+
+    /// Admit a session with optional vision embeddings and an explicit dense LoRA `overlay_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_at_with_vision_and_overlay(
+        &mut self,
+        slot: usize,
+        prompt: &[i32],
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+        start_pos: usize,
+        vision: Option<GlimmerVisionEmbeddings>,
+        overlay_id: u64,
+        overlay_handle: Option<Arc<DenseOverlayHandle>>,
+    ) -> Result<()> {
         if slot >= self.max_slots {
             bail!("GlimmerSlotPool: slot {slot} out of range {}", self.max_slots);
         }
@@ -1272,6 +1413,16 @@ impl GlimmerSlotPool {
         if max_new_tokens == 0 {
             bail!("GlimmerSlotPool: max_new_tokens must be > 0");
         }
+        if overlay_id != 0 {
+            if let Some(ref h) = overlay_handle {
+                if h.id() != overlay_id {
+                    bail!(
+                        "GlimmerSlotPool: overlay handle id {} != requested overlay_id {overlay_id}",
+                        h.id()
+                    );
+                }
+            }
+        }
         // Vision prompts may reuse a prefix when `find_prefix_match_bounded_vision`
         // verified that every `<|patch|>` token in `0..start_pos` has a bit-identical
         // vision embedding hash in the donor slot.
@@ -1282,13 +1433,15 @@ impl GlimmerSlotPool {
         }
         s.reset();
         s.slot_id = slot;
+        s.overlay_id = overlay_id;
+        s.overlay_handle = overlay_handle;
         s.prompt = prompt.to_vec();
         s.prompt_cursor = start_pos;
         s.pos = start_pos as i32;
         s.state = GlimmerSlotState::Prefill;
         s.sampling = sampling;
         s.max_new_tokens = max_new_tokens;
-        s.prefix_hash = prefix_hash(prompt);
+        s.prefix_hash = prefix_hash_with_overlay(overlay_id, prompt);
         s.vision_embeddings = vision;
         s.vision_row_map = vision_row_map;
         self.touch(slot);
@@ -1416,11 +1569,42 @@ impl GlimmerSlotPool {
         swa_cap: usize,
         df2_state: Option<(&[usize], usize, usize)>,
     ) -> Option<GlimmerPrefixMatch> {
+        self.find_prefix_match_bounded_vision_df2_overlay(
+            prompt,
+            dst_vision,
+            exclude_slot,
+            min_len,
+            sliding_window,
+            swa_cap,
+            df2_state,
+            0,
+        )
+    }
+
+    /// Overlay-isolated, DFlash-2-aware hash-verified prefix match.
+    ///
+    /// Strictly gates candidate donors on `donor.overlay_id == req_overlay_id` so
+    /// base (`0`) and LoRA (`!= 0`) KV prefixes never cross-pollinate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_prefix_match_bounded_vision_df2_overlay(
+        &self,
+        prompt: &[i32],
+        dst_vision: Option<&GlimmerVisionEmbeddings>,
+        exclude_slot: Option<usize>,
+        min_len: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+        df2_state: Option<(&[usize], usize, usize)>,
+        req_overlay_id: u64,
+    ) -> Option<GlimmerPrefixMatch> {
         const IMG_TOK: i32 = GLIMMER_IMAGE_TOKEN_ID as i32;
         let mut best_any: Option<GlimmerPrefixMatch> = None;
         let mut best_synced: Option<GlimmerPrefixMatch> = None;
         for s in &self.slots {
             if Some(s.slot_id) == exclude_slot {
+                continue;
+            }
+            if s.overlay_id != req_overlay_id {
                 continue;
             }
             if !matches!(
@@ -1640,6 +1824,33 @@ pub fn plan_prefix_admit_vision_df2(
     swa_cap: usize,
     min_prefix: usize,
 ) -> Result<GlimmerPrefixDecision> {
+    plan_prefix_admit_vision_df2_overlay(
+        pool,
+        prompt,
+        dst_vision,
+        reuse_prefix,
+        dflash2_ring_slots,
+        df2_state,
+        sliding_window,
+        swa_cap,
+        min_prefix,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_prefix_admit_vision_df2_overlay(
+    pool: &GlimmerSlotPool,
+    prompt: &[i32],
+    dst_vision: Option<&GlimmerVisionEmbeddings>,
+    reuse_prefix: bool,
+    dflash2_ring_slots: Option<usize>,
+    df2_state: Option<(&[usize], usize, usize)>,
+    sliding_window: usize,
+    swa_cap: usize,
+    min_prefix: usize,
+    req_overlay_id: u64,
+) -> Result<GlimmerPrefixDecision> {
     if prompt.is_empty() {
         bail!("GlimmerSlotPool: cannot admit an empty prompt");
     }
@@ -1647,10 +1858,10 @@ pub fn plan_prefix_admit_vision_df2(
     let ring_slots = dflash2_ring_slots.unwrap_or(0).min(pool.slots.len());
     // Only apply DFlash-2 donor hygiene when this turn can land in a ring-backed
     // slot; overflow turns (`active >= ring_slots`) run non-speculatively anyway.
-    let target_wants_df2 = ring_slots > 0 && pool.stats().active < ring_slots;
+    let target_wants_df2 = req_overlay_id == 0 && ring_slots > 0 && pool.stats().active < ring_slots;
     let effective_df2 = if target_wants_df2 { df2_state } else { None };
     let donor = if reuse_prefix && prompt.len() > min_prefix + 1 {
-        pool.find_prefix_match_bounded_vision_df2(
+        pool.find_prefix_match_bounded_vision_df2_overlay(
             prompt,
             dst_vision,
             None,
@@ -1658,6 +1869,7 @@ pub fn plan_prefix_admit_vision_df2(
             sliding_window,
             swa_cap,
             effective_df2,
+            req_overlay_id,
         )
     } else {
         None
@@ -1850,6 +2062,8 @@ pub struct GlimmerExecutor {
     /// capture/commit and clear this flag; `can_speculate_batch` then skips
     /// the slot until it is re-admitted.
     pub slot_df2_synced: Vec<bool>,
+    /// Live `BARBRSI3` dense LoRA overlay registry (`overlay_id = 0` is base).
+    pub overlay_registry: Arc<DenseOverlayRegistry>,
 }
 
 impl GlimmerExecutor {
@@ -1861,8 +2075,22 @@ impl GlimmerExecutor {
     /// the 81-tensor drafter pack bound to the target embedding / LM head.
     pub fn new(
         pack: &BasaltContainer,
+        config: GlimmerExecutorConfig,
+        stream: CudaStream,
+    ) -> Result<Self> {
+        Self::new_with_overlay_registry(
+            pack,
+            config,
+            stream,
+            Arc::new(DenseOverlayRegistry::new()),
+        )
+    }
+
+    pub fn new_with_overlay_registry(
+        pack: &BasaltContainer,
         mut config: GlimmerExecutorConfig,
         stream: CudaStream,
+        overlay_registry: Arc<DenseOverlayRegistry>,
     ) -> Result<Self> {
         let resolved_dflash2_path = config
             .dflash2_path
@@ -1938,7 +2166,12 @@ impl GlimmerExecutor {
             dflash2_accepted: 0,
             dflash2_steps: 0,
             slot_df2_synced,
+            overlay_registry,
         })
+    }
+
+    pub fn overlay_registry(&self) -> &Arc<DenseOverlayRegistry> {
+        &self.overlay_registry
     }
 
     pub fn geometry(&self) -> &GlimmerGeometry {
@@ -2010,6 +2243,71 @@ impl GlimmerExecutor {
         max_new_tokens: usize,
         vision: Option<GlimmerVisionEmbeddings>,
     ) -> Result<usize> {
+        self.admit_with_vision_and_overlay(prompt, sampling, max_new_tokens, vision, 0)
+    }
+
+    pub fn admit_request(&mut self, req: GlimmerSlotRequest) -> Result<usize> {
+        self.admit_with_vision_and_overlay(
+            &req.prompt,
+            req.sampling,
+            req.max_new_tokens,
+            req.vision,
+            req.overlay_id,
+        )
+    }
+
+    pub fn submit_continuation(
+        &mut self,
+        donor_slot: usize,
+        prompt: &[i32],
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+        vision: Option<GlimmerVisionEmbeddings>,
+        req_overlay_id: u64,
+    ) -> Result<usize> {
+        if let Some(donor) = self.pool.slots.get(donor_slot) {
+            if donor.overlay_id != req_overlay_id {
+                bail!(
+                    "submit_continuation: donor slot {donor_slot} overlay_id {} != request overlay_id {req_overlay_id}",
+                    donor.overlay_id
+                );
+            }
+        }
+        self.admit_with_vision_and_overlay(
+            prompt,
+            sampling,
+            max_new_tokens,
+            vision,
+            req_overlay_id,
+        )
+    }
+
+    pub fn admit_with_vision_and_overlay(
+        &mut self,
+        prompt: &[i32],
+        sampling: GlimmerSamplingParams,
+        max_new_tokens: usize,
+        vision: Option<GlimmerVisionEmbeddings>,
+        overlay_id: u64,
+    ) -> Result<usize> {
+        let overlay_handle = if overlay_id == 0 {
+            None
+        } else {
+            let h = self
+                .overlay_registry
+                .get_by_id(overlay_id)
+                .ok_or_else(|| anyhow!("unknown dense LoRA overlay_id {overlay_id}"))?;
+            let g = &self.weights.geometry;
+            h.validate_against_dims(
+                g.n_layers,
+                g.n_embd,
+                g.q_dim(),
+                g.kv_dim(),
+                g.n_ff,
+                super::scratch::GLIMMER_MAX_LORA_RANK,
+            )?;
+            Some(h)
+        };
         let has_vision = vision.is_some();
         if let Some(v) = vision.as_ref() {
             let n_embd = self.weights.geometry.n_embd;
@@ -2028,7 +2326,7 @@ impl GlimmerExecutor {
             .as_ref()
             .map(|d| (d.slot_committed_slice(), d.ring_cap(), d.sliding_window()));
         let _ = has_vision;
-        let decision = plan_prefix_admit_vision_df2(
+        let decision = plan_prefix_admit_vision_df2_overlay(
             &self.pool,
             prompt,
             vision.as_ref(),
@@ -2038,22 +2336,31 @@ impl GlimmerExecutor {
             self.weights.geometry.sliding_window,
             self.kv_pool.swa_cap,
             GLIMMER_MIN_PREFIX_REUSE,
+            overlay_id,
         )?;
         let slot = decision.slot;
         let mut start_pos = decision.start_pos;
         let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
 
         // Reuse target KV: zero-copy when the donor IS the target slot
+<<<<<<< Updated upstream
         // (Finished self-reuse), otherwise D2D-copy the matched prefix. When a
         // loaded DFlash-2 drafter cannot copy the donor ring directly (wrapped
         // or out-of-ring donor), re-prefill at most the final SWA-2048 window
         // whenever target KV SWA bounds allow so the turn stays speculatable
         // instead of poisoning the whole batch down to plain decode.
         let mut df2_synced = self.dflash2.is_none();
+=======
+        // (Finished self-reuse), otherwise D2D-copy the matched prefix. A
+        // loaded DFlash-2 drafter does NOT veto prefix reuse: its SWA ring is
+        // synced alongside (zero-copy for self-reuse) when intact, and the slot
+        // is simply kept out of speculation when the ring wrapped.
+        let mut df2_synced = self.dflash2.is_none() && overlay_id == 0;
+>>>>>>> Stashed changes
         if let Some(m) = decision.donor {
             let donor_pos = self.pool.slots[m.slot].pos.max(0) as usize;
             if let Some(df2) = self.dflash2.as_mut() {
-                if in_ring {
+                if in_ring && overlay_id == 0 {
                     if m.slot < df2.ring_slots() {
                         df2_synced = df2.copy_slot_ring_from(
                             m.slot,
@@ -2093,19 +2400,21 @@ impl GlimmerExecutor {
                 self.stream.sync()?;
             }
         } else if let Some(df2) = self.dflash2.as_mut() {
-            if in_ring {
+            if in_ring && overlay_id == 0 {
                 df2.clear_slot_ring(slot, &self.stream)?;
                 df2_synced = true;
             }
         }
 
-        self.pool.admit_at_with_vision(
+        self.pool.admit_at_with_vision_and_overlay(
             slot,
             prompt,
             sampling,
             max_new_tokens,
             start_pos,
             vision,
+            overlay_id,
+            overlay_handle,
         )?;
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = df2_synced;
@@ -2231,12 +2540,14 @@ impl GlimmerExecutor {
             let live_from = s.prompt.len().saturating_sub(ring_cap);
             s.state == GlimmerSlotState::Decode || (r.pos.max(0) as usize) >= live_from
         });
-        let commit_taps = should_commit_dflash2_taps(
+        let commit_taps = should_commit_dflash2_taps_for_batch(
             has_df2_taps,
             n_active_slots,
+            n_prefill_slots,
             self.dflash2_max_b,
-        ) && n_prefill_slots <= self.dflash2_max_b
-            && any_ring_slot;
+            any_ring_slot,
+            batch.overlay_id,
+        );
         let suppress_taps = has_df2_taps && (!commit_taps || !any_live_tap_row);
 
         let tokens = batch.tokens();
@@ -2412,10 +2723,30 @@ impl GlimmerExecutor {
             .collect();
         let has_vision_rows = !vision_rows.is_empty();
 
+        // Resolve the homogeneous batch's dense LoRA overlay handle (if any).
+        let batch_overlay_handle: Option<Arc<DenseOverlayHandle>> = if batch.overlay_id == 0 {
+            None
+        } else {
+            let from_slot = batch
+                .rows
+                .first()
+                .and_then(|r| self.pool.slots.get(r.slot))
+                .and_then(|s| s.overlay_handle.as_ref())
+                .map(Arc::clone);
+            match from_slot.or_else(|| self.overlay_registry.get_by_id(batch.overlay_id)) {
+                Some(h) => Some(h),
+                None => bail!(
+                    "glimmer executor: missing dense LoRA handle for overlay_id {}",
+                    batch.overlay_id
+                ),
+            }
+        };
+        let batch_overlay = batch_overlay_handle.as_deref();
+
         // Temporarily hide `tap_out` for suppressed steps: forward.rs's only
         // tap switch is `scratch.tap_out.is_some()`, so this is exactly
         // `capture_taps = false` without touching forward.rs.
-        let stashed_taps = if suppress_taps {
+        let stashed_taps = if suppress_taps || batch.overlay_id != 0 {
             self.scratch.tap_out.take()
         } else {
             None
@@ -2423,17 +2754,18 @@ impl GlimmerExecutor {
         let fwd_result = if has_vision_rows {
             // Vision rows only appear during prefill; bypass CUDA graph
             // capture/replay and run the eager splice path.
-            forward_batch_with_vision(
+            forward_batch_with_vision_overlay(
                 &self.weights,
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
                 &vision_rows,
                 mode,
+                batch_overlay,
                 &self.stream,
             )
         } else if self.config.cuda_graphs {
-            forward_batch_with_graph_cache_vision(
+            forward_batch_with_graph_cache_vision_overlay(
                 &self.weights,
                 &self.kv_pool,
                 &mut self.scratch,
@@ -2441,16 +2773,18 @@ impl GlimmerExecutor {
                 &vision_rows,
                 mode,
                 &mut self.graph_cache,
+                batch_overlay,
                 &self.stream,
             )
         } else {
-            forward_batch_with_vision(
+            forward_batch_with_vision_overlay(
                 &self.weights,
                 &self.kv_pool,
                 &mut self.scratch,
                 &fwd_batch,
                 &vision_rows,
                 mode,
+                batch_overlay,
                 &self.stream,
             )
         };
@@ -3619,6 +3953,7 @@ mod tests {
                 pos: 0,
                 sample: true,
             }],
+            overlay_id: 0,
         };
         if let Some(r) = bad.rows.first_mut() {
             r.slot = 2;
@@ -3634,6 +3969,7 @@ mod tests {
                 pos: 0,
                 sample: true,
             }],
+            overlay_id: 0,
         };
         assert!(commit_step(&mut slots3, &oob, &[0], &stop_cfg(), 4096).is_err());
     }
@@ -3646,6 +3982,7 @@ mod tests {
                 GlimmerBatchRow { slot: 0, token: 1, pos: 0, sample: true },
                 GlimmerBatchRow { slot: 0, token: 2, pos: 1, sample: false },
             ],
+            overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // non-contiguous slot segments rejected
@@ -3655,6 +3992,7 @@ mod tests {
                 GlimmerBatchRow { slot: 1, token: 1, pos: 0, sample: true },
                 GlimmerBatchRow { slot: 0, token: 1, pos: 1, sample: true },
             ],
+            overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // position gap rejected
@@ -3663,11 +4001,13 @@ mod tests {
                 GlimmerBatchRow { slot: 0, token: 1, pos: 0, sample: false },
                 GlimmerBatchRow { slot: 0, token: 1, pos: 2, sample: true },
             ],
+            overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // pos >= max_ctx rejected
         let bad = GlimmerStepBatch {
             rows: vec![GlimmerBatchRow { slot: 0, token: 1, pos: 4096, sample: true }],
+            overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // rows > max_rows rejected
@@ -3675,6 +4015,7 @@ mod tests {
             rows: (0..3)
                 .map(|i| GlimmerBatchRow { slot: i, token: 1, pos: 0, sample: true })
                 .collect(),
+            overlay_id: 0,
         };
         assert!(bad.validate(2, 4096).is_err());
     }
@@ -4605,6 +4946,7 @@ mod tests {
         assert_eq!(d_vis.donor, None);
         assert_eq!(d_vis.start_pos, 0);
     }
+<<<<<<< Updated upstream
     #[test]
     fn lru_eviction_preserves_hot_slot0_and_evicts_oldest_finished() {
         let mut pool = GlimmerSlotPool::new(4, 1024);
@@ -4670,4 +5012,119 @@ mod tests {
         );
     }
 
+=======
+
+    #[test]
+    fn overlay_id_prefix_isolation_and_batch_homogeneity() {
+        let prompt: Vec<i32> = (100..140).collect();
+
+        // 1. prefix_hash_with_overlay isolates identical token streams per overlay_id.
+        assert_eq!(prefix_hash_with_overlay(0, &prompt), prefix_hash(&prompt));
+        assert_ne!(
+            prefix_hash_with_overlay(0, &prompt),
+            prefix_hash_with_overlay(1, &prompt)
+        );
+        assert_ne!(
+            prefix_hash_with_overlay(1, &prompt),
+            prefix_hash_with_overlay(2, &prompt)
+        );
+
+        // 2. Prefix match & admit gate strictly on `donor.overlay_id == req_overlay_id`.
+        let mut pool = GlimmerSlotPool::new(4, 256);
+        pool.admit_at_with_vision_and_overlay(
+            0,
+            &prompt,
+            GlimmerSamplingParams::greedy(),
+            16,
+            0,
+            None,
+            1,
+            None,
+        )
+        .unwrap();
+        pool.slots[0].prompt_cursor = prompt.len();
+        pool.slots[0].pos = prompt.len() as i32;
+        pool.slots[0].state = GlimmerSlotState::Finished;
+
+        // Request with overlay_id = 0 or 2 MUST NOT match donor at overlay_id = 1.
+        assert!(pool
+            .find_prefix_match_bounded_vision_df2_overlay(&prompt, None, None, 16, 0, usize::MAX, None, 0)
+            .is_none());
+        assert!(pool
+            .find_prefix_match_bounded_vision_df2_overlay(&prompt, None, None, 16, 0, usize::MAX, None, 2)
+            .is_none());
+        let d0 = plan_prefix_admit_vision_df2_overlay(
+            &pool,
+            &prompt,
+            None,
+            true,
+            None,
+            None,
+            0,
+            usize::MAX,
+            16,
+            0,
+        )
+        .unwrap();
+        assert_eq!(d0.donor, None);
+        assert_eq!(d0.start_pos, 0);
+
+        // Request with matching overlay_id = 1 DOES reuse slot 0 zero-copy.
+        let d1 = plan_prefix_admit_vision_df2_overlay(
+            &pool,
+            &prompt,
+            None,
+            true,
+            None,
+            None,
+            0,
+            usize::MAX,
+            16,
+            1,
+        )
+        .unwrap();
+        assert!(d1.zero_copy());
+        assert_eq!(d1.slot, 0);
+        assert_eq!(d1.start_pos, prompt.len() - 1);
+
+        // 3. plan_step_batch_with_max_chunk enforces single-overlay_id batch homogeneity.
+        let mut slots = vec![
+            decoding(0, 10, 42, 8),
+            decoding(1, 10, 43, 8),
+            admitted(2, &[1, 2, 3, 4], 8),
+            admitted(3, &[5, 6, 7, 8], 8),
+        ];
+        slots[0].overlay_id = 1;
+        slots[1].overlay_id = 2;
+        slots[2].overlay_id = 1;
+        slots[3].overlay_id = 2;
+
+        let batch = plan_step_batch_with_max_chunk(&slots, 64, 32, 256, 32);
+        assert_eq!(batch.overlay_id, 1);
+        let scheduled_slots: Vec<usize> = batch.rows.iter().map(|r| r.slot).collect();
+        assert!(scheduled_slots.contains(&0));
+        assert!(scheduled_slots.contains(&2));
+        assert!(!scheduled_slots.contains(&1));
+        assert!(!scheduled_slots.contains(&3));
+        for r in &batch.rows {
+            assert_eq!(slots[r.slot].overlay_id, batch.overlay_id);
+        }
+    }
+
+    #[test]
+    fn dflash2_commit_taps_requires_base_overlay_id() {
+        // Low-batch step touching a ring slot commits taps only when overlay_id == 0.
+        assert!(should_commit_dflash2_taps_for_batch(true, 1, 1, 4, true, 0));
+        assert!(should_commit_dflash2_taps_for_batch(true, 4, 2, 4, true, 0));
+
+        // Any LoRA overlay step must NOT commit stale taps onto ring slots.
+        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 0, 4, true, 1));
+        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 1, 4, true, 1));
+        assert!(!should_commit_dflash2_taps_for_batch(true, 2, 1, 4, true, 42));
+
+        // Non-ring or over-budget steps still stay false even on base.
+        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 1, 4, false, 0));
+        assert!(!should_commit_dflash2_taps_for_batch(true, 5, 1, 4, true, 0));
+    }
+>>>>>>> Stashed changes
 }
