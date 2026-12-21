@@ -359,6 +359,15 @@ pub(super) async fn models(State(st): State<AppState>) -> Json<Value> {
             }
         }
     }
+    if st.embeddings.config.enabled {
+        data.push(json!({
+            "id": st.embeddings.config.model_id,
+            "object": "model",
+            "created": now,
+            "owned_by": "barbatos-embeddings",
+            "embedding_dimensions": st.embeddings.dims(),
+        }));
+    }
     Json(json!({
         "object": "list",
         "data": data,
