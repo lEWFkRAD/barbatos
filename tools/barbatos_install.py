@@ -127,6 +127,18 @@ BACKGROUND_POLL_SEC = 5.0
 BACKGROUND_SCRATCH_BIND = "127.0.0.1:8123"
 ENV_BACKGROUND_HILLCLIMB = "BARBATOS_BACKGROUND_HILLCLIMB"
 
+# MOD-807 VRAM rungs (free-VRAM GiB, label), highest first. A rung is only
+# selectable when free VRAM clears it; the pack for a rung must fit alongside
+# the safety envelope's min_free_vram_gib (checked in resolve_pack).
+VRAM_RUNGS: Tuple[Tuple[float, str], ...] = (
+    (48.0, "48gb"),
+    (32.0, "32gb"),
+    (24.0, "24gb"),
+    (16.0, "16gb"),
+    (10.0, "10gb"),
+    (6.0, "6gb"),
+)
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -224,6 +236,242 @@ def _verify_candidate_profile(candidate: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# MOD-807: .basalt pack by free-VRAM rung, SHA-256 verified before launch
+# ---------------------------------------------------------------------------
+
+
+def _free_vram_gib(hw: Dict[str, Any]) -> float:
+    """Free VRAM for rung selection; fail closed (0.0) when probe gave none."""
+    try:
+        free = float(hw.get("free_vram_gib") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return free if free > 0 else 0.0
+
+
+def select_vram_rung(free_vram_gib: float) -> Optional[str]:
+    """Highest VRAM rung label whose minimum free VRAM fits, else None."""
+    for minimum, label in VRAM_RUNGS:
+        if free_vram_gib >= minimum:
+            return label
+    return None
+
+
+def _sha256_file(path: pathlib.Path, chunk_bytes: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(chunk_bytes), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def _validate_pack_url(url: str) -> None:
+    """Allow https:// URLs or loopback http:// URLs (for local tests) only."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not host:
+            raise ValueError(f"pack URL missing host: {url}")
+        return
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return
+    raise ValueError(
+        f"unsupported pack URL scheme/host '{url}': require https:// (or loopback http:// for local tests)"
+    )
+
+
+class _SafePackRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_pack_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def resolve_pack(
+    hw: Dict[str, Any], prior: Dict[str, Any], args: argparse.Namespace
+) -> Optional[Dict[str, Any]]:
+    """Resolve the .basalt pack for this hardware's free-VRAM rung.
+
+    Source precedence: CLI (--pack-file / --pack-url, mutually exclusive),
+    env (BARBATOS_PACK_FILE / BARBATOS_PACK_URL), then registry model_target
+    (primary_pack_url / primary_pack_file). Expected SHA-256 comes from
+    --pack-sha256, BARBATOS_PACK_SHA256, or primary_pack_sha256.
+
+    Returns None when no source is configured and packs are not required
+    (registry rows without a pinned pack keep the MOD-19 behaviour). Raises
+    ValueError when a source exists but is unpinned/invalid, below the
+    smallest rung, or would leave less than safety_envelope.min_free_vram_gib.
+    """
+    mt = prior.get("model_target", {}) or {}
+    cli_url = getattr(args, "pack_url", None)
+    cli_local = getattr(args, "pack_file", None)
+    if cli_url and cli_local:
+        raise ValueError("pass either --pack-url or --pack-file, not both")
+    env_url = os.environ.get("BARBATOS_PACK_URL")
+    env_local = os.environ.get("BARBATOS_PACK_FILE")
+
+    url: Optional[str] = None
+    local: Optional[str] = None
+    if cli_local:
+        local = str(cli_local)
+    elif cli_url:
+        url = str(cli_url)
+    elif env_local:
+        local = str(env_local)
+    elif env_url:
+        url = str(env_url)
+    elif mt.get("primary_pack_url"):
+        url = str(mt.get("primary_pack_url"))
+    elif mt.get("primary_pack_file") or mt.get("primary_pack_path"):
+        local = str(mt.get("primary_pack_file") or mt.get("primary_pack_path"))
+
+    expected = (
+        getattr(args, "pack_sha256", None)
+        or os.environ.get("BARBATOS_PACK_SHA256")
+        or mt.get("primary_pack_sha256")
+    )
+    free_override = getattr(args, "free_vram_gib", None)
+    free = float(free_override) if free_override is not None else _free_vram_gib(hw)
+    if not url and not local:
+        if getattr(args, "require_pack", False):
+            raise ValueError(
+                f"no .basalt pack source for '{prior['profile_id']}': pass "
+                "--pack-url/--pack-file or pin model_target.primary_pack_url"
+            )
+        return None
+    if url:
+        _validate_pack_url(url)
+    if free <= 0:
+        raise ValueError(
+            f"free VRAM is {free:g} GiB (unavailable/zero); failing closed "
+            "(pass --free-vram-gib to override)"
+        )
+    rung = select_vram_rung(free)
+    if rung is None:
+        raise ValueError(f"free VRAM {free:g} GiB is below the smallest {VRAM_RUNGS[-1][1]} rung")
+    cleaned_expected = expected.strip().lower() if isinstance(expected, str) else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", cleaned_expected):
+        raise ValueError(
+            f"pack for '{prior['profile_id']}' has missing or invalid 64-hex SHA-256: "
+            "pass --pack-sha256 or pin model_target.primary_pack_sha256 "
+            "(never launch on an unverified pack)"
+        )
+    envelope = prior.get("safety_envelope", {}) or {}
+    try:
+        min_free = float(envelope.get("min_free_vram_gib", 0.0))
+    except (TypeError, ValueError):
+        min_free = 0.0
+    if free < min_free:
+        raise ValueError(
+            f"free VRAM {free:g} GiB below safety envelope min_free_vram_gib "
+            f"{min_free:g} for '{prior['profile_id']}'"
+        )
+    if url:
+        raw_name = pathlib.PurePosixPath(urllib.parse.urlparse(url).path).name or "pack.basalt"
+    else:
+        raw_name = pathlib.Path(str(local)).name or "pack.basalt"
+    if raw_name in ("", ".", "..") or "/" in raw_name or "\\" in raw_name:
+        raise ValueError(f"invalid pack filename derived from source: {raw_name!r}")
+    filename = raw_name if raw_name.endswith(".basalt") else f"{raw_name}.basalt"
+    pack_dir = (
+        pathlib.Path(getattr(args, "pack_dir", None) or os.environ.get("BARBATOS_PACK_DIR") or "").expanduser()
+        if getattr(args, "pack_dir", None) or os.environ.get("BARBATOS_PACK_DIR")
+        else pathlib.Path(getattr(args, "config_dir")).expanduser() / "packs"
+    )
+    raw_max_bytes = getattr(args, "max_pack_bytes", None)
+    max_bytes = DEFAULT_MAX_PACK_BYTES if raw_max_bytes is None else int(raw_max_bytes)
+    if max_bytes <= 0:
+        raise ValueError("--max-pack-bytes must be positive")
+    return {
+        "rung": rung,
+        "url": url,
+        "local_source": local,
+        "expected_sha256": cleaned_expected,
+        "filename": filename,
+        "dest": str(pack_dir / filename),
+        "profile_id": prior["profile_id"],
+        "max_bytes": max_bytes,
+    }
+
+
+def fetch_and_verify_pack(spec: Dict[str, Any]) -> pathlib.Path:
+    """Download/copy the pack to spec['dest'] and verify SHA-256 before it lands.
+
+    Bytes go to a same-dir temp file and are only os.replace()'d into place
+    after the hash matches; a mismatch raises ValueError and leaves any
+    previously verified dest untouched. A dest that already verifies is reused.
+    """
+    dest = pathlib.Path(spec["dest"])
+    expected = str(spec["expected_sha256"]).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError(f"invalid 64-hex SHA-256 pin: {spec['expected_sha256']!r}")
+    raw_max_bytes = spec.get("max_bytes")
+    max_bytes = DEFAULT_MAX_PACK_BYTES if raw_max_bytes is None else int(raw_max_bytes)
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if spec.get("url"):
+        _validate_pack_url(str(spec["url"]))
+    if dest.exists():
+        try:
+            if _sha256_file(dest).lower() == expected:
+                return dest
+        except OSError:
+            pass
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    digest = hashlib.sha256()
+    total_bytes = 0
+    try:
+        if spec.get("local_source"):
+            src = pathlib.Path(spec["local_source"]).expanduser()
+            if not src.is_file():
+                raise ValueError(f"pack source not found: {src}")
+            with src.open("rb") as fh, open(tmp, "wb") as out:
+                while chunk := fh.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise ValueError(
+                            f"pack exceeds max_bytes={max_bytes} (read {total_bytes} bytes)"
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+        elif spec.get("url"):
+            opener = urllib.request.build_opener(_SafePackRedirectHandler)
+            req = urllib.request.Request(str(spec["url"]), headers={"User-Agent": "barbatos-install"})
+            with opener.open(req, timeout=300) as resp, open(tmp, "wb") as out:
+                _validate_pack_url(resp.geturl())
+                content_len = resp.headers.get("Content-Length")
+                if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                    raise ValueError(
+                        f"pack Content-Length {content_len} exceeds max_bytes={max_bytes}"
+                    )
+                while chunk := resp.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise ValueError(
+                            f"pack download exceeded max_bytes={max_bytes} (read {total_bytes} bytes)"
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+        else:  # pragma: no cover - resolve_pack guarantees one source
+            raise ValueError("pack spec has neither url nor local_source")
+    except (OSError, urllib.error.URLError) as exc:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"failed fetching pack from {spec.get('url') or spec.get('local_source')}: {exc}") from exc
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    actual = digest.hexdigest().lower()
+    if actual != expected:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(
+            f"pack SHA-256 mismatch for '{spec['profile_id']}': expected={expected} computed={actual}"
+        )
+    os.replace(tmp, dest)
+    return dest
+
+
+# ---------------------------------------------------------------------------
 # bootstrap
 # ---------------------------------------------------------------------------
 
@@ -268,6 +516,37 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         )
         return EXIT_SHA_MISMATCH
 
+    # MOD-807 Step 2: pick the .basalt pack by free-VRAM rung and SHA-256
+    # verify it BEFORE writing anything, so serve is never launched on an
+    # unverified pack/profile. Dry-run resolves only (no download/write).
+    try:
+        pack_spec = resolve_pack(hw, prior, args)
+    except ValueError as exc:
+        print(f"error: pack selection failed: {exc}", file=sys.stderr)
+        return EXIT_SHA_MISMATCH if "SHA-256" in str(exc) else EXIT_VALIDATION
+    pack_info: Optional[Dict[str, Any]] = None
+    if pack_spec is not None:
+        pack_info = {
+            "rung": pack_spec["rung"],
+            "filename": pack_spec["filename"],
+            "dest": pack_spec["dest"],
+            "source": pack_spec.get("url") or pack_spec.get("local_source"),
+            "expected_sha256": pack_spec["expected_sha256"],
+            "verified": False,
+        }
+        if not args.dry_run:
+            try:
+                fetched = fetch_and_verify_pack(pack_spec)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return EXIT_SHA_MISMATCH if "SHA-256" in str(exc) else EXIT_VALIDATION
+            pack_info["verified"] = True
+            pack_info["path"] = str(fetched)
+            provenance = prior.setdefault("provenance", {})
+            provenance["pack_path"] = str(fetched)
+            provenance["pack_sha256"] = pack_spec["expected_sha256"]
+            provenance["pack_rung"] = pack_spec["rung"]
+
     config_dir = pathlib.Path(args.config_dir).expanduser()
     active_path = config_dir / ACTIVE_PROFILE_NAME
     ceiling_path = config_dir / TURBOFIT_CEILING_NAME
@@ -294,6 +573,11 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         written = [str(active_path), str(ceiling_path)]
 
     next_command = f"barbatos serve --profile {active_path}"
+    effective_free = (
+        float(getattr(args, "free_vram_gib"))
+        if getattr(args, "free_vram_gib", None) is not None
+        else _free_vram_gib(hw)
+    )
     summary = {
         "step": "bootstrap",
         "dry_run": bool(args.dry_run),
@@ -303,6 +587,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         "matched_via": _matched_via(hw, prior),
         "prior_status": prior.get("provenance", {}).get("status"),
         "sha256": sha256,
+        "free_vram_gib": effective_free,
+        "vram_rung": pack_info["rung"] if pack_info else select_vram_rung(effective_free),
+        "pack": pack_info,
         "config_dir": str(config_dir),
         "written": written,
         "paths": {
@@ -885,41 +1172,6 @@ def cmd_background_hillclimb(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # fetch-pack (Public Hugging Face download + fail-closed SHA-256 verification)
 # ---------------------------------------------------------------------------
-
-
-def _sha256_file(path: pathlib.Path, chunk_bytes: int = 1024 * 1024) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            buf = f.read(chunk_bytes)
-            if not buf:
-                break
-            h.update(buf)
-    return h.hexdigest().lower()
-
-
-def _validate_pack_url(url: str) -> None:
-    """Allow https:// URLs or loopback http:// URLs (for local tests) only."""
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if scheme == "https":
-        if not host:
-            raise ValueError(f"pack URL missing host: {url}")
-        return
-    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
-        return
-    raise ValueError(
-        f"unsupported pack URL scheme/host '{url}': require https:// (or loopback http:// for local tests)"
-    )
-
-
-class _SafePackRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        _validate_pack_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def _resolve_expected_sha256(
     explicit_sha: Optional[str],
     sha256_url: Optional[str],
@@ -1231,6 +1483,13 @@ def build_parser() -> argparse.ArgumentParser:
     boot.add_argument("--profile-id", default=None, help="Explicit profile_id override from the registry")
     boot.add_argument("--dry-run", action="store_true", help="Match and report without writing config files")
     boot.add_argument("--json", action="store_true", help="Emit a single machine-readable JSON summary line")
+    boot.add_argument("--pack-url", default=None, help="Download .basalt pack from this URL (overrides registry primary_pack_url)")
+    boot.add_argument("--pack-file", default=None, help="Use this local .basalt file instead of downloading")
+    boot.add_argument("--pack-sha256", default=None, help="Pinned SHA-256 for the pack (overrides registry primary_pack_sha256)")
+    boot.add_argument("--pack-dir", default=None, help="Directory for verified packs (default: <config-dir>/packs)")
+    boot.add_argument("--require-pack", action="store_true", help="Fail if no pack source is configured (registry or CLI)")
+    boot.add_argument("--free-vram-gib", type=float, default=None, help="Override probed free VRAM for rung selection (testing/headless)")
+    boot.add_argument("--max-pack-bytes", type=int, default=DEFAULT_MAX_PACK_BYTES, help=f"Maximum pack download/copy bytes (default: {DEFAULT_MAX_PACK_BYTES})")
     boot.set_defaults(func=cmd_bootstrap)
 
     idle = sub.add_parser("idle-check", help="Report whether the GPU is idle/safe for background hillclimbing")
