@@ -70,6 +70,15 @@ extern "C" {
         out_bf16: i32,
     ) -> i32;
 
+    /// Prewarms a BF16xBF16->F32 cublasLt Tensor Core GEMM bucket (must be called
+    /// before CUDA Graph capture). Idempotent.
+    pub fn barbatos_glimmer_lt_bf16_prewarm(
+        ctx: *mut BarbatosGlimmerLtCtx,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+    ) -> i32;
+
     // ---- 2. Weight conversion (load time) ----
     /// Linear E2M1 code bytes: `out_dim * (in_dim / 2)`.
     pub fn barbatos_glimmer_lt_weight_codes_bytes(out_dim: i32, in_dim: i32) -> usize;

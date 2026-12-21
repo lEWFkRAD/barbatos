@@ -1009,14 +1009,94 @@ struct LtPlan {
     LtPlan* next;
 };
 
+struct Bf16Plan {
+    int32_t rows;
+    int32_t out_dim;
+    int32_t in_dim;
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t lA;
+    cublasLtMatrixLayout_t lB;
+    cublasLtMatrixLayout_t lC;
+    cublasLtMatmulAlgo_t algo;
+    size_t ws_used;
+    Bf16Plan* next;
+};
+
 struct BarbatosGlimmerLtCtx {
     cublasLtHandle_t lt;
     void* workspace;
     size_t workspace_bytes;
     float* d_zero;   // device 0.0f (beta)
+    float* d_one;    // device 1.0f (alpha for BF16 GEMM)
     float* d_alpha;  // internal alpha slot (used when caller passes d_alpha_tmp == NULL)
     LtPlan* plans;
+    Bf16Plan* bf16_plans;
 };
+
+static void bf16_plan_free(Bf16Plan* p) {
+    if (!p) return;
+    if (p->desc) cublasLtMatmulDescDestroy(p->desc);
+    if (p->lA) cublasLtMatrixLayoutDestroy(p->lA);
+    if (p->lB) cublasLtMatrixLayoutDestroy(p->lB);
+    if (p->lC) cublasLtMatrixLayoutDestroy(p->lC);
+    delete p;
+}
+
+static Bf16Plan* bf16_plan_find(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim) {
+    for (Bf16Plan* p = ctx->bf16_plans; p; p = p->next) {
+        if (p->rows == rows && p->out_dim == out_dim && p->in_dim == in_dim) return p;
+    }
+    return nullptr;
+}
+
+static Bf16Plan* bf16_plan_build(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim) {
+    Bf16Plan tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    cublasStatus_t st = cublasLtMatmulDescCreate(&tmp.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st != CUBLAS_STATUS_SUCCESS) return nullptr;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    int32_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+    st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(tmp.desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulDescDestroy(tmp.desc);
+        return nullptr;
+    }
+    st = cublasLtMatrixLayoutCreate(&tmp.lA, CUDA_R_16BF, in_dim, out_dim, in_dim);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&tmp.lB, CUDA_R_16BF, in_dim, rows, in_dim);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&tmp.lC, CUDA_R_32F, out_dim, rows, out_dim);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        if (tmp.lA) cublasLtMatrixLayoutDestroy(tmp.lA);
+        if (tmp.lB) cublasLtMatrixLayoutDestroy(tmp.lB);
+        cublasLtMatmulDescDestroy(tmp.desc);
+        return nullptr;
+    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    size_t ws_bytes = ctx->workspace_bytes;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    st = cublasLtMatmulAlgoGetHeuristic(ctx->lt, tmp.desc, tmp.lA, tmp.lB, tmp.lC, tmp.lC, pref, 1, &heur, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS || returned == 0 || heur.state != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatrixLayoutDestroy(tmp.lC);
+        cublasLtMatrixLayoutDestroy(tmp.lB);
+        cublasLtMatrixLayoutDestroy(tmp.lA);
+        cublasLtMatmulDescDestroy(tmp.desc);
+        return nullptr;
+    }
+    Bf16Plan* p = new Bf16Plan(tmp);
+    p->rows = rows;
+    p->out_dim = out_dim;
+    p->in_dim = in_dim;
+    p->algo = heur.algo;
+    p->ws_used = heur.workspaceSize;
+    p->next = ctx->bf16_plans;
+    ctx->bf16_plans = p;
+    return p;
+}
 
 static void lt_plan_free(LtPlan* p) {
     if (!p) return;
@@ -1138,6 +1218,9 @@ static bool lt_select_best_algo(
     *best_algo = cands[0].algo;
     *best_ws = cands[0].workspaceSize;
     if (n_cands == 1 || !lt_autotune_enabled()) return true;
+    // Only empirically autotune fixed hot decode/verify tiles (M in {16,32,48,64} BF16),
+    // never dynamic unbucketed commit/prefill shapes that would stall live requests.
+    if (!actual_bf16 || (m_c & 15) != 0 || m_c <= 0 || m_c > 64) return true;
 
     // Skip tuning for huge LMHead-sized outputs only if memory is tight; otherwise tune everything.
     cublasLtMatmulAlgo_t cached{};
@@ -1420,18 +1503,23 @@ BarbatosGlimmerLtCtx* barbatos_glimmer_lt_create(size_t workspace_bytes) {
         return nullptr;
     }
     if (cudaMalloc(&ctx->d_zero, 4u) != cudaSuccess ||
+        cudaMalloc(&ctx->d_one, 4u) != cudaSuccess ||
         cudaMalloc(&ctx->d_alpha, 4u) != cudaSuccess) {
         if (ctx->d_zero) cudaFree(ctx->d_zero);
+        if (ctx->d_one) cudaFree(ctx->d_one);
         if (ctx->d_alpha) cudaFree(ctx->d_alpha);
         cudaFree(ctx->workspace);
         delete ctx;
         return nullptr;
     }
     const float zero = 0.0f;
+    const float one = 1.0f;
     cudaMemcpy(ctx->d_zero, &zero, 4u, cudaMemcpyHostToDevice);
+    cudaMemcpy(ctx->d_one, &one, 4u, cudaMemcpyHostToDevice);
     cudaMemcpy(ctx->d_alpha, &zero, 4u, cudaMemcpyHostToDevice);
     if (cublasLtCreate(&ctx->lt) != CUBLAS_STATUS_SUCCESS) {
         cudaFree(ctx->d_zero);
+        cudaFree(ctx->d_one);
         cudaFree(ctx->d_alpha);
         cudaFree(ctx->workspace);
         delete ctx;
@@ -1449,11 +1537,78 @@ void barbatos_glimmer_lt_destroy(BarbatosGlimmerLtCtx* ctx) {
         lt_plan_free(p);
         p = n;
     }
+    Bf16Plan* bp = ctx->bf16_plans;
+    while (bp) {
+        Bf16Plan* n = bp->next;
+        bf16_plan_free(bp);
+        bp = n;
+    }
     if (ctx->lt) cublasLtDestroy(ctx->lt);
     if (ctx->d_zero) cudaFree(ctx->d_zero);
+    if (ctx->d_one) cudaFree(ctx->d_one);
     if (ctx->d_alpha) cudaFree(ctx->d_alpha);
     if (ctx->workspace) cudaFree(ctx->workspace);
     delete ctx;
+}
+
+int32_t barbatos_glimmer_lt_bf16_prewarm(
+    BarbatosGlimmerLtCtx* ctx,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim) {
+    if (!ctx || rows <= 0 || out_dim <= 0 || in_dim <= 0 ||
+        rows > BARBATOS_GLIMMER_LT_MAX_DIM || out_dim > BARBATOS_GLIMMER_LT_MAX_DIM ||
+        in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    if (bf16_plan_find(ctx, rows, out_dim, in_dim)) return BARBATOS_GLIMMER_LT_OK;
+    return bf16_plan_build(ctx, rows, out_dim, in_dim) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+}
+
+int32_t barbatos_glimmer_lt_bf16_gemm_f32(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    uint16_t* x_bf16_scratch,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream) {
+    if (!ctx || !w_bf16 || !x_f32 || !x_bf16_scratch || !out_f32 ||
+        rows <= 0 || out_dim <= 0 || in_dim <= 0 ||
+        rows > BARBATOS_GLIMMER_LT_MAX_DIM || out_dim > BARBATOS_GLIMMER_LT_MAX_DIM ||
+        in_dim > BARBATOS_GLIMMER_LT_MAX_DIM) {
+        return BARBATOS_GLIMMER_LT_ERR_ARG;
+    }
+    cudaStream_t s = (cudaStream_t)stream;
+    Bf16Plan* p = bf16_plan_find(ctx, rows, out_dim, in_dim);
+    if (!p) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaError_t ce = cudaStreamIsCapturing(s, &cap);
+        if (ce == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return BARBATOS_GLIMMER_LT_ERR_NOT_PREWARMED;
+        }
+        p = bf16_plan_build(ctx, rows, out_dim, in_dim);
+        if (!p) return BARBATOS_GLIMMER_LT_ERR_CUBLAS;
+    }
+    const int64_t n_elems = (int64_t)rows * (int64_t)in_dim;
+    const int64_t n4 = n_elems >> 2;
+    const unsigned blocks = (unsigned)((n4 + 1 + 255) / 256);
+    k_lt_f32_to_bf16<<<blocks, 256, 0, s>>>(x_f32, x_bf16_scratch, n_elems);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return BARBATOS_GLIMMER_LT_ERR_CUDA;
+    cublasStatus_t st = cublasLtMatmul(
+        ctx->lt, p->desc,
+        ctx->d_one,
+        w_bf16, p->lA,
+        x_bf16_scratch, p->lB,
+        ctx->d_zero,
+        out_f32, p->lC,
+        out_f32, p->lC,
+        &p->algo,
+        ctx->workspace, p->ws_used, s);
+    return (st == CUBLAS_STATUS_SUCCESS) ? BARBATOS_GLIMMER_LT_OK : BARBATOS_GLIMMER_LT_ERR_CUBLAS;
 }
 
 int32_t barbatos_glimmer_lt_prewarm(
