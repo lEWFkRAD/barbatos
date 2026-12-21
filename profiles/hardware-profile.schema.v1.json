@@ -184,6 +184,7 @@
             "twin_reactor",
             "single_qwen4",
             "single_inkling",
+            "single_glimmer",
             "turbofit_fallback"
           ]
         },

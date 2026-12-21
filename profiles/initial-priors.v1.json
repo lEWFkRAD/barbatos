@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-08T01:33:55Z",
+  "generated_at": "2026-12-21T16:00:00Z",
   "lookup_rules": {
     "exact_match_keys": [
       "vendor",
@@ -1037,6 +1037,617 @@
           "max_ctx:4096",
           "kv_quant:q4_0",
           "turbofit:10gb-dense-4b"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3060-12g-qwen4-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); RTX 3060 12GB sm_86 partial-residency Qwen4 profile (10.0 GiB ceiling - 1.5 GiB reserve = 8.5 GiB expert budget)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "d0f426e320dee6383a0242124a015034bbbdc48634cd605f06089351c52191e9"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3060",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 12,
+        "bandwidth_gbps": 360,
+        "interconnect": "pcie4",
+        "host_ram_gib": 32,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Obliterated",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 16384,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": null,
+        "moe_m_tile": null,
+        "moe_expert_budget_gib": 8.5,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 10.0,
+        "min_free_vram_gib": 1.5,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "12gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:8192",
+          "kv_quant:q4_0",
+          "turbofit:12gb-dense"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3090-24g-qwen4-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); pending fenrir MOD-5 physical proof + Xid 62 1450MHz/250W guard",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "0e85a0e938d785a20bbad3c40708d631e442d0b542c5d3b0a8e8cf16e02fb0bd"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3090",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 24,
+        "bandwidth_gbps": 936,
+        "interconnect": "pcie4",
+        "host_ram_gib": 64,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Obliterated",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 32768,
+        "slots": 2,
+        "kv_quant": "fp8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "moe_expert_budget_gib": 18.0,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 20.5,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "24gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:16384",
+          "slots:1",
+          "turbofit:24gb-dense"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm120-rtxpro6000-96g-glimmer-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); Muse Glimmer 1.5 30B NVFP4 on Blackwell RTX PRO 6000 96GB",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "42ba6a6ea40d721fbf0068d53627ce7241f8393e9149eb087fe522581abfd55d"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_120",
+        "gpu_model": "RTX PRO 6000 Blackwell Workstation Edition",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 96,
+        "bandwidth_gbps": 1792,
+        "interconnect": "pcie5",
+        "host_ram_gib": 128,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_glimmer",
+        "primary_model": "Muse-Glimmer-1.5-30B-NVFP4",
+        "primary_quant": "NVFP4",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 131072,
+        "slots": 12,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 1024,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "12",
+          "BARBATOS_GLIMMER_MAX_CTX": "131072",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "1024"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 24.0,
+        "min_free_vram_gib": 8.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "96gb-dedicated",
+        "stepdown_ladder": [
+          "sm86-rtx3090-24g-glimmer-v1",
+          "turbofit:auto"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3090-24g-glimmer-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); Muse Glimmer 1.5 30B NVFP4 on RTX 3090 24GB (MOD-5 + Xid 62 guard)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "f2071fdffe160f1713336839d4c13dbe63c34dbf594c67d920fc45a2472c8682"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3090",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 24,
+        "bandwidth_gbps": 936,
+        "interconnect": "pcie4",
+        "host_ram_gib": 64,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_glimmer",
+        "primary_model": "Muse-Glimmer-1.5-30B-NVFP4",
+        "primary_quant": "NVFP4",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 32768,
+        "slots": 2,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "2",
+          "BARBATOS_GLIMMER_MAX_CTX": "32768",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "512"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 20.5,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "24gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:16384",
+          "slots:1",
+          "turbofit:24gb-dedicated"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3060-12g-glimmer-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); Muse Glimmer 1.5 30B NVFP4 partial-residency prior for RTX 3060 12GB",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "78ecb2ab13fe144b32ee92bc970f3f4649efadba166ab81e44b0ef5ddae3308c"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3060",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 12,
+        "bandwidth_gbps": 360,
+        "interconnect": "pcie4",
+        "host_ram_gib": 32,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_glimmer",
+        "primary_model": "Muse-Glimmer-1.5-30B-NVFP4",
+        "primary_quant": "NVFP4",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 8192,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": null,
+        "moe_m_tile": null,
+        "moe_expert_budget_gib": 8.5,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "1",
+          "BARBATOS_GLIMMER_MAX_CTX": "8192",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "512"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 10.0,
+        "min_free_vram_gib": 1.5,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "12gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:4096",
+          "turbofit:12gb-dense"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3080-10g-glimmer-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); Muse Glimmer 1.5 30B NVFP4 partial-residency prior for RTX 3080 10GB",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "9dcfbbf4ef02d98a1b75c838f9b5ff1d7c7ca28145611810447f1ccc02489719"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3080",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 10,
+        "bandwidth_gbps": 760,
+        "interconnect": "pcie4",
+        "host_ram_gib": 32,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_glimmer",
+        "primary_model": "Muse-Glimmer-1.5-30B-NVFP4",
+        "primary_quant": "NVFP4",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 8192,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": null,
+        "moe_m_tile": null,
+        "moe_expert_budget_gib": 6.5,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "1",
+          "BARBATOS_GLIMMER_MAX_CTX": "8192",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "512"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 8.0,
+        "min_free_vram_gib": 1.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "10gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:4096",
+          "turbofit:10gb-dense-4b"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "apple-m4pro-24g-glimmer-metal-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "MOD-874 matrix prior (2026-12-21); Muse Glimmer 1.5 30B NVFP4 sparse-mmap prior on Apple M4 Pro 24GB Metal",
+        "engine_commit": null,
+        "recorded_at": "2026-12-21T16:00:00Z",
+        "profile_sha256": "7a36147a163cfb27756ee544acdd0cc3c8a9161e5cb7b30207b465cd637f605c"
+      },
+      "hardware_fingerprint": {
+        "vendor": "apple",
+        "backend": "barbatos-metal",
+        "arch_tag": "apple_m4",
+        "gpu_model": "Apple M4 Pro",
+        "gpu_count": 1,
+        "mem_class": "unified",
+        "vram_gib": 24,
+        "bandwidth_gbps": 273,
+        "interconnect": "unified_fabric",
+        "host_ram_gib": 24,
+        "driver_min": null,
+        "cuda_min": null,
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "int8",
+          "nvfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_glimmer",
+        "primary_model": "Muse-Glimmer-1.5-30B-NVFP4",
+        "primary_quant": "NVFP4-sparse-mmap",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 16384,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": false,
+        "prefill_chunk_rows": 256,
+        "qsa_split_k": 32,
+        "moe_m_tile": null,
+        "tir_enabled": false,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_GLIMMER_MAX_SLOTS": "1",
+          "BARBATOS_GLIMMER_MAX_CTX": "16384",
+          "BARBATOS_GLIMMER_PREFILL_CHUNK": "256"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 20.0,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 15.0,
+        "max_temp_c": 95,
+        "turbofit_ceiling_tier": "24gb-unified",
+        "stepdown_ladder": [
+          "max_ctx:8192",
+          "turbofit:24gb-unified"
         ]
       },
       "scorecard": {
