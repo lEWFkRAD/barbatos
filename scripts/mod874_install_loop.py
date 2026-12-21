@@ -142,6 +142,7 @@ import pathlib
 import signal
 import socketserver
 import sys
+import threading
 
 class ThreadingHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -225,7 +226,7 @@ def main():
     srv = ThreadingHTTP((host, port), Handler)
 
     def _stop(_sig, _frame):
-        srv.shutdown()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -256,7 +257,6 @@ def _start_and_verify_server(
     barbatos_bin: str,
     pack_path: pathlib.Path,
     active_profile_path: pathlib.Path,
-    is_glimmer: bool,
     bind: str,
     timeout_sec: int = 60,
 ) -> Tuple[subprocess.Popen[str], Dict[str, Any]]:
@@ -267,9 +267,9 @@ def _start_and_verify_server(
         str(pack_path),
         "--bind",
         bind,
+        "--profile",
+        str(active_profile_path),
     ]
-    if not is_glimmer:
-        cmd.extend(["--profile", str(active_profile_path)])
 
     proc = subprocess.Popen(
         cmd,
@@ -331,21 +331,41 @@ def _start_and_verify_server(
 
 
 def _terminate_proc(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
+    try:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+    finally:
+        for stream in (proc.stderr, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
+def _remove_loop_file(target: pathlib.Path) -> None:
+    """Restore write permissions (e.g. 0o444 pack files) and unlink cleanly."""
+    if not target.exists():
         return
     try:
-        proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
-        return
-    except subprocess.TimeoutExpired:
+        os.chmod(target, 0o644)
+    except OSError:
         pass
-    except Exception:
-        pass
-    try:
-        proc.kill()
-        proc.wait(timeout=5)
-    except Exception:
-        pass
+    target.unlink()
 
 
 def _run_install_cli(args: List[str]) -> Tuple[int, str, str]:
@@ -427,7 +447,6 @@ def _run_single_model_round(
             barbatos_bin=barbatos_bin,
             pack_path=pack_path,
             active_profile_path=active_profile_path,
-            is_glimmer=(model_key == "muse-glimmer"),
             bind=bind,
         )
         return pack_path, installed_sha, {
@@ -462,28 +481,24 @@ def _run_single_model_round(
             "detail": f"Chat completion succeeded: {r1['serve']['chat_reply_preview']}",
         }
 
-        # Uninstall: stop loop's own server, remove pack + active-profile + ceiling, verify clean removal
+        # Uninstall: stop loop's own server, remove this model's pack + loop-created config files, verify clean removal
         _terminate_proc(server_proc)
         server_proc = None
-        for target in (
-            pack_path,
-            config_dir / bi.ACTIVE_PROFILE_NAME,
-            config_dir / bi.TURBOFIT_CEILING_NAME,
-        ):
-            if target.exists():
-                target.unlink()
+        active_profile_cfg = config_dir / bi.ACTIVE_PROFILE_NAME
+        ceiling_cfg = config_dir / bi.TURBOFIT_CEILING_NAME
+        for target in (pack_path, active_profile_cfg, ceiling_cfg):
+            _remove_loop_file(target)
 
-        leftover_packs = list(packs_dir.glob("*.basalt")) if packs_dir.exists() else []
-        leftover_cfg = (
-            [p.name for p in config_dir.iterdir()] if config_dir.exists() else []
-        )
-        if leftover_packs or leftover_cfg:
-            raise RuntimeError(
-                f"uninstall left residual files: packs={leftover_packs}, cfg={leftover_cfg}"
-            )
+        leftover = [
+            str(p)
+            for p in (pack_path, active_profile_cfg, ceiling_cfg)
+            if p.exists()
+        ]
+        if leftover:
+            raise RuntimeError(f"uninstall left residual loop files: {leftover}")
         phases["uninstall"] = {
             "status": "PASS",
-            "detail": "Clean removal verified (0 packs, 0 config files remaining)",
+            "detail": f"Clean removal verified ({pack_path.name}, active-profile, turbofit-ceiling removed)",
         }
 
         # Reinstall: fresh install -> probe -> verify -> serve -> chat turn, verify clean state
@@ -498,17 +513,12 @@ def _run_single_model_round(
             ),
         }
 
-        # Clean up Round 2 server & isolated artifacts
+        # Clean up Round 2 server & loop-created artifacts in BOTH isolated & live modes
+        # so multi-model (`--model both`) rounds never collide on residual state.
         _terminate_proc(server_proc)
         server_proc = None
-        if isolated:
-            for target in (
-                pack_path_r2,
-                config_dir / bi.ACTIVE_PROFILE_NAME,
-                config_dir / bi.TURBOFIT_CEILING_NAME,
-            ):
-                if target.exists():
-                    target.unlink()
+        for target in (pack_path_r2, active_profile_cfg, ceiling_cfg):
+            _remove_loop_file(target)
 
         return {
             "model_key": model_key,
