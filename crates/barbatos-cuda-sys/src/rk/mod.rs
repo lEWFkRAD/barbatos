@@ -6,6 +6,7 @@
 //! primary context, streams and graph capture, so both versions can run in one stream.
 
 pub mod glimmer;
+pub mod glimmer_cublaslt;
 pub mod glimmer_fa2;
 pub mod switch;
 
@@ -155,8 +156,9 @@ pub(crate) use launch;
 /// Loads the module and resolves every kernel. Call once after device init and before any graph
 /// capture, so a bad cubin fails at startup.
 pub fn preload() -> Result<usize, (&'static str, i32)> {
-    for k in glimmer::ALL {
+    let direct = [glimmer::ALL, glimmer_cublaslt::ALL].concat();
+    for k in &direct {
         k.resolve().map_err(|e| (k.name, e))?;
     }
-    Ok(glimmer::ALL.len() + glimmer_fa2::preload()?)
+    Ok(direct.len() + glimmer_fa2::preload()?)
 }

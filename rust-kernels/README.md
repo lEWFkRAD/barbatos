@@ -7,6 +7,7 @@ An experimental port of `cuda/src/*.cu` to Rust with
 | --- | --- | --- | --- |
 | `glimmer_ops.cu` | `device/src/glimmer_ops.rs` | 24 | bit-exact, speed parity |
 | `glimmer_fa2_prefill.cu` | `device/src/glimmer_fa2.rs` | 17 | bit-exact, speed parity |
+| `glimmer_cublaslt.cu` | `device/src/glimmer_cublaslt.rs` | 20 | bit-exact, speed parity; the low-row GEMV and the scale/pad/convert helpers are launched from C++ cuBLASLt entry points and still run in C++ |
 | everything else | | | not started |
 
 `barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32` launches kernels from `qwen4_nvfp4_dense.cu`, so
@@ -72,3 +73,9 @@ Each of these cost real time or real bits on the first file.
    index register arrays dynamically, which moves them to local memory. This alone was 5 to 11x.
 10. **Every kernel launched from Rust needs `pdl_wait`**, even if the C++ one has none. The Rust
     launcher always allows an early start; the C++ prefill path launches without it.
+11. **Use the hardware encoders** (`e2m1x2_encode_hw`, `e4m3_encode_hw`) where the C++ calls
+    `__nv_cvt_*`. The software versions round ties differently, and random test data never lands on a
+    tie, so test ties explicitly.
+12. **Do not read the block size at run time in a loop stride.** It blocks unrolling (up to 2x).
+13. **Check that a sanitizer run was real.** It can print `Device not supported` and still end with a
+    clean-looking summary.

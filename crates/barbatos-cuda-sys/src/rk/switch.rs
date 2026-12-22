@@ -7,8 +7,8 @@
 //! mid-process would silently mix the two.
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
-use super::glimmer as rust;
-use crate::ffi::glimmer as cpp;
+use super::{glimmer as rust, glimmer_cublaslt as rust_lt};
+use crate::ffi::{glimmer as cpp, glimmer_cublaslt as cpp_lt};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -210,4 +210,75 @@ fa2_switch! {
         n_head: i32,
         max_splits: i32,
     ) -> usize;
+}
+
+macro_rules! switch_lt {
+    ($($(#[$m:meta])* fn $f:ident($($a:ident: $t:ty),+ $(,)?);)+) => {$(
+        pub unsafe fn $f($($a: $t),+) -> i32 {
+            unsafe { if enabled() { rust_lt::$f($($a),+) } else { cpp_lt::$f($($a),+) } }
+        }
+    )+};
+}
+
+switch_lt! {
+    fn barbatos_glimmer_lt_convert_weight(
+        w_36b_nvfp4: *const c_void, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        out_dim: i32, in_dim: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_lt_quant_f32(
+        x_f32: *const f32, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        dst_a_gscale_dev: *mut f32, rows: i32, k: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_lt_swiglu_quant_f32(
+        gate_up_f32: *const f32, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        dst_gscale_dev: *mut f32, rows: i32, n_ff: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_lt_swiglu_quant_bf16(
+        gate_up_bf16: *const c_void, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        dst_gscale_dev: *mut f32, rows: i32, n_ff: i32, stream: *mut c_void,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn barbatos_glimmer_lt_rmsnorm_quant_f32(
+        x_f32: *const f32, norm_w_f32: *const f32, eps: f32, static_a_gscale: f32,
+        x_norm_scratch_opt: *mut f32, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        dst_a_gscale_dev: *mut f32, rows: i32, k: i32, stream: *mut c_void,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+        gate_up_bf16: *const c_void, static_a_gscale: f32, dst_codes: *mut u8,
+        dst_swizzled_scales: *mut u8, dst_gscale_dev: *mut f32,
+        rows: i32, n_ff: i32, stream: *mut c_void,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+        sublayer_bf16: *const c_void, post_norm_w_f32: *const f32, ablate_v_f32: *const f32,
+        ablate_s_f32: *const f32, ablate_rank: i32, post_eps: f32, residual_inout_f32: *mut f32,
+        next_norm_w_f32: *const f32, next_eps: f32, static_next_gscale: f32,
+        x_norm_scratch_opt: *mut f32, dst_codes: *mut u8, dst_swizzled_scales: *mut u8,
+        dst_a_gscale_dev: *mut f32, rows: i32, k: i32, stream: *mut c_void,
+    );
+}
+
+// Host-only helpers (no launches): Rust arithmetic when enabled, C++ otherwise.
+pub fn barbatos_glimmer_lt_weight_codes_bytes(out_dim: i32, in_dim: i32) -> usize {
+    if enabled() { rust_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim) }
+    else { unsafe { cpp_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim) } }
+}
+pub fn barbatos_glimmer_lt_weight_scales_bytes(out_dim: i32, in_dim: i32) -> usize {
+    if enabled() { rust_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim) }
+    else { unsafe { cpp_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim) } }
+}
+pub fn barbatos_glimmer_lt_act_scratch_bytes(max_rows: i32, max_k: i32) -> usize {
+    if enabled() { rust_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k) }
+    else { unsafe { cpp_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k) } }
+}
+pub unsafe fn barbatos_glimmer_lt_scratch_layout(
+    max_rows: i32, max_k: i32,
+    codes_off: *mut usize, scales_off: *mut usize,
+    gscale_off: *mut usize, alpha_off: *mut usize, bf16_off: *mut usize,
+) {
+    unsafe {
+        if enabled() { rust_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
+        else { cpp_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
+    }
 }
