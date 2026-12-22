@@ -27,8 +27,12 @@ use crate::wrappers::{CudaError, Result};
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_RUST_GRAPHS")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+        let on = std::env::var("BARBATOS_RUST_GRAPHS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if on {
+            eprintln!("Rust CUDA graph shim active (BARBATOS_RUST_GRAPHS)");
+        }
+        on
     })
 }
 
