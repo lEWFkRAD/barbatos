@@ -6,6 +6,7 @@ An experimental port of `cuda/src/*.cu` to Rust with
 | C++ file | Rust | Entry points | State |
 | --- | --- | --- | --- |
 | `glimmer_ops.cu` | `device/src/glimmer_ops.rs` | 24 | bit-exact, speed parity |
+| `glimmer_fa2_prefill.cu` | `device/src/glimmer_fa2.rs` | 17 | bit-exact, speed parity |
 | everything else | | | not started |
 
 `barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32` launches kernels from `qwen4_nvfp4_dense.cu`, so
@@ -67,3 +68,7 @@ Each of these cost real time or real bits on the first file.
    kernels. Put the body in an `#[inline(always)]` generic function.
 8. **Put a barrier between reading a shared slot and reusing it.** The C++ sampler lacks two of
    these and racecheck reports it.
+9. **Expand fragment loops with a literal index** (`rep!` in `glimmer_fa2.rs`). Partly rolled loops
+   index register arrays dynamically, which moves them to local memory. This alone was 5 to 11x.
+10. **Every kernel launched from Rust needs `pdl_wait`**, even if the C++ one has none. The Rust
+    launcher always allows an early start; the C++ prefill path launches without it.
