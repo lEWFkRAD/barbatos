@@ -8,6 +8,8 @@ links = "barbatos_cuda"
 default = ["inkling2"]
 inkling2 = []
 cpu-stub = []
+# Embed and expose the Rust GPU kernels from ../../rust-kernels (build them first).
+rust-kernels = []
 
 [dependencies]
 thiserror.workspace = true

@@ -1,0 +1,107 @@
+//! Runtime choice between the C++ and Rust versions of each ported entry point.
+//!
+//! `crate::ffi` re-exports these over the raw C declarations when the `rust-kernels` feature is on,
+//! so engine code does not change. The default is C++; set `BARBATOS_RUST_KERNELS=1` for Rust.
+//!
+//! The choice is read once. CUDA graphs bake in whichever kernel they captured, so switching
+//! mid-process would silently mix the two.
+#![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+
+use super::glimmer as rust;
+use crate::ffi::glimmer as cpp;
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+/// Whether ported entry points run the Rust kernels in this process.
+pub fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BARBATOS_RUST_KERNELS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    })
+}
+
+macro_rules! switch {
+    ($(fn $f:ident($($a:ident: $t:ty),+ $(,)?);)+) => {$(
+        pub unsafe fn $f($($a: $t),+) -> i32 {
+            unsafe { if enabled() { rust::$f($($a),+) } else { cpp::$f($($a),+) } }
+        }
+    )+};
+}
+
+switch! {
+    fn barbatos_glimmer_embed_rmsnorm_f32(
+        embd_nvfp4: *const c_void, embd_gscale: f32, token_ids: *const i32, out_f32: *mut f32,
+        rows: i32, n_embd: i32, n_vocab: i32, eps: f32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_rmsnorm_f32(
+        x: *const f32, weight_f32: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32,
+        stream: *mut c_void,
+    );
+    fn barbatos_glimmer_bf16_to_f32(
+        in_bf16: *const u16, out_f32: *mut f32, n: i64, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_post_ablate_rmsnorm_add_f32(
+        sublayer_out: *const f32, post_norm_w: *const f32, ablate_v: *const f32, ablate_s: *const f32,
+        ablate_rank: i32, residual_inout: *mut f32, rows: i32, dim: i32, post_eps: f32,
+        stream: *mut c_void,
+    );
+    fn barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32(
+        sublayer_out_bf16: *const u16, post_norm_w: *const f32, ablate_v: *const f32,
+        ablate_s: *const f32, ablate_rank: i32, residual_inout: *mut f32, rows: i32, dim: i32,
+        post_eps: f32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_qk_norm_rope_kv_write_f32(
+        q_inout: *mut f32, k_inout: *mut f32, v_in: *const f32, slot_ids: *const i32,
+        positions: *const i32, slot_k_ptrs: *const u64, slot_v_ptrs: *const u64, rows: i32,
+        n_head: i32, n_head_kv: i32, head_dim: i32, rms_eps: f32, qk_scale_factor: f32,
+        rope_theta: f32, is_swa: i32, kv_cap: i32, kv_nvfp4: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32(
+        qkvg_f32: *const f32, q_out: *mut f32, gate_out: *mut f32, slot_ids: *const i32,
+        positions: *const i32, slot_k_ptrs: *const u64, slot_v_ptrs: *const u64, rows: i32,
+        n_head: i32, n_head_kv: i32, head_dim: i32, rms_eps: f32, qk_scale_factor: f32,
+        rope_theta: f32, is_swa: i32, kv_cap: i32, kv_nvfp4: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16(
+        qkvg_bf16: *const u16, q_out: *mut f32, gate_out: *mut f32, slot_ids: *const i32,
+        positions: *const i32, slot_k_ptrs: *const u64, slot_v_ptrs: *const u64, rows: i32,
+        n_head: i32, n_head_kv: i32, head_dim: i32, rms_eps: f32, qk_scale_factor: f32,
+        rope_theta: f32, is_swa: i32, kv_cap: i32, kv_nvfp4: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_gqa_attn_gate_f32(
+        q: *const f32, gate: *const f32, slot_ids: *const i32, positions: *const i32,
+        slot_k_ptrs: *const u64, slot_v_ptrs: *const u64, out: *mut f32, rows: i32, n_head: i32,
+        n_head_kv: i32, head_dim: i32, attn_scale: f32, is_swa: i32, sliding_window: i32, kv_cap: i32,
+        kv_nvfp4: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_gqa_attn_gate_splitk_f32(
+        q: *const f32, gate: *const f32, slot_ids: *const i32, positions: *const i32,
+        slot_k_ptrs: *const u64, slot_v_ptrs: *const u64, out: *mut f32, rows: i32, n_head: i32,
+        n_head_kv: i32, head_dim: i32, attn_scale: f32, is_swa: i32, sliding_window: i32, kv_cap: i32,
+        kv_nvfp4: i32, split_scratch: *mut c_void, max_splits: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_logits_softcap_f32(
+        logits_inout: *mut f32, rows: i32, n_vocab: i32, output_multiplier: f32, softcap: f32,
+        stream: *mut c_void,
+    );
+    fn barbatos_glimmer_argmax_f32(
+        logits: *const f32, out_ids: *mut i32, rows: i32, n_vocab: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_softcap_and_sample_f32(
+        logits: *const f32, out_ids: *mut i32, rows: i32, n_vocab: i32, output_multiplier: f32,
+        softcap: f32, sample_params_dev: *const c_void, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_softcap_and_sample_bf16(
+        logits_bf16: *const c_void, out_ids: *mut i32, rows: i32, n_vocab: i32, output_multiplier: f32,
+        softcap: f32, sample_params_dev: *const c_void, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_apply_penalties_bf16(
+        logits_bf16: *mut c_void, counts: *const i32, token_ids: *const i32, penalties: *const f32,
+        rows: i32, n_vocab: i32, max_per_row: i32, output_multiplier: f32, softcap: f32,
+        stream: *mut c_void,
+    );
+    fn barbatos_glimmer_apply_penalties_f32(
+        logits_f32: *mut f32, counts: *const i32, token_ids: *const i32, penalties: *const f32,
+        rows: i32, n_vocab: i32, max_per_row: i32, stream: *mut c_void,
+    );
+}
