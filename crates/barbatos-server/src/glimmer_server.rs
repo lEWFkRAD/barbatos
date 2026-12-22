@@ -1029,6 +1029,19 @@ fn build_tir_fsm(tir: &GlimmerTirRuntime, req: &GlimmerChatRequest) -> TirSessio
     TirSessionFsm::new(build_tir_session_config(tir, req))
 }
 
+/// Declared ATEM parameter types for this request, taken from the exact tool
+/// definitions rendered into the prompt (client tools plus native TIR kernel
+/// tools when active). Feeds `GlimmerTirDetector::set_param_types` so a
+/// parameter declared `string` is never JSON-coerced by the ATEM parser.
+fn atem_param_types(
+    req: &GlimmerChatRequest,
+    choice: &GlimmerToolChoice,
+    tir: &GlimmerTirRuntime,
+) -> barbatos_tir::glimmer_tir::ToolParamTypes {
+    let tools = tools_for_render_with_tir(req, choice, Some(tir));
+    barbatos_tir::glimmer_tir::tool_param_types(&tools)
+}
+
 fn is_intercepted(decision: &TirDispatchDecision) -> bool {
     matches!(
         decision,
@@ -3301,6 +3314,10 @@ async fn handle_chat_completions(
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<String>();
     let engine = Arc::clone(&state.engine);
     let tir_cfg = request_tir.clone();
+    // The request was validated earlier in the handler, so re-normalizing
+    // here cannot fail on input the handler accepted; Auto is the safe floor.
+    let stream_choice = normalize_tool_choice(req.tool_choice.as_ref()).unwrap_or(GlimmerToolChoice::Auto);
+    let atem_types = atem_param_types(&req, &stream_choice, &request_tir);
     let req_for_tir = req;
     tokio::spawn(async move {
         let mut parser =
@@ -3313,6 +3330,7 @@ async fn handle_chat_completions(
         let mut hops = 0usize;
         let mut intercepted_calls = 0u64;
         let mut tir = GlimmerTirDetector::new();
+        tir.set_param_types(atem_types.clone());
         if let Some(rcpt) = engine_req.pre_opened_recipient.as_deref() {
             let _ = tir.feed(&format!(" to={rcpt}<|message|>"));
         }
@@ -3459,6 +3477,7 @@ async fn handle_chat_completions(
                                             tir_hold.clear();
                                             saw_tool_call = false;
                                             tir = GlimmerTirDetector::new();
+                                            tir.set_param_types(atem_types.clone());
                                             // TIR continuation always ends with `<|start|>assistant`
                                             // (no pre-opened recipient), regardless of `thinking`.
                                             parser = GlimmerStreamParser::new();
