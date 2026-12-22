@@ -233,6 +233,15 @@ enum Cmd {
         #[arg(long)]
         profile_id: Option<String>,
     },
+    /// Start an embeddings-only server (MOD-1075 auxiliary lane): the real
+    /// Qwen3-Embedding encoder beside a generation server, no generation model.
+    ServeEmbeddings {
+        /// Qwen3-Embedding checkpoint directory
+        #[arg(long)]
+        model_path: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8021")]
+        bind: String,
+    },
     /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
     Serve {
         #[arg(long)]
@@ -1024,6 +1033,12 @@ async fn main() -> Result<()> {
                 text
             );
             println!("Token IDs: {:?}", generated);
+            Ok(())
+        }
+        Cmd::ServeEmbeddings { model_path, bind } => {
+            std::env::set_var("BARBATOS_EMBEDDINGS_MODEL_PATH", &model_path);
+            let lane = std::sync::Arc::new(embeddings::EmbeddingsLane::from_env());
+            embeddings::serve_embeddings_only(lane, &bind).await?;
             Ok(())
         }
         Cmd::Serve {

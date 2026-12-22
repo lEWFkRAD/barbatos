@@ -3,17 +3,24 @@
 //! `POST /v1/embeddings` is an encode-only lane beside the generation model:
 //! it never runs a decode loop and never touches the main model's KV slots,
 //! so Glimmer production serving is undisturbed. The lane is backed by an
-//! [`Embedder`] trait; the current built-in implementation is a deterministic
-//! signed feature-hashing encoder (word unigrams + character 3-grams, mean
-//! pooled, L2-normalized). A future dense-decoder pack (candidate:
-//! Qwen3-Embedding-0.6B, encode-only forward pass, no generation) plugs in
-//! behind the same trait and returns token vectors that go through the same
-//! [`mean_pool`] + [`l2_normalize`] helpers — the HTTP contract does not change.
+//! [`Embedder`] trait with two implementations:
+//! - [`Qwen3Embedder`] — the real encoder: a Qwen3-Embedding checkpoint
+//!   (native Rust/CUDA forward in barbatos-core, last-token pooling, L2
+//!   normalized), loaded when `BARBATOS_EMBEDDINGS_MODEL_PATH` names its
+//!   checkpoint directory. Load failure is fatal at startup — a configured
+//!   real model must never silently degrade to the fallback.
+//! - [`HashingEmbedder`] — a deterministic signed feature-hashing encoder
+//!   (word unigrams + character 3-grams, mean pooled, L2-normalized), used
+//!   only when no model path is configured, and always reported under its
+//!   honest model id `barbatos-hash-embed-v1`. It captures token overlap,
+//!   not meaning; do not build semantic retrieval on it.
 //!
 //! Configuration (environment):
 //! - `BARBATOS_EMBEDDINGS_ENABLED` (default `"true"`)
-//! - `BARBATOS_EMBEDDINGS_MODEL` (default `"barbatos-hash-embed-v1"`)
-//! - `BARBATOS_EMBEDDINGS_DIMS` (default `512`; must be in `1..=4096`)
+//! - `BARBATOS_EMBEDDINGS_MODEL_PATH` (checkpoint dir; enables the real encoder)
+//! - `BARBATOS_EMBEDDINGS_MODEL` (reported model id; defaults to
+//!   `"qwen3-embedding-4b"` with a real encoder, else the hash id)
+//! - `BARBATOS_EMBEDDINGS_DIMS` (hash encoder only; default `512`)
 //! - `BARBATOS_EMBEDDINGS_MAX_INPUTS` (default `128` per request)
 
 use std::sync::Arc;
@@ -175,12 +182,52 @@ impl HashingEmbedder {
     }
 }
 
+/// Real-encoder implementation: Qwen3-Embedding via the native Barbatos
+/// forward (barbatos-core) and the loader's Qwen3 tokenizer. Encoding errors
+/// (for example an input over the lane's token cap) panic with the error
+/// message; the HTTP handler runs encodes in a blocking task and converts a
+/// panic into a 500 `embeddings_panic`, so a bad input can never produce a
+/// silently wrong vector.
+pub struct Qwen3Embedder {
+    encoder: barbatos_core::qwen3_embed::Qwen3Encoder,
+    tokenizer: barbatos_loader::qwen3_embed::Qwen3EmbedTokenizer,
+}
+
+impl Qwen3Embedder {
+    pub fn load(dir: &std::path::Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            encoder: barbatos_core::qwen3_embed::Qwen3Encoder::load(dir)?,
+            tokenizer: barbatos_loader::qwen3_embed::Qwen3EmbedTokenizer::from_dir(dir)?,
+        })
+    }
+}
+
+impl Embedder for Qwen3Embedder {
+    fn dims(&self) -> usize {
+        self.encoder.dims()
+    }
+
+    fn encode(&self, inputs: &[&str]) -> Vec<Vec<f32>> {
+        inputs
+            .iter()
+            .map(|text| {
+                let ids = self.tokenizer.encode_for_embedding(text);
+                self.encoder
+                    .encode_tokens(&ids)
+                    .unwrap_or_else(|e| panic!("qwen3 embeddings encode failed: {e}"))
+            })
+            .collect()
+    }
+}
+
 /// Runtime configuration for the embeddings lane.
 #[derive(Clone, Debug)]
 pub struct EmbeddingsConfig {
     pub enabled: bool,
     pub model_id: String,
     pub max_inputs: usize,
+    /// Checkpoint directory for the real encoder, when configured.
+    pub model_path: Option<std::path::PathBuf>,
 }
 
 impl Default for EmbeddingsConfig {
@@ -189,25 +236,38 @@ impl Default for EmbeddingsConfig {
             enabled: true,
             model_id: DEFAULT_MODEL_ID.to_string(),
             max_inputs: DEFAULT_MAX_INPUTS,
+            model_path: None,
         }
     }
 }
+
+pub const NATIVE_MODEL_ID: &str = "qwen3-embedding-4b";
 
 impl EmbeddingsConfig {
     pub fn from_env() -> Self {
         let enabled = std::env::var("BARBATOS_EMBEDDINGS_ENABLED")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(true);
+        let model_path = std::env::var("BARBATOS_EMBEDDINGS_MODEL_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
         let model_id = std::env::var("BARBATOS_EMBEDDINGS_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+            .unwrap_or_else(|| {
+                if model_path.is_some() {
+                    NATIVE_MODEL_ID.to_string()
+                } else {
+                    DEFAULT_MODEL_ID.to_string()
+                }
+            });
         let max_inputs = std::env::var("BARBATOS_EMBEDDINGS_MAX_INPUTS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_INPUTS);
-        Self { enabled, model_id, max_inputs }
+        Self { enabled, model_id, max_inputs, model_path }
     }
 
     pub fn dims_from_env() -> usize {
@@ -229,6 +289,26 @@ pub struct EmbeddingsLane {
 impl EmbeddingsLane {
     pub fn from_env() -> Self {
         let config = EmbeddingsConfig::from_env();
+        if let Some(dir) = &config.model_path {
+            // A configured real model that fails to load is a startup error,
+            // never a silent fallback to hashing vectors.
+            let embedder = Qwen3Embedder::load(dir).unwrap_or_else(|e| {
+                panic!(
+                    "BARBATOS_EMBEDDINGS_MODEL_PATH={} failed to load: {e:#}",
+                    dir.display()
+                )
+            });
+            eprintln!(
+                "embeddings: native encoder loaded from {} (model {}, {} dims)",
+                dir.display(),
+                config.model_id,
+                embedder.dims()
+            );
+            return Self {
+                config,
+                embedder: Arc::new(embedder),
+            };
+        }
         let dims = EmbeddingsConfig::dims_from_env();
         Self {
             config,
@@ -315,6 +395,145 @@ impl EmbeddingsRequest {
             _ => Err("input must be a string or an array of strings".into()),
         }
     }
+}
+
+/// Shared `POST /v1/embeddings` handler logic for every Barbatos server
+/// router (generic/Qwen4 and Glimmer). Returns the response or an
+/// OpenAI-shaped error as (status, JSON body).
+pub async fn handle_embeddings(
+    lane: Arc<EmbeddingsLane>,
+    req: EmbeddingsRequest,
+) -> Result<EmbeddingsResponse, (axum::http::StatusCode, serde_json::Value)> {
+    use axum::http::StatusCode;
+    fn err(
+        status: StatusCode,
+        err_type: &'static str,
+        code: &str,
+        message: String,
+    ) -> (StatusCode, serde_json::Value) {
+        (
+            status,
+            serde_json::json!({"error": {"message": message, "type": err_type, "code": code}}),
+        )
+    }
+    if !lane.config.enabled {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "embeddings_disabled",
+            "embeddings lane is disabled (BARBATOS_EMBEDDINGS_ENABLED=false)".to_string(),
+        ));
+    }
+    if let Some(fmt) = req.encoding_format.as_deref() {
+        if fmt != "float" {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_encoding_format",
+                format!("encoding_format must be \"float\", got {fmt:?}"),
+            ));
+        }
+    }
+    let inputs = match req.inputs() {
+        Ok(i) => i,
+        Err(m) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_input",
+                m,
+            ))
+        }
+    };
+    if inputs.len() > lane.config.max_inputs {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "too_many_inputs",
+            format!(
+                "{} inputs exceeds max {} per request",
+                inputs.len(),
+                lane.config.max_inputs
+            ),
+        ));
+    }
+    // Blocking-task encode: GPU/CPU encode work must not stall SSE streams.
+    let dims = req.dimensions;
+    let resp = tokio::task::spawn_blocking(move || build_response(&lane, &inputs, dims))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": {"message": e.to_string(), "type": "server_error", "code": "embeddings_panic"}}),
+            )
+        })?;
+    match resp {
+        Ok(r) => Ok(r),
+        Err(m) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_dimensions",
+            m,
+        )),
+    }
+}
+
+/// Serve an embeddings-only Barbatos instance: the auxiliary lane running
+/// beside a generation server (its own process, its own port), exposing
+/// `POST /v1/embeddings`, `/health`, and `/v1/models`. Used by
+/// `barbatos serve-embeddings` so the lane can be deployed without touching
+/// the production generation binary.
+pub async fn serve_embeddings_only(lane: Arc<EmbeddingsLane>, bind: &str) -> anyhow::Result<()> {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    async fn health() -> Json<serde_json::Value> {
+        Json(serde_json::json!({"ok": true, "engine": "barbatos-embeddings"}))
+    }
+
+    eprintln!(
+        "barbatos embeddings: serving model {} ({} dims)",
+        lane.config.model_id,
+        lane.dims()
+    );
+    let lane_for_models = Arc::clone(&lane);
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/health", get(health))
+        .route(
+            "/v1/models",
+            get(move || {
+                let lane = Arc::clone(&lane_for_models);
+                async move {
+                    let mut data = Vec::new();
+                    if lane.config.enabled {
+                        data.push(serde_json::json!({
+                            "id": lane.config.model_id,
+                            "object": "model",
+                            "owned_by": "barbatos-embeddings",
+                            "embedding_dimensions": lane.dims(),
+                        }));
+                    }
+                    Json(serde_json::json!({"object": "list", "data": data}))
+                }
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(move |Json(req): Json<EmbeddingsRequest>| {
+                let lane = Arc::clone(&lane);
+                async move {
+                    handle_embeddings(lane, req)
+                        .await
+                        .map(Json)
+                        .map_err(|(s, v)| (s, Json(v)))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    eprintln!("barbatos embeddings-only server listening on {bind}");
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 /// Build a response from already-encoded vectors, applying optional dimension
