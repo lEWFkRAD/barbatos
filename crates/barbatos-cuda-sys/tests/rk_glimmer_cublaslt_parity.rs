@@ -52,6 +52,9 @@ impl DevBuf {
         assert!(bytes <= 3 * 1024 * 1024 * 1024, "allocation {bytes} over 3 GiB budget");
         let mut p = std::ptr::null_mut();
         check(unsafe { cuMemAlloc(&mut p, bytes.max(16)) }, "cuMemAlloc");
+        // A fixed pattern makes missed or stray writes visible.
+        let fill = vec![0xa5u8; bytes.max(16)];
+        check(unsafe { cuMemcpyHtoD(p, fill.as_ptr().cast(), fill.len()) }, "cuMemcpyHtoD");
         Self(p)
     }
     fn upload<T: Copy>(v: &[T]) -> Self {
@@ -113,12 +116,16 @@ impl Rng {
     fn bf16s(&mut self, n: usize, scale: f32) -> Vec<u16> {
         self.normals(n, scale).into_iter().map(|x| (x.to_bits() >> 16) as u16).collect()
     }
+    /// Valid positive UE4M3 codes in a moderate range.
+    fn scales(&mut self, n: usize) -> Vec<u8> { (0..n).map(|_| 0x20 | (self.next() as u8 & 0x1f)).collect() }
     fn bytes(&mut self, n: usize) -> Vec<u8> { (0..n).map(|_| self.next() as u8).collect() }
 }
 
 fn round_up(x: i32, a: i32) -> i32 { (x + a - 1) / a * a }
 fn round_up_u(x: u64, a: u64) -> u64 { x.div_ceil(a) * a }
 fn div_ceil_u(x: usize, a: usize) -> u32 { x.div_ceil(a) as u32 }
+
+static FAILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn assert_exact(name: &str, cpp1: &[Vec<u8>], cpp2: &[Vec<u8>], rust: &[Vec<u8>]) {
     assert_eq!(cpp1.len(), rust.len(), "{name}: output count");
@@ -128,7 +135,7 @@ fn assert_exact(name: &str, cpp1: &[Vec<u8>], cpp2: &[Vec<u8>], rust: &[Vec<u8>]
         for (i, (a, b)) in cpp1.iter().zip(rust).enumerate() {
             eprintln!("  DIFF   {name} output {i}: {}/{} bytes differ{ctl}", a.iter().zip(b).filter(|(x, y)| x != y).count(), a.len());
         }
-        panic!("{name} not bit-exact{ctl}");
+        FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -223,7 +230,7 @@ fn rk_glimmer_cublaslt_parity() {
             // one saturating value: amax must pick |value| exactly
             let mut v = rng.normals(1, 10000.0); v[0] = f32::MAX / 4.0;
             let _ = v; // (kept simple: distribution already covers large magnitudes)
-            let mut slot = DevBuf::alloc(4);
+            let mut slot = DevBuf::upload(&[0.0f32]);
             let mut n4v = n4 as i64;
             launch(f, div_ceil_u(n4, 256).clamp(1, 2048), 256, 0, &mut [
                 arg(&x.0), arg_mut(&mut n4v), arg_mut(&mut slot.0)]);
@@ -250,11 +257,27 @@ fn rk_glimmer_cublaslt_parity() {
         });
     }
 
+    // 4b. Exact rounding ties: gscale = 42/2688 = 2^-6 and a block scale of 1, so every value sits on
+    // a multiple of 0.25 code units. Random inputs practically never land there.
+    case(&cpp, &rust, &mut rng, "k_lt_quant_f32 rounding ties", "_Z14k_lt_quant_f32PKfPhS1_Pfii", "k_lt_quant_f32", |f, rng| {
+        let rows = 2usize;
+        let mut v: Vec<f32> = (0..rows * DIM as usize).map(|_| ((rng.next() % 49) as f32 - 24.0) * 0.25 / 64.0).collect();
+        v.iter_mut().step_by(16).for_each(|x| *x = 6.0 / 64.0);
+        let x = DevBuf::upload(&v);
+        let (cb, sb) = (128 * (DIM as usize >> 1), scale_bytes(128, DIM >> 4));
+        let (codes, scales) = (DevBuf::alloc(cb), DevBuf::alloc(sb));
+        let mut gpair = DevBuf::upload(&[0.0f32, 42.0]);
+        let mut rows_v = rows as i32; let mut k_v = DIM;
+        launch(f, div_ceil_u(128 * (DIM as usize >> 4), 256), 256, 0, &mut [
+            arg(&x.0), arg(&codes.0), arg(&scales.0), arg_mut(&mut gpair.0), arg_mut(&mut rows_v), arg_mut(&mut k_v)]);
+        vec![codes.download(cb), scales.download(sb), gpair.download(8)]
+    });
+
     // 5/6. SwiGLU amax, f32 and bf16
     for rows in [1i32, 3] {
         case(&cpp, &rust, &mut rng, &format!("k_lt_swiglu_amax_f32 rows={rows} N_FF"), "_Z20k_lt_swiglu_amax_f32PKfliPf", "k_lt_swiglu_amax_f32", |f, rng| {
             let x = DevBuf::upload(&rng.normals(rows as usize * (2 * N_FF as usize), 2.0));
-            let mut slot = DevBuf::alloc(4);
+            let mut slot = DevBuf::upload(&[0.0f32]);
             let mut rows_v = rows as i64; let mut nff_v = N_FF;
             let total4 = rows as usize * (N_FF >> 2) as usize;
             launch(f, div_ceil_u(total4, 256).clamp(1, 2048), 256, 0, &mut [
@@ -264,7 +287,7 @@ fn rk_glimmer_cublaslt_parity() {
         });
         case(&cpp, &rust, &mut rng, &format!("k_lt_swiglu_amax_bf16 rows={rows} N_FF"), "_Z21k_lt_swiglu_amax_bf16PKtliPf", "k_lt_swiglu_amax_bf16", |f, rng| {
             let x = DevBuf::upload(&rng.bf16s(rows as usize * (2 * N_FF as usize), 2.0));
-            let mut slot = DevBuf::alloc(4);
+            let mut slot = DevBuf::upload(&[0.0f32]);
             let mut rows_v = rows as i64; let mut nff_v = N_FF;
             let total4 = rows as usize * (N_FF >> 2) as usize;
             launch(f, div_ceil_u(total4, 256).clamp(1, 2048), 256, 0, &mut [
@@ -396,7 +419,7 @@ fn rk_glimmer_cublaslt_parity() {
             let x = DevBuf::upload(&vals);
             let w = DevBuf::upload(&rng.normals(k as usize, 1.0));
             let x_norm = DevBuf::alloc(rows as usize * k as usize * 4);
-            let mut slot = DevBuf::alloc(4);
+            let mut slot = DevBuf::upload(&[0.0f32]);
             let eps = 1e-5f32; let mut rows_v = rows; let mut k_v = k;
             launch(f, rows as u32, 256, smem, &mut [
                 arg(&x.0), arg(&w.0),
@@ -466,11 +489,11 @@ fn rk_glimmer_cublaslt_parity() {
         case_templated(&cpp, &rust, &mut rng, &format!("k_lt_nvfp4_gemv<{},{}> rows={rows} out=8704 in=6656", out_bf16, max_m),
             name, if out_bf16 { "k_lt_nvfp4_gemv_bf16" } else { "k_lt_nvfp4_gemv" }, |f, rng| {
             let w_codes = DevBuf::upload(&rng.bytes(OUT_DIM as usize * (DIM as usize >> 1)));
-            let w_scales = DevBuf::alloc(scale_bytes(OUT_DIM, DIM >> 4));
+            let w_scales = DevBuf::upload(&rng.scales(scale_bytes(OUT_DIM, DIM >> 4)));
             let w_gscale = 0.045_572_918_f32;
             let x_codes = DevBuf::upload(&rng.bytes(rows as usize * (DIM as usize >> 1)));
-            let x_scales = DevBuf::alloc(scale_bytes(rows, DIM >> 4));
-            let x_g = DevBuf::alloc(4);
+            let x_scales = DevBuf::upload(&rng.scales(scale_bytes(rows, DIM >> 4)));
+            let x_g = DevBuf::upload(&[0.0137f32]);
             let out_bytes = rows as usize * OUT_DIM as usize * if out_bf16 { 2 } else { 4 };
             let mut out = DevBuf::alloc(out_bytes);
             let mut rows_v = rows; let mut od_v = OUT_DIM; let mut id_v = DIM;
@@ -484,5 +507,6 @@ fn rk_glimmer_cublaslt_parity() {
         });
     }
 
+    assert_eq!(FAILED.load(std::sync::atomic::Ordering::Relaxed), 0, "some kernels are not bit-exact");
     println!("all 18 k_lt_* kernels bit-exact (template instantiations included)");
 }

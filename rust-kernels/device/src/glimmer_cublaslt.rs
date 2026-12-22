@@ -8,6 +8,18 @@ use crate::common::*;
 use cuda_device::{DynamicSharedArray, SharedArray, kernel, launch_bounds, ptx_asm, thread, warp};
 use cuda_host::cuda_module;
 
+/// Every kernel with a loop here is launched with 256 threads. Reading the block size at run time
+/// makes the stride unknown and stops the compiler from unrolling, which cost up to 2x.
+const BLOCK: i32 = 256;
+
+/// Repeats a block with a literal index, so register arrays get constant subscripts.
+macro_rules! rep {
+    (4, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3) };
+    (8, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7) };
+    (16, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
+    (@ $i:ident, $b:expr, $($n:literal)+) => {{ $({ let $i: usize = $n; $b })+ }};
+}
+
 #[inline(always)]
 fn round_up_i32(x: i32, a: i32) -> i32 { ((x + a - 1) / a) * a }
 
@@ -53,7 +65,7 @@ unsafe fn block_reduce_amax(mut m: f32, slot: *mut f32) {
         let wid = tid() >> 5;
         if lane == 0 { *sh.add(wid as usize) = m; }
         sync();
-        let nwarps = (thread::blockDim_x() >> 5) as i32;
+        let nwarps = BLOCK >> 5;
         if wid == 0 {
             let mut v = if (lane as i32) < nwarps { *sh.add(lane as usize) } else { 0.0 };
             let mut off = 16u32;
@@ -76,7 +88,7 @@ unsafe fn block_reduce_sum(mut v: f32) -> f32 {
         if lane == 0 { *sh.add(wid as usize) = v; }
         sync();
         if wid == 0 {
-            let nwarps = (thread::blockDim_x() >> 5) as i32;
+            let nwarps = BLOCK >> 5;
             let mut total = if (lane as i32) < nwarps { *sh.add(lane as usize) } else { 0.0 };
             let mut off = 16u32;
             while off > 0 { total += shfl_down(total, off); off >>= 1; }
@@ -94,7 +106,7 @@ fn quant_block_scale(bmax: f32, gscale: f32) -> (u8, f32) {
     let k_min = 1.0f32 / 512.0f32;
     if sb_f < k_min { sb_f = k_min; }
     if sb_f > 448.0 { sb_f = 448.0; }
-    let sb = ue4m3_encode(sb_f);
+    let sb = e4m3_encode_hw(sb_f);
     let sb_dec = ue4m3_to_f32(sb);
     let inv = if sb_dec > 0.0 { 1.0 / (sb_dec * gscale) } else { 0.0 };
     (sb, inv)
@@ -108,18 +120,16 @@ unsafe fn quant_store16_gscale(
 ) {
     unsafe {
         let mut bmax = 0.0f32;
-        for i in 0..16 { bmax = fmax(bmax, v[i].abs()); }
+        rep!(16, i, bmax = fmax(bmax, v[i].abs()));
         let (sb, inv) = quant_block_scale(bmax, gscale);
-        let mut w0: u32 = 0;
-        let mut w1: u32 = 0;
-        for t in 0..8usize {
-            let a = (v[2 * t] * inv).clamp(-6.0, 6.0);
-            let b = (v[2 * t + 1] * inv).clamp(-6.0, 6.0);
-            let byte = e2m1_encode(a) as u32 | ((e2m1_encode(b) as u32) << 4);
-            if t < 4 { w0 |= (byte & 0xff) << (8 * t); } else { w1 |= (byte & 0xff) << (8 * (t - 4)); }
-        }
+        let mut w = [0u32; 2];
+        rep!(8, t, {
+            let a = fmin(fmax(v[2 * t] * inv, -6.0), 6.0);
+            let b = fmin(fmax(v[2 * t + 1] * inv, -6.0), 6.0);
+            w[t / 4] |= e2m1x2_encode_hw(a, b) << (8 * (t as u32 & 3));
+        });
         let dst = codes.add((row as i64 * (k >> 1) as i64 + ((kb as i64) << 3)) as usize);
-        *(dst as *mut U2) = U2 { x: w0, y: w1 };
+        *(dst as *mut U2) = U2 { x: w[0], y: w[1] };
         *scales.add(scale_offset(row, kb, k >> 4)) = sb;
     }
 }
@@ -190,10 +200,10 @@ fn rmsnorm_load_and_inv_rms<const USE_SMEM: bool>(
         let xr = x.add(row as usize * k as usize);
         let mut j = tid();
         while j < k {
-            let v = *xr.add(j as usize);
+            let v = ld(xr.add(j as usize));
             if USE_SMEM { *s_x.add(j as usize) = v; }
             ss = v.mul_add(v, ss);
-            j += thread::blockDim_x() as i32;
+            j += BLOCK;
         }
         let total = block_reduce_sum(ss);
         rsqrtf(total * (1.0f32 / k as f32) + eps)
@@ -211,12 +221,13 @@ fn rmsnorm_quant_loop<const USE_SMEM: bool>(
         let mut kb = tid();
         while kb < nkb {
             let mut v = [0.0f32; 16];
-            for i in 0..16 {
-                let xv = if USE_SMEM { *s_x.add((kb << 4 | i as i32) as usize) } else { *xr.add((kb << 4 | i as i32) as usize) };
-                v[i] = (xv * inv_rms) * *w.add((kb << 4 | i as i32) as usize);
-            }
+            rep!(16, i, {
+                let j = ((kb << 4) + i as i32) as usize;
+                let xv = if USE_SMEM { *s_x.add(j) } else { ld(xr.add(j)) };
+                v[i] = (xv * inv_rms) * ld(w.add(j));
+            });
             quant_store16_gscale(&v, codes, scales, row, kb, k, gscale);
-            kb += thread::blockDim_x() as i32;
+            kb += BLOCK;
         }
     }
 }
@@ -228,6 +239,7 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_reset_pair(g: *mut f32) {
+        pdl_wait();
         if thread::blockIdx_x() == 0 && thread::threadIdx_x() == 0 {
             unsafe { *g = 0.0; *g.add(1) = 0.0; }
         }
@@ -236,6 +248,7 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_alpha(d_alpha: *mut f32, x_gscale_dev: *const f32, w_gscale: f32) {
+        pdl_wait();
         if thread::blockIdx_x() == 0 && thread::threadIdx_x() == 0 {
             unsafe { *d_alpha = *x_gscale_dev * w_gscale; }
         }
@@ -244,10 +257,11 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_amax_f32(x: *const f32, n4: i64, slot: *mut f32) {
+        pdl_wait();
         unsafe {
             let mut m = 0.0f32;
-            let mut i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
-            let stride = thread::gridDim_x() as i64 * thread::blockDim_x() as i64;
+            let mut i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
+            let stride = thread::gridDim_x() as i64 * BLOCK as i64;
             let x4 = x as *const F4;
             while i < n4 {
                 let v = ld(x4.add(i as usize));
@@ -264,11 +278,12 @@ pub mod kernels {
         x: *const f32, codes: *mut u8, scales: *mut u8,
         gpair: *mut f32, rows: i32, k: i32,
     ) {
+        pdl_wait();
         unsafe {
             let nkb = k >> 4;
             let rows_pad = round_up_i32(rows, 128);
             let total = rows_pad as i64 * nkb as i64;
-            let bi = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let bi = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if bi >= total { return; }
             let row = (bi / nkb as i64) as i32;
             let kb = (bi % nkb as i64) as i32;
@@ -289,11 +304,12 @@ pub mod kernels {
     pub unsafe fn k_lt_swiglu_amax_f32(
         gate_up: *const f32, rows: i64, n_ff: i32, slot: *mut f32,
     ) {
+        pdl_wait();
         unsafe {
             let cols4 = n_ff >> 2;
             let total4 = rows * cols4 as i64;
-            let mut i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
-            let stride = thread::gridDim_x() as i64 * thread::blockDim_x() as i64;
+            let mut i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
+            let stride = thread::gridDim_x() as i64 * BLOCK as i64;
             let mut m = 0.0f32;
             while i < total4 {
                 let row = i / cols4 as i64;
@@ -316,11 +332,12 @@ pub mod kernels {
     pub unsafe fn k_lt_swiglu_amax_bf16(
         gate_up: *const u16, rows: i64, n_ff: i32, slot: *mut f32,
     ) {
+        pdl_wait();
         unsafe {
             let cols4 = n_ff >> 2;
             let total4 = rows * cols4 as i64;
-            let mut i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
-            let stride = thread::gridDim_x() as i64 * thread::blockDim_x() as i64;
+            let mut i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
+            let stride = thread::gridDim_x() as i64 * BLOCK as i64;
             let mut m = 0.0f32;
             while i < total4 {
                 let row = i / cols4 as i64;
@@ -348,11 +365,12 @@ pub mod kernels {
         gate_up: *const f32, codes: *mut u8, scales: *mut u8,
         gpair: *mut f32, rows: i32, n_ff: i32,
     ) {
+        pdl_wait();
         unsafe {
             let nkb = n_ff >> 4;
             let rows_pad = round_up_i32(rows, 128);
             let total = rows_pad as i64 * nkb as i64;
-            let bi = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let bi = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if bi >= total { return; }
             let row = (bi / nkb as i64) as i32;
             let kb = (bi % nkb as i64) as i32;
@@ -384,11 +402,12 @@ pub mod kernels {
         gate_up: *const u16, codes: *mut u8, scales: *mut u8,
         gpair: *mut f32, rows: i32, n_ff: i32,
     ) {
+        pdl_wait();
         unsafe {
             let nkb = n_ff >> 4;
             let rows_pad = round_up_i32(rows, 128);
             let total = rows_pad as i64 * nkb as i64;
-            let bi = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let bi = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if bi >= total { return; }
             let row = (bi / nkb as i64) as i32;
             let kb = (bi % nkb as i64) as i32;
@@ -420,11 +439,12 @@ pub mod kernels {
         gate_up: *const u16, codes: *mut u8, scales: *mut u8,
         gpair: *mut f32, gscale: f32, rows: i32, n_ff: i32,
     ) {
+        pdl_wait();
         unsafe {
             let nkb = n_ff >> 4;
             let rows_pad = round_up_i32(rows, 128);
             let total = rows_pad as i64 * nkb as i64;
-            let bi = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let bi = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if bi >= total { return; }
             let row = (bi / nkb as i64) as i32;
             let kb = (bi % nkb as i64) as i32;
@@ -457,12 +477,13 @@ pub mod kernels {
         codes: *mut u8, scales: *mut u8, gpair: *mut f32,
         rows: i32, k: i32,
     ) {
+        pdl_wait();
         unsafe {
             let row = thread::blockIdx_x() as i32;
             if row >= thread::gridDim_x() as i32 { return; }
             if row >= rows {
                 let mut kb = tid();
-                while kb < (k >> 4) { zero_scale_byte(scales, row, kb, k); kb += thread::blockDim_x() as i32; }
+                while kb < (k >> 4) { zero_scale_byte(scales, row, kb, k); kb += BLOCK; }
                 return;
             }
             let sh: *mut f32 = DynamicSharedArray::<f32>::get();
@@ -478,12 +499,13 @@ pub mod kernels {
         codes: *mut u8, scales: *mut u8, gpair: *mut f32,
         rows: i32, k: i32,
     ) {
+        pdl_wait();
         unsafe {
             let row = thread::blockIdx_x() as i32;
             if row >= thread::gridDim_x() as i32 { return; }
             if row >= rows {
                 let mut kb = tid();
-                while kb < (k >> 4) { zero_scale_byte(scales, row, kb, k); kb += thread::blockDim_x() as i32; }
+                while kb < (k >> 4) { zero_scale_byte(scales, row, kb, k); kb += BLOCK; }
                 return;
             }
             rmsnorm_quant_loop::<false>(x, w, row, k, eps, std::ptr::null_mut(), codes, scales, gscale);
@@ -498,6 +520,7 @@ pub mod kernels {
         x_norm: *mut f32, amax_slot: *mut f32,
         rows: i32, k: i32,
     ) {
+        pdl_wait();
         unsafe {
             let row = thread::blockIdx_x() as i32;
             if row >= rows { return; }
@@ -508,10 +531,10 @@ pub mod kernels {
             let mut local_max = 0.0f32;
             let mut j = tid();
             while j < k {
-                let y = (*sh.add(j as usize) * inv_rms) * *w.add(j as usize);
+                let y = (*sh.add(j as usize) * inv_rms) * ld(w.add(j as usize));
                 *yr.add(j as usize) = y;
                 local_max = fmax(local_max, y.abs());
-                j += thread::blockDim_x() as i32;
+                j += BLOCK;
             }
             block_reduce_amax(local_max, amax_slot);
         }
@@ -524,6 +547,7 @@ pub mod kernels {
         x_norm: *mut f32, amax_slot: *mut f32,
         rows: i32, k: i32,
     ) {
+        pdl_wait();
         unsafe {
             let row = thread::blockIdx_x() as i32;
             if row >= rows { return; }
@@ -533,10 +557,10 @@ pub mod kernels {
             let mut local_max = 0.0f32;
             let mut j = tid();
             while j < k {
-                let y = (*xr.add(j as usize) * inv_rms) * *w.add(j as usize);
+                let y = (ld(xr.add(j as usize)) * inv_rms) * ld(w.add(j as usize));
                 *yr.add(j as usize) = y;
                 local_max = fmax(local_max, y.abs());
-                j += thread::blockDim_x() as i32;
+                j += BLOCK;
             }
             block_reduce_amax(local_max, amax_slot);
         }
@@ -548,10 +572,11 @@ pub mod kernels {
         src36: *const u8, codes: *mut u8, scales: *mut u8,
         out_dim: i32, in_dim: i32,
     ) {
+        pdl_wait();
         unsafe {
             let nblk_row = in_dim >> 6;
             let nblk = out_dim as i64 * nblk_row as i64;
-            let bi = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let bi = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if bi >= nblk { return; }
             let row = (bi / nblk_row as i64) as i32;
             let blk = (bi % nblk_row as i64) as i32;
@@ -575,9 +600,10 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_copy_bytes(src: *const u8, dst: *mut u8, nbytes: i64) {
+        pdl_wait();
         unsafe {
             let n16 = nbytes >> 4;
-            let i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if i < n16 { *((dst as *mut U4).add(i as usize)) = ld((src as *const U4).add(i as usize)); }
             else if i == n16 { for j in (n16 << 4)..nbytes { *dst.add(j as usize) = *src.add(j as usize); } }
         }
@@ -586,9 +612,10 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_bf16_to_f32(src: *const u16, dst: *mut f32, n: i64) {
+        pdl_wait();
         unsafe {
             let n4 = n >> 2;
-            let i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if i < n4 {
                 let v = ld((src as *const U2).add(i as usize));
                 *((dst as *mut F4).add(i as usize)) = f4(
@@ -606,9 +633,10 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_f32_to_bf16(src: *const f32, dst: *mut u16, n: i64) {
+        pdl_wait();
         unsafe {
             let n4 = n >> 2;
-            let i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if i < n4 {
                 let v = ld((src as *const F4).add(i as usize));
                 let o = U2 {
@@ -625,9 +653,10 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     pub unsafe fn k_lt_pad_x_codes(src: *const u8, dst: *mut u8, src_bytes: i64, total_bytes: i64) {
+        pdl_wait();
         unsafe {
             let n16 = total_bytes >> 4;
-            let i = thread::blockIdx_x() as i64 * thread::blockDim_x() as i64 + thread::threadIdx_x() as i64;
+            let i = thread::blockIdx_x() as i64 * BLOCK as i64 + thread::threadIdx_x() as i64;
             if i < n16 {
                 let v = if (i << 4) < src_bytes { ld((src as *const U4).add(i as usize)) } else { U4 { x: 0, y: 0, z: 0, w: 0 } };
                 *((dst as *mut U4).add(i as usize)) = v;
@@ -702,17 +731,17 @@ pub mod kernels {
                         let mut i = t;
                         while i < n4 {
                             let a = *sm.add(i as usize);
-                            let b = *v4.add(i as usize);
+                            let b = ld(v4.add(i as usize));
                             d = a.x.mul_add(b.x, a.y.mul_add(b.y, a.z.mul_add(b.z, a.w.mul_add(b.w, d))));
                             i += 256;
                         }
                         let dot = block_sum8(d, red);
-                        let s = *ablate_s.add(r as usize) * dot;
+                        let s = ld(ablate_s.add(r as usize)) * dot;
                         ss = 0.0f32;
                         let mut i = t;
                         while i < n4 {
                             let a = *sm.add(i as usize);
-                            let b = *v4.add(i as usize);
+                            let b = ld(v4.add(i as usize));
                             let y = f4(a.x - s * b.x, a.y - s * b.y, a.z - s * b.z, a.w - s * b.w);
                             *sm.add(i as usize) = y;
                             ss = y.x.mul_add(y.x, ss);
@@ -729,7 +758,7 @@ pub mod kernels {
                     let mut i = t;
                     while i < n4 {
                         let a = *sm.add(i as usize);
-                        let wv = *w4.add(i as usize);
+                        let wv = ld(w4.add(i as usize));
                         let mut rv = *(res.add((i as usize) << 2) as *const F4);
                         rv.x += a.x * inv * wv.x;
                         rv.y += a.y * inv * wv.y;
@@ -749,7 +778,7 @@ pub mod kernels {
                         let mut kb = t;
                         while kb < nkb {
                             let mut v = [0.0f32; 16];
-                            for ii in 0..16 { let jj = (kb << 4) + ii; v[ii as usize] = (*sh.add(jj as usize) * inv_next) * *next_norm_w.add(jj as usize); }
+                            rep!(16, i, { let j = ((kb << 4) + i as i32) as usize; v[i] = (*sh.add(j) * inv_next) * ld(next_norm_w.add(j)); });
                             quant_store16_gscale(&v, codes, scales, row, kb, k, gscale);
                             kb += 256;
                         }
@@ -759,7 +788,7 @@ pub mod kernels {
                         let mut local_max = 0.0f32;
                         let mut j = t;
                         while j < k {
-                            let y = (*sh.add(j as usize) * inv_next) * *next_norm_w.add(j as usize);
+                            let y = (*sh.add(j as usize) * inv_next) * ld(next_norm_w.add(j as usize));
                             *yr.add(j as usize) = y;
                             local_max = fmax(local_max, y.abs());
                             j += 256;
