@@ -439,3 +439,43 @@ pub fn fast_ln(x: f32) -> f32 {
     }
     out * f32::from_bits(0x3f31_7218)
 }
+
+// ---- Hardware encoders (SM 12.0) -------------------------------------------------------------
+
+/// `fminf` as one instruction.
+#[inline(always)]
+pub fn fmin(a: f32, b: f32) -> f32 {
+    let out: f32;
+    // SAFETY: pure register math.
+    unsafe {
+        ptx_asm!("min.f32 %0, %1, %2;", out("=f") out, in("f") a, in("f") b, options(register_only));
+    }
+    out
+}
+
+/// `__nv_cvt_float2_to_fp4x2(.., cudaRoundNearest)`: two E2M1 codes, `lo` in the low nibble.
+/// Rounds ties to even. [`e2m1_encode`] rounds them away from zero, so the two are not
+/// interchangeable: match whichever the C++ kernel uses.
+#[inline(always)]
+pub fn e2m1x2_encode_hw(lo: f32, hi: f32) -> u32 {
+    let out: u16;
+    // SAFETY: pure register conversion.
+    unsafe {
+        ptx_asm!(
+            "{ .reg .b8 __$temp1; cvt.rn.satfinite.e2m1x2.f32 __$temp1, %1, %2; mov.b16 %0, {__$temp1, 0}; }",
+            out("=h") out, in("f") hi, in("f") lo, options(register_only)
+        );
+    }
+    out as u32 & 0xff
+}
+
+/// `__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3)`
+#[inline(always)]
+pub fn e4m3_encode_hw(v: f32) -> u8 {
+    let out: u16;
+    // SAFETY: pure register conversion.
+    unsafe {
+        ptx_asm!("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;", out("=h") out, in("f") 0.0f32, in("f") v, options(register_only));
+    }
+    out as u8
+}

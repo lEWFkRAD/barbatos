@@ -57,3 +57,20 @@ pub use crate::rk::switch::{
     barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16,
     barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32,
 };
+
+// Pure-kernel cublasLt entries switch at runtime; the context/prewarm/GEMM
+// entries stay the C++ declarations above.
+#[cfg(feature = "rust-kernels")]
+pub use crate::rk::switch::{
+    barbatos_glimmer_lt_act_scratch_bytes,
+    barbatos_glimmer_lt_convert_weight,
+    barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16,
+    barbatos_glimmer_lt_quant_f32,
+    barbatos_glimmer_lt_rmsnorm_quant_f32,
+    barbatos_glimmer_lt_scratch_layout,
+    barbatos_glimmer_lt_swiglu_quant_bf16,
+    barbatos_glimmer_lt_swiglu_quant_bf16_ex,
+    barbatos_glimmer_lt_swiglu_quant_f32,
+    barbatos_glimmer_lt_weight_codes_bytes,
+    barbatos_glimmer_lt_weight_scales_bytes,
+};
