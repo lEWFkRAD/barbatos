@@ -3,6 +3,9 @@
 //! Weights are random but every matrix has its real shape. After each call the whole workspace
 //! (all intermediate activations), the draft tokens and the KV rings must match bit for bit. C++
 //! runs twice, so C++ nondeterminism is not mistaken for a porting error.
+//!
+//! `RK_CASE=<text>` runs only the cases whose name contains the text. Racecheck needs this: its memory
+//! use grows with every launch, so the full list does not fit in one process.
 #![cfg(feature = "rust-kernels")]
 #![allow(dead_code)]
 use barbatos_cuda_sys::ffi::{glimmer_cublaslt as lt, glimmer_dflash2 as cpp};
@@ -272,8 +275,15 @@ impl Model {
         [down(&self.s, &self.workspace), down(&self.s, &self.ids), r]
     }
 
+    fn selected(name: &str) -> bool {
+        std::env::var("RK_CASE").map_or(true, |want| name.contains(&want))
+    }
+
     /// C++ twice, Rust once. Returns whether the Rust state is exact.
     fn case(&mut self, name: &str, rows: usize, rings: bool, f: impl Fn(&Self, bool) -> i32) -> bool {
+        if !Self::selected(name) {
+            return true;
+        }
         let a = self.state_after(rings, |m| f(m, false));
         let a2 = self.state_after(rings, |m| f(m, false));
         let r = self.state_after(rings, |m| f(m, true));
@@ -352,6 +362,9 @@ fn dflash2_parity() {
                 m.desc.slot_ids = if mapped { slot_ids } else { std::ptr::null() };
                 let name = format!("forward b={b} k={k} lt={lt} fast={fast} mapped={mapped}");
                 bad += usize::from(!m.case(&name, 16 * b as usize, false, |m, r| m.forward(r, b, k)));
+                if !Model::selected(&name) {
+                    continue;
+                }
                 let ids: Vec<i32> =
                     down(&m.s, &m.ids).chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
                 let (used, rest) = ids.split_at((b * k) as usize);
@@ -363,7 +376,7 @@ fn dflash2_parity() {
     }
     // The rerank only leaves its choice behind, so the choices have to vary to test it.
     println!("{} distinct draft tokens", distinct.len());
-    assert!(distinct.len() > 50, "draft tokens barely vary");
+    assert!(distinct.len() > 50 || std::env::var_os("RK_CASE").is_some(), "draft tokens barely vary");
     m.desc.slot_ids = slot_ids;
     let engine = [H as i32, (MAX_ROWS * H) as i32];
     let packed = [5 * H as i32, H as i32];
