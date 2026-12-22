@@ -2580,6 +2580,7 @@ struct GlimmerRouterState {
     engine: Arc<dyn GlimmerSessionEngine>,
     security_gate: Arc<TirSecurityGate>,
     tir: GlimmerTirRuntime,
+    embeddings: Arc<crate::embeddings::EmbeddingsLane>,
 }
 
 /// Router with TIR interception disabled (GPU-free tests / plain OpenAI proxy).
@@ -2601,6 +2602,7 @@ pub fn build_glimmer_router_with_gate(
         engine,
         security_gate,
         tir,
+        embeddings: Arc::new(crate::embeddings::EmbeddingsLane::from_env()),
     };
     let mut router = Router::new()
         .route("/health", get(handle_health))
@@ -2609,6 +2611,7 @@ pub fn build_glimmer_router_with_gate(
         .route("/v1/telemetry", get(handle_telemetry))
         .route("/v1/hidden", post(handle_hidden_probe))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/embeddings", post(handle_embeddings_glimmer))
         .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
         .with_state(state);
     if let Some(cors) = configured_cors_layer() {
@@ -2663,25 +2666,47 @@ async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
     let id = state.engine.model_id();
     let max_ctx = state.engine.max_ctx();
     let t = state.engine.telemetry();
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": id,
+    let mut data = vec![json!({
+        "id": id,
+        "object": "model",
+        "created": unix_now(),
+        "owned_by": "barbatos",
+        "meta": {
+            "arch": "muse_glimmer",
+            "n_ctx": max_ctx,
+            "max_slots": t.max_slots,
+            "kv_format": t.kv_format,
+            "ablation_rank": t.ablation_rank,
+            "ablation_recipe": t.ablation_recipe,
+            "reasoning_efforts": GLIMMER_REASONING_EFFORTS,
+            "default_reasoning_effort": "low",
+        }
+    })];
+    if state.embeddings.config.enabled {
+        data.push(json!({
+            "id": state.embeddings.config.model_id,
             "object": "model",
             "created": unix_now(),
-            "owned_by": "barbatos",
-            "meta": {
-                "arch": "muse_glimmer",
-                "n_ctx": max_ctx,
-                "max_slots": t.max_slots,
-                "kv_format": t.kv_format,
-                "ablation_rank": t.ablation_rank,
-                "ablation_recipe": t.ablation_recipe,
-                "reasoning_efforts": GLIMMER_REASONING_EFFORTS,
-                "default_reasoning_effort": "low",
-            }
-        }]
+            "owned_by": "barbatos-embeddings",
+            "embedding_dimensions": state.embeddings.dims(),
+        }));
+    }
+    Json(json!({
+        "object": "list",
+        "data": data,
     }))
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075), shared logic with the
+/// generic router: see crate::embeddings::handle_embeddings.
+async fn handle_embeddings_glimmer(
+    State(state): State<GlimmerRouterState>,
+    Json(req): Json<crate::embeddings::EmbeddingsRequest>,
+) -> std::result::Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
+    crate::embeddings::handle_embeddings(Arc::clone(&state.embeddings), req)
+        .await
+        .map(Json)
+        .map_err(|(s, v)| (s, Json(v)))
 }
 
 /// Local loopback `/v1/telemetry` reads are allowed when no kernel token is configured

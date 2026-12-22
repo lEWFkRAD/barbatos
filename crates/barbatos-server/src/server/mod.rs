@@ -278,71 +278,16 @@ pub(crate) async fn shutdown_signal() {
 
 /// OpenAI-compatible `POST /v1/embeddings` (MOD-1075).
 /// Encode-only auxiliary lane: no generation, no KV-slot use.
+/// Logic lives in crate::embeddings::handle_embeddings, shared with the
+/// Glimmer router.
 async fn embeddings(
     State(st): State<AppState>,
     Json(req): Json<EmbeddingsRequest>,
 ) -> Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
-    let lane = &st.embeddings;
-    if !lane.config.enabled {
-        return Err(openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "embeddings_disabled",
-            "embeddings lane is disabled (BARBATOS_EMBEDDINGS_ENABLED=false)",
-        ));
-    }
-    if let Some(fmt) = req.encoding_format.as_deref() {
-        if fmt != "float" {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "unsupported_encoding_format",
-                format!("encoding_format must be \"float\", got {fmt:?}"),
-            ));
-        }
-    }
-    let inputs = match req.inputs() {
-        Ok(i) => i,
-        Err(m) => {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_input",
-                m,
-            ))
-        }
-    };
-    if inputs.len() > lane.config.max_inputs {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "too_many_inputs",
-            format!(
-                "{} inputs exceeds max {} per request",
-                inputs.len(),
-                lane.config.max_inputs
-            ),
-        ));
-    }
-    // Blocking-task encode: CPU-bound hashing must not stall SSE streams.
-    let lane_clone = Arc::clone(lane);
-    let resp = tokio::task::spawn_blocking(move || build_response(&lane_clone, &inputs, req.dimensions))
+    crate::embeddings::handle_embeddings(std::sync::Arc::clone(&st.embeddings), req)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": {"message": e.to_string(), "type": "server_error", "code": "embeddings_panic"}})),
-            )
-        })?;
-    match resp {
-        Ok(r) => Ok(Json(r)),
-        Err(m) => Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_dimensions",
-            m,
-        )),
-    }
+        .map(Json)
+        .map_err(|(s, v)| (s, Json(v)))
 }
 
 pub(crate) fn openai_error(
