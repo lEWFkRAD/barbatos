@@ -2771,6 +2771,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: true,
                                         is_error: !res.ok,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::InterceptTier1 {
@@ -2804,6 +2805,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::ForkThink {
@@ -2846,6 +2848,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: false,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::MotorConsult {
@@ -2892,6 +2895,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::MotorDelegate {
@@ -2938,6 +2942,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::InterceptTier1Calc {
@@ -2969,6 +2974,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: !res.ok,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
@@ -2985,6 +2991,7 @@ impl BarbatosEngine {
                                         latency_ms: 0.1,
                                         is_tier0: false,
                                         is_error: true,
+                                        image_b64: None,
                                     });
                                 }
                                 TirDispatchDecision::PassThroughToOuter { .. } => {}

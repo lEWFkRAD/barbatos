@@ -914,6 +914,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 1.0,
             is_tier0: false,
             is_error: true,
+            image_b64: None,
         }],
         20,
     );
@@ -930,6 +931,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 45.0,
             is_tier0: false,
             is_error: true,
+            image_b64: None,
         }],
         120,
     );
@@ -946,6 +948,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 2.3,
             is_tier0: true,
             is_error: true,
+            image_b64: None,
         }],
         64,
     );
@@ -981,6 +984,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: true,
+                image_b64: None,
             },
             PassOutcome {
                 tool_name: "fs_inspect".into(),
@@ -989,6 +993,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: false,
+                image_b64: None,
             },
         ],
         80,
@@ -1013,6 +1018,7 @@ fn fsm_deep_turn_kv_fold_triggers_at_4_hops_and_1200_older_tokens() {
             latency_ms: 3.2,
             is_tier0: false,
             is_error: false,
+            image_b64: None,
         }]
     };
 
@@ -1064,6 +1070,7 @@ fn fsm_deep_turn_kv_fold_does_not_trigger_below_1200_older_tokens() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: false,
+                image_b64: None,
             }],
             200, // older 2 hops = 400 < 1200
         );
@@ -1643,6 +1650,7 @@ fn fsm_motor_delegate_accepts_task_and_enforces_budget_and_sensitive_fs_inspect(
                 latency_ms: 1.0,
                 is_tier0: true,
                 is_error: false,
+                image_b64: None,
             },
             PassOutcome {
                 tool_name: "python_calc".into(),
@@ -1651,6 +1659,7 @@ fn fsm_motor_delegate_accepts_task_and_enforces_budget_and_sensitive_fs_inspect(
                 latency_ms: 1.0,
                 is_tier0: true,
                 is_error: false,
+                image_b64: None,
             },
         ],
         20,
@@ -1676,6 +1685,7 @@ fn fsm_pass_outcome_and_kv_fold_decoupling_and_reindexing() {
         latency_ms: 1.0,
         is_tier0: false,
         is_error: false,
+        image_b64: None,
     };
     assert!(!non_err.failed());
 
@@ -1695,6 +1705,7 @@ fn fsm_pass_outcome_and_kv_fold_decoupling_and_reindexing() {
             latency_ms: 1.0,
             is_tier0: false,
             is_error: false,
+            image_b64: None,
         }]
     };
     assert_eq!(fsm.record_pass(&mk(1), 700), KvAction::None);
