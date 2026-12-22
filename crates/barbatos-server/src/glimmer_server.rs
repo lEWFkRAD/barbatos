@@ -847,7 +847,12 @@ pub struct GlimmerTelemetrySnapshot {
     pub max_ctx_per_lane: usize,
     pub completed_turns: u64,
     pub dflash2_loaded: bool,
+    pub prompt_ckpt_saved: u64,
+    pub prompt_ckpt_restored: u64,
+    pub prompt_ckpt_tokens_saved: u64,
     pub dflash2_steps: u64,
+    pub interleaved_spec_steps: u64,
+    pub interleaved_prefill_steps: u64,
     pub dflash2_accepted_tokens: u64,
     pub dflash2_drafted_tokens: u64,
     pub dflash2_accept_rate: f64,
@@ -2731,6 +2736,8 @@ async fn handle_telemetry(
         require_control_auth(&state.security_gate, peer_addr, &headers)?;
     }
     let mut t = state.engine.telemetry().finalize();
+    (t.prompt_ckpt_saved, t.prompt_ckpt_restored, t.prompt_ckpt_tokens_saved) =
+        barbatos_core::glimmer::executor::prompt_checkpoint_counts();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
     t.tir_worker_connected = state.tir.worker_client.is_some();
@@ -3555,6 +3562,8 @@ struct GlimmerLiveCounters {
     graph_eager_fallbacks: AtomicU64,
     dflash2_loaded: AtomicBool,
     dflash2_steps: AtomicU64,
+    interleaved_spec_steps: AtomicU64,
+    interleaved_prefill_steps: AtomicU64,
     dflash2_accepted: AtomicU64,
     dflash2_proposed: AtomicU64,
     tir_hops: AtomicU64,
@@ -3795,6 +3804,8 @@ impl LiveGlimmerEngine {
             graph_eager_fallbacks: AtomicU64::new(0),
             dflash2_loaded: AtomicBool::new(cfg.dflash2_path.is_some()),
             dflash2_steps: AtomicU64::new(0),
+            interleaved_spec_steps: AtomicU64::new(0),
+            interleaved_prefill_steps: AtomicU64::new(0),
             dflash2_accepted: AtomicU64::new(0),
             dflash2_proposed: AtomicU64::new(0),
             tir_hops: AtomicU64::new(0),
@@ -4144,6 +4155,8 @@ fn run_live_glimmer_worker(
             .store(exec.dflash2_loaded(), Ordering::Relaxed);
         let (df_steps, df_acc, df_prop) = exec.dflash2_stats();
         counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
+        counters.interleaved_spec_steps.store(exec.interleaved_spec_steps, Ordering::Relaxed);
+        counters.interleaved_prefill_steps.store(exec.interleaved_prefill_steps, Ordering::Relaxed);
         counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
         counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
     }
@@ -4224,7 +4237,12 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             completed_turns: completed,
             dflash2_loaded: self.counters.dflash2_loaded.load(Ordering::Relaxed)
                 || self.dflash2_configured,
+            prompt_ckpt_saved: 0,
+            prompt_ckpt_restored: 0,
+            prompt_ckpt_tokens_saved: 0,
             dflash2_steps: self.counters.dflash2_steps.load(Ordering::Relaxed),
+            interleaved_spec_steps: self.counters.interleaved_spec_steps.load(Ordering::Relaxed),
+            interleaved_prefill_steps: self.counters.interleaved_prefill_steps.load(Ordering::Relaxed),
             dflash2_accepted_tokens: self.counters.dflash2_accepted.load(Ordering::Relaxed),
             dflash2_drafted_tokens: self.counters.dflash2_proposed.load(Ordering::Relaxed),
             dflash2_accept_rate: 0.0,
@@ -4500,7 +4518,12 @@ mod tests {
                 max_ctx_per_lane: self.max_ctx,
                 completed_turns: self.completed.load(Ordering::Relaxed),
                 dflash2_loaded: true,
+                prompt_ckpt_saved: 0,
+                prompt_ckpt_restored: 0,
+                prompt_ckpt_tokens_saved: 0,
                 dflash2_steps: self.dflash2.0,
+                interleaved_spec_steps: 0,
+                interleaved_prefill_steps: 0,
                 dflash2_accepted_tokens: self.dflash2.1,
                 dflash2_drafted_tokens: self.dflash2.2,
                 dflash2_accept_rate: 0.0,

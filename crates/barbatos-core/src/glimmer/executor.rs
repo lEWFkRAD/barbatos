@@ -472,6 +472,9 @@ pub enum GlimmerSlotState {
     Finished,
 }
 
+mod checkpoint;
+pub use checkpoint::prompt_checkpoint_counts;
+
 /// Per-slot conversational state.
 #[derive(Clone, Debug)]
 pub struct GlimmerSlotRuntime {
@@ -500,6 +503,7 @@ pub struct GlimmerSlotRuntime {
     pub loop_guard: RepetitionLoopGuard,
     /// Monotonic recency counter for true-LRU recycling of `Finished` slots.
     pub last_used_seq: u64,
+    checkpoint: Option<usize>,
 }
 
 fn new_glimmer_loop_guard() -> RepetitionLoopGuard {
@@ -529,11 +533,13 @@ impl GlimmerSlotRuntime {
             vision_row_map: Vec::new(),
             loop_guard: new_glimmer_loop_guard(),
             last_used_seq: 0,
+            checkpoint: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.state = GlimmerSlotState::Free;
+        self.checkpoint = None;
         self.prompt.clear();
         self.prompt_cursor = 0;
         self.generated.clear();
@@ -964,6 +970,82 @@ pub fn commit_step(
 
 // ---------------------------------------------------------------------------
 // DFlash-2 speculative step planning
+
+#[derive(Debug, Default)]
+struct Interleave {
+    steps: usize, // zero selects the original planner
+    chunk: usize,
+    used: usize,
+    decode: usize,
+    prefill: usize,
+}
+
+impl Interleave {
+    fn from_env() -> Self {
+        let number = |key: &str, fallback: usize| {
+            std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+        };
+        if number("BARBATOS_GLIMMER_INTERLEAVE_PREFILL", 0) != 1 {
+            return Self::default();
+        }
+        Self {
+            steps: number("BARBATOS_GLIMMER_INTERLEAVE_STEPS", 2).clamp(1, 16),
+            chunk: number("BARBATOS_GLIMMER_INTERLEAVE_CHUNK", 512).max(1),
+            ..Self::default()
+        }
+    }
+
+    // Separate round robins: a normal turn carries every decoder and exactly
+    // one prompt. Reserve its row even at scratch_rows == max_slots.
+    fn normal(&mut self, slots: &[GlimmerSlotRuntime], rows: usize, chunk: usize,
+              ctx: usize, headroom: usize) -> Option<GlimmerStepBatch> {
+        self.used = 0;
+        if self.steps == 0 || !slots.iter().any(|s| s.state == GlimmerSlotState::Decode) { return None; }
+        let id = (0..slots.len()).map(|i| (self.prefill + i) % slots.len())
+            .find(|&i| slots[i].state == GlimmerSlotState::Prefill)?;
+        self.prefill = (id + 1) % slots.len();
+        let mut batch = GlimmerStepBatch::default();
+        for s in slots.iter().filter(|s| s.state == GlimmerSlotState::Decode) {
+            batch.rows.extend(plan_step_batch(std::slice::from_ref(s), 1, 1, ctx).rows);
+        }
+        let budget = rows.saturating_sub(batch.len()).min(chunk).min(self.chunk);
+        batch.rows.extend(plan_step_batch_with_max_chunk(
+            &slots[id..=id], budget, chunk, ctx, headroom,
+        ).rows);
+        Some(batch)
+    }
+
+    fn speculate(&mut self, slots: &[GlimmerSlotRuntime], lens: &[usize], ctx: usize,
+                 rows: usize, b: usize, k: usize, rate: f64, rings: usize) -> Option<Dflash2SpecPlan> {
+        if self.used >= self.steps || !slots.iter().any(|s| s.state == GlimmerSlotState::Prefill) {
+            return None;
+        }
+        let selected: Vec<_> = (0..slots.len()).map(|i| &slots[(self.decode + i) % slots.len()])
+            .filter(|s| s.state == GlimmerSlotState::Decode && s.slot_id < rings && s.pos > 0
+                && lens.get(s.slot_id) == Some(&(s.pos as usize))
+                && s.max_new_tokens.saturating_sub(s.generated.len()) >= 2
+                && s.pos as usize + 2 < ctx)
+            .take(b.min(DF2_MAX_BATCH).min(rows / 2)).collect();
+        let n = selected.len();
+        let last = selected.last()?.slot_id;
+        let mut draft_k = adaptive_draft_k(n, rate).min(k).min(DF2_MAX_DRAFT_K).min(rows / n - 1);
+        for s in &selected {
+            draft_k = draft_k.min(s.max_new_tokens - s.generated.len() - 1)
+                .min(ctx - s.pos as usize - 2);
+        }
+        if draft_k == 0 { return None; }
+        self.used += 1;
+        self.decode = (last + 1) % slots.len();
+        Some(Dflash2SpecPlan {
+            slots: selected.iter().map(|s| s.slot_id).collect(),
+            positions: selected.iter().map(|s| s.pos).collect(),
+            anchor_tokens: selected.iter().map(|s| s.next_token).collect(),
+            draft_k,
+            rows: n * (draft_k + 1),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 /// A validated speculative decode plan over `slots` (all `Decode`).
@@ -1454,7 +1536,7 @@ impl GlimmerSlotPool {
             }
             // Never reuse the very last prompt token's position: the new slot
             // must feed >= 1 token to produce its first logits.
-            let capped = lcp.min(prompt.len().saturating_sub(1));
+            let mut capped = lcp.min(prompt.len().saturating_sub(1));
             if capped < min_len {
                 continue;
             }
@@ -1465,7 +1547,10 @@ impl GlimmerSlotPool {
                 if donor_pos.saturating_sub(swa_cap)
                     > capped.saturating_sub(sliding_window)
                 {
-                    continue;
+                    let Some(p) = s.checkpoint.filter(|&p| p >= min_len && p <= capped) else {
+                        continue;
+                    };
+                    capped = p;
                 }
             }
             let cand = GlimmerPrefixMatch {
@@ -1474,6 +1559,9 @@ impl GlimmerSlotPool {
             };
             if best_any.map_or(true, |b| capped > b.matched_len) {
                 best_any = Some(cand);
+            }
+            if checkpoint::needs_restore(s, capped, sliding_window, swa_cap) {
+                continue; // A target snapshot never certifies drafter state.
             }
             if let Some((committed, ring_cap, df2_win)) = df2_state {
                 if s.slot_id < committed.len()
@@ -1845,11 +1933,15 @@ pub struct GlimmerExecutor {
     pub dflash2_accepted: u64,
     /// Number of speculative decode steps executed.
     pub dflash2_steps: u64,
+    interleave: Interleave,
+    pub interleaved_spec_steps: u64,
+    pub interleaved_prefill_steps: u64,
     /// Per-slot flag: true when the drafter context ring exactly matches the
     /// slot's `pos`. High-batch steps (`n_active > dflash2_max_b`) skip tap
     /// capture/commit and clear this flag; `can_speculate_batch` then skips
     /// the slot until it is re-admitted.
     pub slot_df2_synced: Vec<bool>,
+    checkpoints: checkpoint::Store,
 }
 
 impl GlimmerExecutor {
@@ -1937,7 +2029,11 @@ impl GlimmerExecutor {
             dflash2_proposed: 0,
             dflash2_accepted: 0,
             dflash2_steps: 0,
+            interleave: Interleave::from_env(),
+            interleaved_spec_steps: 0,
+            interleaved_prefill_steps: 0,
             slot_df2_synced,
+            checkpoints: checkpoint::Store::new(),
         })
     }
 
@@ -2052,7 +2148,19 @@ impl GlimmerExecutor {
         let mut df2_synced = self.dflash2.is_none();
         if let Some(m) = decision.donor {
             let donor_pos = self.pool.slots[m.slot].pos.max(0) as usize;
-            if let Some(df2) = self.dflash2.as_mut() {
+            let restore = checkpoint::needs_restore(&self.pool.slots[m.slot], start_pos,
+                self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap);
+            if restore {
+                if let Some(df2) = self.dflash2.as_mut().filter(|_| in_ring) {
+                    if checkpoint::drafter_recovers(prompt.len(), start_pos, df2.sliding_window()) {
+                        df2.clear_slot_ring(slot, &self.stream)?;
+                        df2.advance_committed_only(slot, 0, start_pos)?;
+                        df2_synced = true;
+                    } else {
+                        df2.reset_slot(slot)?;
+                    }
+                }
+            } else if let Some(df2) = self.dflash2.as_mut() {
                 if in_ring {
                     if m.slot < df2.ring_slots() {
                         df2_synced = df2.copy_slot_ring_from(
@@ -2087,7 +2195,9 @@ impl GlimmerExecutor {
                     }
                 }
             }
-            if !decision.zero_copy() && start_pos > 0 {
+            if restore {
+                self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
+            } else if !decision.zero_copy() && start_pos > 0 {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, start_pos, &self.stream)?;
                 self.stream.sync()?;
@@ -2158,6 +2268,14 @@ impl GlimmerExecutor {
                 .as_ref()
                 .map(|d| d.ring_slots())
                 .unwrap_or(0);
+            if let Some(plan) = self.interleave.speculate(
+                &self.pool.slots, &committed_lens, self.config.max_ctx, max_rows_budget,
+                self.dflash2_max_b, self.config.dflash2_max_k, rate, ring_slots,
+            ) {
+                let out = self.step_speculative(&plan)?;
+                self.interleaved_spec_steps += 1;
+                return Ok(out);
+            }
             if let Some(plan) = can_speculate_batch(
                 true,
                 &self.pool.slots,
@@ -2185,11 +2303,13 @@ impl GlimmerExecutor {
             .swa_cap
             .saturating_sub(self.weights.geometry.sliding_window)
             .max(1);
-        let batch = self.pool.plan_with_max_chunk(
-            max_rows,
-            self.config.prefill_chunk,
-            max_chunk_per_slot,
-        );
+        let mixed = self.interleave.normal(&self.pool.slots, max_rows,
+            self.config.prefill_chunk, self.config.max_ctx, max_chunk_per_slot);
+        let interleaved = mixed.is_some() && self.pool.slots.iter()
+            .any(|s| s.state == GlimmerSlotState::Decode);
+        let batch = mixed.unwrap_or_else(|| self.pool.plan_with_max_chunk(
+            max_rows, self.config.prefill_chunk, max_chunk_per_slot,
+        ));
         if batch.is_empty() {
             return Ok(GlimmerStepOutput::default());
         }
@@ -2231,11 +2351,13 @@ impl GlimmerExecutor {
             let live_from = s.prompt.len().saturating_sub(ring_cap);
             s.state == GlimmerSlotState::Decode || (r.pos.max(0) as usize) >= live_from
         });
-        let commit_taps = should_commit_dflash2_taps(
+        // The normal tap writer walks contiguous segments independently.
+        // Never invalidate synced rings just because the verify cap is exceeded.
+        let commit_taps = (interleaved && has_df2_taps || should_commit_dflash2_taps(
             has_df2_taps,
             n_active_slots,
             self.dflash2_max_b,
-        ) && n_prefill_slots <= self.dflash2_max_b
+        ) && n_prefill_slots <= self.dflash2_max_b)
             && any_ring_slot;
         let suppress_taps = has_df2_taps && (!commit_taps || !any_live_tap_row);
 
@@ -2495,6 +2617,16 @@ impl GlimmerExecutor {
             Vec::new()
         };
 
+        if self.checkpoints.enabled() {
+            let tail = self.dflash2.as_ref().map_or(0, |d| d.sliding_window());
+            for row in batch.rows.iter().filter(|r| r.sample) {
+                let state = &mut self.pool.slots[row.slot];
+                if state.state == GlimmerSlotState::Prefill {
+                    self.checkpoints.save(&self.kv_pool, state, tail, &self.stream)?;
+                }
+            }
+        }
+
         // ---- Commit state transitions ----
         let outputs = commit_step(
             &mut self.pool.slots,
@@ -2503,6 +2635,7 @@ impl GlimmerExecutor {
             &self.stop,
             self.config.max_ctx,
         )?;
+        if interleaved { self.interleaved_prefill_steps += 1; }
         for o in &outputs {
             if o.finished {
                 self.pool.touch(o.slot);
@@ -3034,6 +3167,10 @@ impl GlimmerExecutor {
             ) {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
+                if checkpoint::needs_restore(&self.pool.slots[m.slot], m.matched_len,
+                    self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap) {
+                    self.checkpoints.restore(&self.kv_pool, m.slot, slot, m.matched_len, &self.stream)?;
+                }
                 m.matched_len
             } else {
                 0
@@ -3937,6 +4074,54 @@ mod tests {
         (0..n)
             .map(|s| decoding(s, pos as usize, 500 + s as i32, max_new))
             .collect()
+    }
+
+    #[test]
+    fn interleave_long_prompt_and_transition() {
+        let mut slots = spec_slots(3, 10, 1000);
+        slots.push(admitted(3, &vec![7; 100000], 20));
+        let mut policy = Interleave { steps: 2, chunk: 512, ..Default::default() };
+        for round in 0..196 {
+            let lens: Vec<_> = slots.iter().map(|s| s.pos as usize).collect();
+            for turn in 0..3 {
+                let plan = policy.speculate(&slots, &lens, 262144, 128, 8, 15, 0.9, 20);
+                assert_eq!(plan.map(|p| p.slots), (turn < 2).then_some(vec![0,1,2]));
+            }
+            let batch = policy.normal(&slots, 1024, 1024, 262144, 4096).unwrap();
+            assert!((4..=515).contains(&batch.len()));
+            commit_step(&mut slots, &batch, &vec![1000 + round; batch.n_sample()], &stop_cfg(), 262144).unwrap();
+        }
+        assert_eq!(slots[3].state, GlimmerSlotState::Decode);
+        assert_eq!(slots[3].pos, 100000);
+        assert_eq!(slots[3].next_token, 1195);
+    }
+
+    #[test]
+    fn interleave_fair_mixed_width_and_off() {
+        let mut slots = spec_slots(21, 10, 100);
+        slots[1].max_new_tokens = 1;
+        let mut lens = vec![10; 21];
+        lens[2] = usize::MAX;
+        lens[3] = 9;
+        for i in 21..24 { slots.push(admitted(i, &[7; 200], 10)); }
+        let mut policy = Interleave::default();
+        assert!(policy.speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20).is_none());
+        assert_eq!(policy.normal(&slots, 24, 64, 4096, 8).unwrap_or_else(||
+            plan_step_batch_with_max_chunk(&slots, 24, 64, 4096, 8)),
+            plan_step_batch(&slots, 24, 64, 4096));
+        policy.steps = 1;
+        policy.chunk = 32;
+        let mut seen = [false; 21];
+        for i in 21..24 {
+            let plan = policy.speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20).unwrap();
+            assert_eq!(plan.slots.len(), 8);
+            for id in plan.slots { seen[id] = true; }
+            let batch = policy.normal(&slots, 24, 64, 4096, 8).unwrap();
+            assert_eq!(batch.len(), 24);
+            assert!(batch.rows[21..].iter().all(|r| r.slot == i));
+            for id in 0..21 { assert_eq!(batch.rows[id].slot, id); }
+        }
+        for id in 0..21 { assert_eq!(seen[id], !matches!(id, 1..=3 | 20)); }
     }
 
     #[test]
