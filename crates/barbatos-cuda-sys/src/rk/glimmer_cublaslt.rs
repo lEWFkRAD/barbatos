@@ -56,8 +56,10 @@ fn round_up_i32(x: i32, a: i32) -> i32 {
 fn align256(x: usize) -> usize {
     (x + 255) & !255
 }
+/// Blocks for `items` work items. These kernels handle one item per thread and do not loop, so the
+/// grid must never be capped: the LM head alone needs about 82,000 blocks.
 fn grid_for(items: i64) -> u32 {
-    ((items + 255) / 256).clamp(1, 65535) as u32
+    ((items + 255) / 256).max(1) as u32
 }
 
 /// Blocks for the amax pass, clamped to `[1, 2048]` as in the C++ entry points.
