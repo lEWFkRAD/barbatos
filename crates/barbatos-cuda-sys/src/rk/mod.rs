@@ -6,6 +6,7 @@
 //! primary context, streams and graph capture, so both versions can run in one stream.
 
 pub mod glimmer;
+pub mod glimmer_cublaslt;
 pub mod switch;
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
@@ -154,8 +155,10 @@ pub(crate) use launch;
 /// Loads the module and resolves every kernel. Call once after device init and before any graph
 /// capture, so a bad cubin fails at startup.
 pub fn preload() -> Result<usize, (&'static str, i32)> {
-    for k in glimmer::ALL {
+    let mut n = 0usize;
+    for k in glimmer::ALL.iter().chain(glimmer_cublaslt::ALL) {
         k.resolve().map_err(|e| (k.name, e))?;
+        n += 1;
     }
-    Ok(glimmer::ALL.len())
+    Ok(n)
 }

@@ -3,6 +3,7 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
 mod common;
+pub mod glimmer_cublaslt;
 pub mod glimmer_ops;
 
 fn main() {}
