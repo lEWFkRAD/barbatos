@@ -71,8 +71,9 @@ Each of these cost real time or real bits on the first file.
    these and racecheck reports it.
 9. **Expand fragment loops with a literal index** (`rep!` in `glimmer_fa2.rs`). Partly rolled loops
    index register arrays dynamically, which moves them to local memory. This alone was 5 to 11x.
-10. **Every kernel launched from Rust needs `pdl_wait`**, even if the C++ one has none. The Rust
-    launcher always allows an early start; the C++ prefill path launches without it.
+10. **Launch the way the C++ does.** `Kernel::new` allows an early start (`barbatos_launch_pdl`),
+    `Kernel::serial` does not (`<<<>>>`). A serially launched C++ kernel loads its inputs through the
+    non-coherent cache; giving it an early start risks stale reads even with `pdl_wait`.
 11. **Use the hardware encoders** (`e2m1x2_encode_hw`, `e4m3_encode_hw`) where the C++ calls
     `__nv_cvt_*`. The software versions round ties differently, and random test data never lands on a
     tie, so test ties explicitly.

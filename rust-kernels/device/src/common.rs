@@ -65,6 +65,20 @@ pub fn is_aligned16<T>(p: *const T) -> bool {
     (p as usize) & 15 == 0
 }
 
+/// Repeats a block with a literal index, so every array access has a constant subscript. Left to
+/// the optimizer, larger loops stay partly rolled and register arrays move to local memory.
+macro_rules! rep {
+    (2, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1) };
+    (4, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3) };
+    (8, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7) };
+    (16, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
+    (25, $i:ident, $b:expr) => {
+        rep!(@ $i, $b, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24)
+    };
+    (@ $i:ident, $b:expr, $($n:literal)+) => {{ $({ let $i: usize = $n; $b })+ }};
+}
+pub(crate) use rep;
+
 // ---- Read-only loads -----------------------------------------------------------------------
 
 /// Types with a non-coherent (`ld.global.nc`) load.
@@ -304,6 +318,17 @@ pub fn f32_to_bf16(x: f32) -> u16 {
     out
 }
 
+/// `__floats2bfloat162_rn(lo, hi)`
+#[inline(always)]
+pub fn pack_bf16x2(lo: f32, hi: f32) -> u32 {
+    let v: u32;
+    // SAFETY: pure register conversion.
+    unsafe {
+        ptx_asm!("cvt.rn.bf16x2.f32 %0, %1, %2;", out("=r") v, in("f") hi, in("f") lo, options(register_only));
+    }
+    v
+}
+
 /// Positive E4M3 decode for codes 0..=126.
 #[inline(always)]
 pub fn ue4m3_to_f32(code: u8) -> f32 {
@@ -417,14 +442,25 @@ pub fn unpack_bf16x4(r: U2) -> F4 {
 
 // ---- Fast-math intrinsics used by the sampler ------------------------------------------------
 
-/// `__expf`
+/// `__expf`. nvcc emits the form without `.ftz`, so tiny results stay denormal.
 #[inline(always)]
 pub fn fast_exp(x: f32) -> f32 {
     let out: f32;
-    let t = x * f32::from_bits(0x3fb8_aa3b);
+    let t = mul_rn(x, f32::from_bits(0x3fb8_aa3b));
     // SAFETY: pure register math.
     unsafe {
-        ptx_asm!("ex2.approx.ftz.f32 %0, %1;", out("=f") out, in("f") t, options(register_only));
+        ptx_asm!("ex2.approx.f32 %0, %1;", out("=f") out, in("f") t, options(register_only));
+    }
+    out
+}
+
+/// `rsqrtf`
+#[inline(always)]
+pub fn rsqrt(x: f32) -> f32 {
+    let out: f32;
+    // SAFETY: pure register math.
+    unsafe {
+        ptx_asm!("rsqrt.approx.f32 %0, %1;", out("=f") out, in("f") x, options(register_only));
     }
     out
 }
