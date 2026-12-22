@@ -1932,6 +1932,8 @@ __global__ void __launch_bounds__(kThreads256) k_glimmer_softcap_and_sample(
                 s_best_i = oi;
             }
         }
+        // Every thread must have read row_max / argmax_id before sm_v[0] / sm_i[0] are reused.
+        __syncthreads();
         if ((tid & 31) == 0) {
             sm_v[tid >> 5] = s_best_v;
             sm_i[tid >> 5] = s_best_i;
@@ -1987,6 +1989,8 @@ __global__ void __launch_bounds__(kThreads256) k_glimmer_softcap_and_sample(
     __syncthreads();
 
     int32_t n_cand = s_cnt;
+    // Thread 0 resets s_cnt below. A thread that read it late would skip the rescan.
+    __syncthreads();
     if (n_cand > 512) {
         if (tid == 0) {
             int acc = 0;
