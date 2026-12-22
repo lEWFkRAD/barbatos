@@ -46,9 +46,8 @@ kernels! {
 // Templated C++ kernels (`<true>`/`<false>`) get `_true`/`_false` device symbols so each
 // instantiation resolves separately; every other kernel keeps its exact C++ name.
 
-#[link(name = "cuda")]
 extern "C" {
-    fn cuMemsetD8(dest: *mut c_void, byte_count: usize, value: u8, stream: *mut c_void) -> i32;
+    fn cudaMemsetAsync(dst: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
 }
 
 fn round_up_i32(x: i32, a: i32) -> i32 {
@@ -148,9 +147,10 @@ pub unsafe fn barbatos_glimmer_lt_convert_weight(
     if out_dim <= 0 || in_dim <= 0 || (in_dim & 63) != 0 {
         return ERR_ARG;
     }
-    // C++ zeroes the padded scale region first; cuMemsetD8 mirrors cudaMemsetAsync.
+    // The kernel writes only real rows, so clear the padding first.
     unsafe {
-        if cuMemsetD8(dst_swizzled_scales.cast(), barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim), 0, stream) != 0 {
+        let bytes = barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim);
+        if cudaMemsetAsync(dst_swizzled_scales.cast(), 0, bytes, stream) != 0 {
             return ERR_CUDA;
         }
         check(launch!(CONVERT_WEIGHT, [grid_for((out_dim as i64) * ((in_dim >> 6) as i64)), 1, 1], 256, 0, stream,
