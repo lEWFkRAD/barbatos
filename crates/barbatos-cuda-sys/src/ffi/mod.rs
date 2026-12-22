@@ -12,6 +12,7 @@ pub mod glimmer_fa2;
 #[cfg(feature = "inkling2")]
 pub mod inkling;
 pub mod moe;
+pub mod qwen3_embed;
 pub mod qwen4;
 pub mod vision;
 
@@ -27,5 +28,6 @@ pub use glimmer_fa2::*;
 #[cfg(feature = "inkling2")]
 pub use inkling::*;
 pub use moe::*;
+pub use qwen3_embed::*;
 pub use qwen4::*;
 pub use vision::*;

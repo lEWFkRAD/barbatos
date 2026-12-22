@@ -10,6 +10,7 @@ pub mod dsv41_tokenizer;
 pub mod glimmer;
 pub mod glimmer_tokenizer;
 pub mod platform_io;
+pub mod qwen3_embed;
 pub mod qwen4_tokenizer;
 pub mod rowcache;
 pub mod tokenizer;
@@ -20,6 +21,10 @@ pub use dsv41::{EngramHashParams, EngramTokenState, SlotEngramSnapshot};
 pub use dsv41_tokenizer::{
     dsv41_reasoning_effort_budget, DeepSeek41Tokenizer, Dsv41ParseEvent, Dsv41StreamParser,
     Dsv41TemplateOptions, Dsv41ThinkingMode,
+};
+pub use qwen3_embed::{
+    layer_tensor, Qwen3EmbedConfig, Qwen3EmbedTokenizer, SafetensorsSet, StDtype, StTensorInfo,
+    EMBED_TOKENS, FINAL_NORM, QWEN3_EOS_ID, QWEN3_PAD_ID,
 };
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
 pub use rowcache::{
