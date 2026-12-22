@@ -6,6 +6,7 @@
 //! primary context, streams and graph capture, so both versions can run in one stream.
 
 pub mod glimmer;
+pub mod glimmer_dflash2;
 pub mod switch;
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
@@ -157,5 +158,8 @@ pub fn preload() -> Result<usize, (&'static str, i32)> {
     for k in glimmer::ALL {
         k.resolve().map_err(|e| (k.name, e))?;
     }
-    Ok(glimmer::ALL.len())
+    for k in glimmer_dflash2::ALL {
+        k.resolve().map_err(|e| (k.name, e))?;
+    }
+    Ok(glimmer::ALL.len() + glimmer_dflash2::ALL.len())
 }

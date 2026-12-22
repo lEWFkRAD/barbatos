@@ -29,6 +29,10 @@ pub use inkling::*;
 pub use moe::*;
 pub use qwen4::*;
 pub use vision::*;
+// The per-kernel `gdf_*` host wrappers for `glimmer_dflash2.cu`; the
+// cuBLASLt-calling `barbatos_glimmer_df2_*` entry points stay in C++.
+#[cfg(feature = "rust-kernels")]
+pub use crate::rk::glimmer_dflash2::*;
 
 // An explicit import takes precedence over the globs above.
 #[cfg(feature = "rust-kernels")]

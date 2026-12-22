@@ -4,5 +4,6 @@
 
 mod common;
 pub mod glimmer_ops;
+pub mod glimmer_dflash2;
 
 fn main() {}
