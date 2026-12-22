@@ -293,6 +293,7 @@ impl Qwen4PeerRuntime {
                 latency_ms: ms,
                 is_tier0: false,
                 is_error: true,
+                image_b64: None,
             };
             let tokens_burned = estimate_tir_tokens(&format!("{summary}\n{}", tasks.join("\n")));
             let _ = tir_fsm.record_pass(&[outcome], tokens_burned);
@@ -540,6 +541,7 @@ impl Qwen4PeerRuntime {
             latency_ms: ms,
             is_tier0: false,
             is_error: false,
+            image_b64: None,
         };
         let tokens_burned = estimate_tir_tokens(&out);
         let _ = tir_fsm.record_pass(&[outcome], tokens_burned);
@@ -1379,6 +1381,7 @@ mod tests {
             latency_ms: 1.0,
             is_tier0: false,
             is_error: true,
+            image_b64: None,
         };
         let act = fsm.record_pass(&[outcome], tokens_burned);
         assert!(
