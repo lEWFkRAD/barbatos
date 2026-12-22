@@ -23,6 +23,7 @@ pub use dsv41_dspark::*;
 pub use dsv41_nvfp4::*;
 pub use glimmer::*;
 pub use glimmer_cublaslt::*;
+#[cfg(not(feature = "rust-kernels"))]
 pub use glimmer_fa2::*;
 #[cfg(feature = "inkling2")]
 pub use inkling::*;
@@ -38,6 +39,12 @@ pub use crate::rk::switch::{
     barbatos_glimmer_argmax_f32,
     barbatos_glimmer_bf16_to_f32,
     barbatos_glimmer_embed_rmsnorm_f32,
+    barbatos_glimmer_fa2_prefill_gate_f32,
+    barbatos_glimmer_fa2_prefill_slot_gate_f32,
+    barbatos_glimmer_fa2_prefill_slot_splitk_gate_f32,
+    barbatos_glimmer_fa2_prewarm,
+    barbatos_glimmer_fa2_splitk_scratch_bytes,
+    barbatos_glimmer_fa2_verify_splitk_gate_f32,
     barbatos_glimmer_gqa_attn_gate_f32,
     barbatos_glimmer_gqa_attn_gate_splitk_f32,
     barbatos_glimmer_logits_softcap_f32,
