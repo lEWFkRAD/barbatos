@@ -138,7 +138,7 @@ fn build_cpu_stub() {
                 || fn_name_clean == "barbatos_cuda_set_device"
             {
                 "{ return 0; }"
-            } else if ret_type == "int" {
+            } else if ret_type == "int" || ret_type == "int32_t" {
                 "{ return -1; }"
             } else {
                 "{ return 0; }"
