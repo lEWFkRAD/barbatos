@@ -29,3 +29,24 @@ pub use inkling::*;
 pub use moe::*;
 pub use qwen4::*;
 pub use vision::*;
+
+// An explicit import takes precedence over the globs above.
+#[cfg(feature = "rust-kernels")]
+pub use crate::rk::switch::{
+    barbatos_glimmer_apply_penalties_bf16,
+    barbatos_glimmer_apply_penalties_f32,
+    barbatos_glimmer_argmax_f32,
+    barbatos_glimmer_bf16_to_f32,
+    barbatos_glimmer_embed_rmsnorm_f32,
+    barbatos_glimmer_gqa_attn_gate_f32,
+    barbatos_glimmer_gqa_attn_gate_splitk_f32,
+    barbatos_glimmer_logits_softcap_f32,
+    barbatos_glimmer_post_ablate_rmsnorm_add_bf16_in_f32,
+    barbatos_glimmer_post_ablate_rmsnorm_add_f32,
+    barbatos_glimmer_qk_norm_rope_kv_write_f32,
+    barbatos_glimmer_rmsnorm_f32,
+    barbatos_glimmer_softcap_and_sample_bf16,
+    barbatos_glimmer_softcap_and_sample_f32,
+    barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_bf16,
+    barbatos_glimmer_split_qkvg_qk_norm_rope_kv_write_f32,
+};
