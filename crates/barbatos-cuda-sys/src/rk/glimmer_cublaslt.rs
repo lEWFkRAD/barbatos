@@ -20,7 +20,7 @@ use std::ffi::c_void;
 
 macro_rules! kernels {
     ($($id:ident = $name:literal;)+) => {
-        $(static $id: Kernel = Kernel::new($name);)+
+        $(static $id: Kernel = Kernel::serial($name);)+
         pub(super) static ALL: &[&Kernel] = &[$(&$id),+];
     };
 }

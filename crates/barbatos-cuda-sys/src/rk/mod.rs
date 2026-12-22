@@ -78,12 +78,22 @@ fn module() -> Result<&'static Module, i32> {
 /// One kernel in the embedded module, resolved on first use.
 pub(crate) struct Kernel {
     name: &'static str,
+    early_start: bool,
     f: OnceLock<Result<Function, i32>>,
 }
 
 impl Kernel {
+    /// A kernel its C++ version launches through `barbatos_launch_pdl`: it may start while its
+    /// producer drains, and calls `pdl_wait` before touching dependent memory.
     pub(crate) const fn new(name: &'static str) -> Self {
-        Self { name, f: OnceLock::new() }
+        Self { name, early_start: true, f: OnceLock::new() }
+    }
+
+    /// A kernel its C++ version launches with `<<<>>>`, strictly after its producer. These load
+    /// inputs through the non-coherent cache, which is only safe if nothing is still being written
+    /// when the kernel starts. `pdl_wait` alone does not make that safe.
+    pub(crate) const fn serial(name: &'static str) -> Self {
+        Self { name, early_start: false, f: OnceLock::new() }
     }
 
     fn resolve(&self) -> Result<Function, i32> {
@@ -99,7 +109,7 @@ impl Kernel {
         })
     }
 
-    /// Launches with programmatic dependent launch unless `BARBATOS_DISABLE_PDL` is set.
+    /// Launches the kernel. `BARBATOS_DISABLE_PDL` turns every launch into a serial one.
     ///
     /// # Safety
     /// `params` must point to values matching the kernel signature in order, size and type, and
@@ -124,7 +134,7 @@ impl Kernel {
             shared_mem_bytes: shared_mem_bytes as c_uint,
             stream,
             attrs: &mut attr,
-            num_attrs: pdl_enabled() as c_uint,
+            num_attrs: (self.early_start && pdl_enabled()) as c_uint,
         };
         unsafe { cuLaunchKernelEx(&config, f.0, params.as_mut_ptr(), std::ptr::null_mut()) }
     }

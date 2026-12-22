@@ -25,15 +25,6 @@ const PARTIAL_FLOATS: usize = 136;
 const MASKED: f32 = -1e30;
 const UNSET: f32 = -1e29;
 
-/// Repeats a block with a literal index, so every array access has a constant subscript.
-macro_rules! rep {
-    (2, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1) };
-    (4, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3) };
-    (8, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7) };
-    (16, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
-    (@ $i:ident, $b:expr, $($n:literal)+) => {{ $({ let $i: usize = $n; $b })+ }};
-}
-
 /// Global load: coherent when a producer grid may just have written the data (`COH`), else through
 /// the read-only path. Mirrors `barbatos_pdl_coherent` in the C++ kernels.
 #[inline(always)]
@@ -46,17 +37,6 @@ unsafe fn rd<const COH: bool, T: ReadOnly>(p: *const T) -> T {
 unsafe fn load_settled(p: *const i32) -> i32 {
     let v: i32;
     unsafe { ptx_asm!("ld.relaxed.gpu.global.b32 %0, [%1];", out("=r") v, in("l") p as u64) };
-    v
-}
-
-/// `__floats2bfloat162_rn(lo, hi)`
-#[inline(always)]
-fn pack(lo: f32, hi: f32) -> u32 {
-    let v: u32;
-    // SAFETY: pure register conversion.
-    unsafe {
-        ptx_asm!("cvt.rn.bf16x2.f32 %0, %1, %2;", out("=r") v, in("f") hi, in("f") lo, options(register_only));
-    }
     v
 }
 
@@ -200,8 +180,8 @@ fn nv_decode(s: NvSub) -> [u32; 8] {
         let sh = (k as u32 & 1) * 16;
         let f0 = e2m1x2((word >> sh) & 0xff);
         let f1 = e2m1x2((word >> (sh + 8)) & 0xff);
-        out[k] = pack(f0.0 * sc, f1.0 * sc);
-        out[k + 4] = pack(f0.1 * sc, f1.1 * sc);
+        out[k] = pack_bf16x2(f0.0 * sc, f1.0 * sc);
+        out[k + 4] = pack_bf16x2(f0.1 * sc, f1.1 * sc);
     });
     out
 }
@@ -320,7 +300,7 @@ unsafe fn tile_update<const SW: bool, const MASK: bool>(
         let vp = tile.add(VP_OFF + t4 * VP_ROW + g * 4);
         rep!(4, ks, {
             let (x, y) = (s[2 * ks], s[2 * ks + 1]);
-            let p = [pack(x[0], x[1]), pack(x[2], x[3]), pack(y[0], y[1]), pack(y[2], y[3])];
+            let p = [pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]), pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3])];
             rep!(16, nt, {
                 let b = vp.add(ks * 8 * VP_ROW + nt * 32);
                 acc.o[nt] = mma(p, *(b as *const u32), *(b.add(4 * VP_ROW) as *const u32), acc.o[nt]);
@@ -363,7 +343,7 @@ unsafe fn sweep<const NV: bool, const SW: bool, const COH: bool>(
                 let b = rd::<COH, U2>(q0.add(kb * 16 + 8) as *const U2);
                 let c = rd::<COH, U2>(q1.add(kb * 16) as *const U2);
                 let d = rd::<COH, U2>(q1.add(kb * 16 + 8) as *const U2);
-                qf[kb] = [pack(f(a.x), f(a.y)), pack(f(c.x), f(c.y)), pack(f(b.x), f(b.y)), pack(f(d.x), f(d.y))];
+                qf[kb] = [pack_bf16x2(f(a.x), f(a.y)), pack_bf16x2(f(c.x), f(c.y)), pack_bf16x2(f(b.x), f(b.y)), pack_bf16x2(f(d.x), f(d.y))];
             });
         }
         let mut acc = ACC_ZERO;
@@ -671,8 +651,6 @@ pub mod kernels {
                 partial: *mut f32, q_len: i32, n_head: i32, n_head_kv: i32, attn_scale: f32,
                 pos_start: i32, sliding_window: i32, kv_cap: i32, n_splits: i32, split_idx: i32,
             ) {
-                // The C++ kernel is launched without PDL. The Rust launcher always allows an early
-                // start, so this one has to wait for its producer.
                 pdl_wait();
                 unsafe {
                     prefill::<$nv, $sw, $split>(

@@ -12,14 +12,6 @@ use cuda_host::cuda_module;
 /// makes the stride unknown and stops the compiler from unrolling, which cost up to 2x.
 const BLOCK: i32 = 256;
 
-/// Repeats a block with a literal index, so register arrays get constant subscripts.
-macro_rules! rep {
-    (4, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3) };
-    (8, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7) };
-    (16, $i:ident, $b:expr) => { rep!(@ $i, $b, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
-    (@ $i:ident, $b:expr, $($n:literal)+) => {{ $({ let $i: usize = $n; $b })+ }};
-}
-
 #[inline(always)]
 fn round_up_i32(x: i32, a: i32) -> i32 { ((x + a - 1) / a) * a }
 
@@ -170,15 +162,6 @@ unsafe fn block_sum8(v: f32, red: *mut f32) -> f32 {
     }
 }
 
-#[inline(always)]
-fn rsqrtf(x: f32) -> f32 {
-    let out: f32;
-    unsafe {
-        ptx_asm!("rsqrt.approx.f32 %0, %1;", out("=f") out, in("f") x, options(register_only));
-    }
-    out
-}
-
 /// FP4x2 byte pair dot over 16 E2M1 values (two bytes each), strict FP32.
 #[inline(always)]
 fn dot16_e2m1(w0: u32, w1: u32, x0: u32, x1: u32) -> f32 {
@@ -206,7 +189,7 @@ fn rmsnorm_load_and_inv_rms<const USE_SMEM: bool>(
             j += BLOCK;
         }
         let total = block_reduce_sum(ss);
-        rsqrtf(total * (1.0f32 / k as f32) + eps)
+        rsqrt(total * (1.0f32 / k as f32) + eps)
     }
 }
 
@@ -773,7 +756,7 @@ pub mod kernels {
                     let mut j = t;
                     while j < k { let v = *sh.add(j as usize); ss2 = v.mul_add(v, ss2); j += 256; }
                     let ss2 = block_reduce_sum(ss2);
-                    let inv_next = rsqrtf(ss2 * (1.0f32 / k as f32) + next_eps);
+                    let inv_next = rsqrt(ss2 * (1.0f32 / k as f32) + next_eps);
                     if $static_next {
                         let mut kb = t;
                         while kb < nkb {
