@@ -59,17 +59,60 @@ import barbatos_tune as bt  # noqa: E402
 
 REPORT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_MAX_TEMP_C = 85.0
+DEFAULT_MAX_POWER_PCT_OF_TDP = 95.0
+DEFAULT_BASELINE_TEMP_MARGIN_C = 10.0
 DEFAULT_MIN_GAIN_PCT = 1.0
 DEFAULT_MAX_TRIALS = bi.BACKGROUND_MAX_TRIALS  # 12
 DEFAULT_MAX_SECONDS = bi.BACKGROUND_MAX_SECONDS  # 600
 DEFAULT_SCRATCH_BIND = bi.BACKGROUND_SCRATCH_BIND  # 127.0.0.1:8123
+DEFAULT_PLATEAU_TRIALS = 3
+DEFAULT_ROOFLINE_STOP_PCT = 93.0
+DEFAULT_MAX_MONTHLY_SESSIONS = 8
+CURRENT_CONSENT_VERSION = "1.0.0-pro-preview"
+LEGAL_REVIEW_GATE = "LEGAL_REVIEW_REQUIRED"
 STATE_SUBDIR = "hill-climb"
 ENV_TELEMETRY_OPT_IN = "BARBATOS_TELEMETRY_OPT_IN"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_APPROVAL_REQUIRED = 4
+EXIT_CONSENT_REQUIRED = 5
 EXIT_NOT_IDLE = bi.EXIT_NOT_IDLE  # 10
+EXIT_UNHEALTHY_HARDWARE = 11
+EXIT_MONTHLY_CAP = 12
+
+# Power, clock, and voltage controls are STRICTLY prohibited autonomously (hardware protection + legal gate).
+PROHIBITED_HARDWARE_CONTROL_KEYS = frozenset({
+    "max_power_w",
+    "max_power_pct_of_tdp",
+    "power_limit_w",
+    "power_limit",
+    "tdp_w",
+    "nvidia_smi_pl",
+    "gpu_clock",
+    "gpu_clock_mhz",
+    "sm_clock",
+    "sm_clock_mhz",
+    "core_clock",
+    "core_clock_offset",
+    "mem_clock",
+    "mem_clock_mhz",
+    "mem_clock_offset",
+    "overclock",
+    "voltage",
+    "voltage_mv",
+    "voltage_offset",
+    "vcore",
+    "power_target",
+})
+
+# NVIDIA clocks_throttle_reasons.active thermal/hardware/power slowdown bitmasks.
+_NVIDIA_ACTIVE_THROTTLE_BITS: Tuple[Tuple[int, str], ...] = (
+    (0x0000000000000008, "hw_slowdown"),
+    (0x0000000000000020, "sw_thermal_slowdown"),
+    (0x0000000000000040, "hw_thermal_slowdown"),
+    (0x0000000000000080, "hw_power_brake_slowdown"),
+)
 
 # Schema-validated runtime engine knobs permitted inside the autonomous safety envelope.
 AUTONOMOUS_KNOB_VALIDATORS: Dict[str, Callable[[Any], bool]] = {
@@ -173,6 +216,23 @@ class SafetyEnvelopeBounds:
     estimated_vram_gib: float
     min_gain_pct: float = DEFAULT_MIN_GAIN_PCT
     require_parity_canary: bool = True
+    max_power_w: Optional[float] = None
+    max_power_pct_of_tdp: float = DEFAULT_MAX_POWER_PCT_OF_TDP
+    tdp_w: Optional[float] = None
+
+    def effective_max_power_w(self, measured_tdp_w: Optional[float] = None) -> Optional[float]:
+        """Return the strictest active wattage ceiling (never exceeding stock TDP)."""
+        tdp = measured_tdp_w if _is_finite_number(measured_tdp_w) and float(measured_tdp_w) > 0 else self.tdp_w
+        caps: List[float] = []
+        if _is_finite_number(self.max_power_w) and float(self.max_power_w) > 0:
+            caps.append(float(self.max_power_w))
+        if _is_finite_number(tdp) and float(tdp) > 0:
+            tdp_f = float(tdp)
+            pct = min(float(self.max_power_pct_of_tdp), 100.0)
+            caps.append(round(tdp_f * (pct / 100.0), 1))
+            # Hard invariant: never exceed stock TDP
+            caps.append(round(tdp_f, 1))
+        return round(min(caps), 1) if caps else None
 
     @classmethod
     def from_profile(
@@ -181,19 +241,55 @@ class SafetyEnvelopeBounds:
         *,
         max_temp_cap_c: float = DEFAULT_MAX_TEMP_C,
         min_gain_pct: float = DEFAULT_MIN_GAIN_PCT,
+        max_power_w: Optional[float] = None,
+        max_power_pct_of_tdp: float = DEFAULT_MAX_POWER_PCT_OF_TDP,
+        tdp_w: Optional[float] = None,
     ) -> "SafetyEnvelopeBounds":
         se = profile.get("safety_envelope") or {}
         prior_temp = float(se.get("max_temp_c", DEFAULT_MAX_TEMP_C))
         effective_temp = min(prior_temp, float(max_temp_cap_c))
         min_free = float(se.get("min_free_vram_gib", 2.0))
         est_vram = float(se.get("estimated_vram_gib", 0.0))
+
+        prior_pw = se.get("max_power_w")
+        cand_pw: List[float] = []
+        if _is_finite_number(prior_pw) and float(prior_pw) > 0:
+            cand_pw.append(float(prior_pw))
+        if _is_finite_number(max_power_w) and float(max_power_w) > 0:
+            cand_pw.append(float(max_power_w))
+        eff_pw = min(cand_pw) if cand_pw else None
+
+        prior_pct = se.get("max_power_pct_of_tdp")
+        pct_candidates = [float(max_power_pct_of_tdp), 100.0]
+        if _is_finite_number(prior_pct) and float(prior_pct) > 0:
+            pct_candidates.append(float(prior_pct))
+        eff_pct = min(pct_candidates)
+
         return cls(
             max_temp_c=effective_temp,
             min_free_vram_gib=min_free,
             estimated_vram_gib=est_vram,
             min_gain_pct=float(min_gain_pct),
             require_parity_canary=True,
+            max_power_w=eff_pw,
+            max_power_pct_of_tdp=eff_pct,
+            tdp_w=float(tdp_w) if _is_finite_number(tdp_w) and float(tdp_w) > 0 else None,
         )
+
+
+@dataclass
+class HardwareHealthReport:
+    healthy: bool
+    sensors_readable: bool
+    gpu_temp_c: Optional[float] = None
+    power_draw_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+    tdp_w: Optional[float] = None
+    throttling_active: bool = False
+    throttle_reasons: List[str] = field(default_factory=list)
+    ecc_uncorrected_errors: Optional[int] = None
+    xid_errors: List[int] = field(default_factory=list)
+    reasons: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -258,6 +354,9 @@ class MeasurementResult:
     metrics: Dict[str, Any] = field(default_factory=dict)
     gpu_temp_c: Optional[float] = None
     free_vram_gib: Optional[float] = None
+    power_draw_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+    tdp_w: Optional[float] = None
     failure_category: Optional[str] = None
 
 
@@ -280,6 +379,9 @@ class TrialRecord:
     gpu_temp_c: Optional[float]
     free_vram_gib: Optional[float]
     metrics: Dict[str, Any] = field(default_factory=dict)
+    power_draw_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+    tdp_w: Optional[float] = None
     snapshot_id: Optional[str] = None
     rollback_triggered: bool = False
     timestamp: str = field(default_factory=_utc_now_iso)
@@ -365,6 +467,232 @@ def classify_hardware_match(
 
 
 # ---------------------------------------------------------------------------
+# Hardware Health Pre-Flight Probe & Power Telemetry
+# ---------------------------------------------------------------------------
+
+
+def _parse_smi_float(raw: str) -> Optional[float]:
+    s = raw.strip()
+    if not s or "n/a" in s.lower() or "not supported" in s.lower():
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _parse_smi_int(raw: str) -> Optional[int]:
+    s = raw.strip()
+    if not s or "n/a" in s.lower() or "not supported" in s.lower():
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _estimate_gpu_tdp_w(hw: Dict[str, Any]) -> Optional[float]:
+    """Conservative stock TDP fallback for simulated/dry-run environments."""
+    if str(hw.get("vendor") or "").lower() != "nvidia":
+        return None
+    name = str(hw.get("gpu_model") or "").upper()
+    if "PRO 6000" in name:
+        return 600.0
+    if "5090" in name:
+        return 575.0
+    if "4090" in name:
+        return 450.0
+    if "5080" in name:
+        return 360.0
+    if "3090" in name:
+        return 350.0
+    if "3080" in name:
+        return 320.0
+    if "5070 TI" in name:
+        return 300.0
+    if "3060 TI" in name:
+        return 200.0
+    if "3060" in name:
+        return 170.0
+    if "3050" in name:
+        return 130.0
+    return 300.0
+
+
+def sample_nvidia_power_telemetry() -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return (power_draw_w, power_limit_w, tdp_w) from nvidia-smi, or (None, None, None)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=power.draw,power.limit,power.default_limit",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if not out:
+            return None, None, None
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        draw = _parse_smi_float(parts[0]) if len(parts) > 0 else None
+        limit = _parse_smi_float(parts[1]) if len(parts) > 1 else None
+        default_limit = _parse_smi_float(parts[2]) if len(parts) > 2 else None
+        tdp = default_limit if default_limit is not None else limit
+        return draw, limit, tdp
+    except Exception:
+        return None, None, None
+
+
+def probe_hardware_health(hw: Dict[str, Any], *, dry_run: bool = False) -> HardwareHealthReport:
+    """Query live GPU health sensors (temp, power, throttling, ECC) or synthesize dry-run health."""
+    vendor = str(hw.get("vendor") or "").lower()
+    if dry_run:
+        tdp = _estimate_gpu_tdp_w(hw)
+        draw = round(tdp * 0.22, 1) if tdp is not None else None
+        temp = float(hw.get("temp_c") or 44.0)
+        return HardwareHealthReport(
+            healthy=True,
+            sensors_readable=True,
+            gpu_temp_c=temp,
+            power_draw_w=draw,
+            power_limit_w=tdp,
+            tdp_w=tdp,
+            throttling_active=False,
+            throttle_reasons=[],
+            ecc_uncorrected_errors=0,
+            xid_errors=[],
+            reasons=[],
+        )
+
+    if vendor == "nvidia":
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=temperature.gpu,power.draw,power.limit,power.default_limit,clocks_throttle_reasons.active,ecc.errors.uncorrected.volatile.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            if not out:
+                return HardwareHealthReport(
+                    healthy=False,
+                    sensors_readable=False,
+                    reasons=["nvidia_smi_empty: temp and power sensors unreadable"],
+                )
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            temp = _parse_smi_float(parts[0]) if len(parts) > 0 else None
+            draw = _parse_smi_float(parts[1]) if len(parts) > 1 else None
+            limit = _parse_smi_float(parts[2]) if len(parts) > 2 else None
+            default_limit = _parse_smi_float(parts[3]) if len(parts) > 3 else None
+            throttle_mask = _parse_smi_int(parts[4]) if len(parts) > 4 else None
+            ecc_errs = _parse_smi_int(parts[5]) if len(parts) > 5 else None
+            tdp = default_limit if default_limit is not None else limit
+
+            throttle_reasons: List[str] = []
+            if throttle_mask is not None:
+                for bit, label in _NVIDIA_ACTIVE_THROTTLE_BITS:
+                    if throttle_mask & bit:
+                        throttle_reasons.append(label)
+
+            sensors_ok = temp is not None and draw is not None and (limit is not None or tdp is not None)
+            return HardwareHealthReport(
+                healthy=sensors_ok and not throttle_reasons and (ecc_errs is None or ecc_errs == 0),
+                sensors_readable=sensors_ok,
+                gpu_temp_c=temp,
+                power_draw_w=draw,
+                power_limit_w=limit,
+                tdp_w=tdp,
+                throttling_active=bool(throttle_reasons),
+                throttle_reasons=throttle_reasons,
+                ecc_uncorrected_errors=ecc_errs,
+                xid_errors=[],
+                reasons=[],
+            )
+        except Exception as exc:
+            return HardwareHealthReport(
+                healthy=False,
+                sensors_readable=False,
+                reasons=[f"nvidia_smi_probe_failed: {exc}"],
+            )
+
+    # Non-NVIDIA (e.g. Apple Silicon Metal): no nvidia-smi wattage sensor
+    return HardwareHealthReport(
+        healthy=True,
+        sensors_readable=True,
+        gpu_temp_c=float(hw["temp_c"]) if _is_finite_number(hw.get("temp_c")) and float(hw["temp_c"]) > 0 else None,
+        power_draw_w=None,
+        power_limit_w=None,
+        tdp_w=None,
+        throttling_active=False,
+        throttle_reasons=[],
+        ecc_uncorrected_errors=None,
+        xid_errors=[],
+        reasons=[],
+    )
+
+
+def evaluate_hardware_health(
+    health: HardwareHealthReport,
+    bounds: SafetyEnvelopeBounds,
+    *,
+    require_power_sensors: bool = True,
+) -> HardwareHealthReport:
+    """Enforce pre-flight healthy-hardware invariants and return a finalized HardwareHealthReport."""
+    reasons = list(health.reasons or [])
+
+    if not health.sensors_readable:
+        if not any("sensor" in r.lower() or "nvidia_smi" in r.lower() for r in reasons):
+            reasons.append("sensors_unreadable: required GPU temperature/power sensors could not be read")
+    elif require_power_sensors:
+        if health.gpu_temp_c is None:
+            reasons.append("temp_sensor_unreadable: GPU temperature sensor returned no reading")
+        if health.power_draw_w is None or (health.power_limit_w is None and health.tdp_w is None):
+            reasons.append("power_sensor_unreadable: GPU power draw or TDP/limit sensor returned no reading")
+
+    if health.throttling_active:
+        t_desc = ", ".join(health.throttle_reasons) if health.throttle_reasons else "thermal/hardware throttling active"
+        reasons.append(f"active_throttling: {t_desc}")
+
+    if health.ecc_uncorrected_errors is not None and health.ecc_uncorrected_errors > 0:
+        reasons.append(f"critical_ecc_errors: {health.ecc_uncorrected_errors} uncorrected ECC error(s)")
+
+    if health.xid_errors:
+        reasons.append(f"critical_xid_errors: GPU Xid error(s) detected ({health.xid_errors})")
+
+    baseline_temp_cap = bounds.max_temp_c - DEFAULT_BASELINE_TEMP_MARGIN_C
+    if health.gpu_temp_c is not None and health.gpu_temp_c >= baseline_temp_cap:
+        reasons.append(
+            f"baseline_temp_too_high: idle GPU temp {health.gpu_temp_c:.1f}C >= {baseline_temp_cap:.1f}C "
+            f"(must be >= {DEFAULT_BASELINE_TEMP_MARGIN_C:.0f}C below max_temp_c={bounds.max_temp_c:.1f}C)"
+        )
+
+    eff_pw = bounds.effective_max_power_w(health.tdp_w)
+    if health.power_draw_w is not None and eff_pw is not None and health.power_draw_w > eff_pw:
+        reasons.append(
+            f"baseline_power_exceeds_limit: baseline draw {health.power_draw_w:.1f}W > {eff_pw:.1f}W"
+        )
+
+    return HardwareHealthReport(
+        healthy=len(reasons) == 0,
+        sensors_readable=health.sensors_readable,
+        gpu_temp_c=health.gpu_temp_c,
+        power_draw_w=health.power_draw_w,
+        power_limit_w=health.power_limit_w,
+        tdp_w=health.tdp_w,
+        throttling_active=health.throttling_active,
+        throttle_reasons=list(health.throttle_reasons),
+        ecc_uncorrected_errors=health.ecc_uncorrected_errors,
+        xid_errors=list(health.xid_errors),
+        reasons=reasons,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Autonomy Boundary Gate
 # ---------------------------------------------------------------------------
 
@@ -388,24 +716,51 @@ def check_autonomy_boundary(
         "max_temp_c": bounds.max_temp_c,
         "min_free_vram_gib": bounds.min_free_vram_gib,
         "estimated_vram_gib": bounds.estimated_vram_gib,
+        "max_power_w": bounds.effective_max_power_w(),
+        "max_power_pct_of_tdp": bounds.max_power_pct_of_tdp,
     }
     current_bounds = dict(requested_bounds)
+    legal_review_flagged = False
+
+    # 0. Explicitly prohibit ANY GPU wattage limit raise, clock overclock, or voltage change autonomously.
+    for section_name, section_dict in (
+        ("runtime_config", proposal.runtime_changes),
+        ("safety_envelope", proposal.safety_envelope_changes),
+        ("system", proposal.system_changes),
+    ):
+        for k, v in section_dict.items():
+            kl = str(k).strip().lower()
+            if kl in PROHIBITED_HARDWARE_CONTROL_KEYS or any(
+                tok in kl for tok in ("clock", "voltage", "overclock", "power_limit", "vcore")
+            ):
+                category = "power_clock_voltage_prohibited"
+                legal_review_flagged = True
+                if kl in ("max_power_w", "max_power_pct_of_tdp"):
+                    requested_bounds[kl] = v
+                reasons.append(
+                    f"PROHIBITED ({LEGAL_REVIEW_GATE}): {section_name}.{k}={v!r} attempts to modify GPU wattage/clocks/voltage; "
+                    f"explicit customer approval + legal review required"
+                )
 
     # 1. Model class / model pack changes ALWAYS require explicit approval.
     if proposal.model_target_changes:
-        category = "model_pack_change"
+        if not legal_review_flagged:
+            category = "model_pack_change"
         keys = ", ".join(sorted(proposal.model_target_changes.keys()))
         reasons.append(f"model_target mutation ({keys}) changes model class/pack outside autonomous knob boundary")
 
     # 2. Driver / OS / system changes ALWAYS require explicit approval.
     if proposal.system_changes:
-        category = "driver_change"
+        if not legal_review_flagged:
+            category = "driver_change"
         keys = ", ".join(sorted(proposal.system_changes.keys()))
         reasons.append(f"system/driver change ({keys}) requires explicit customer approval")
 
     # 3. Safety envelope expansion (raising thermal cap or reducing VRAM headroom) requires approval.
     if proposal.safety_envelope_changes:
         for k, v in proposal.safety_envelope_changes.items():
+            if str(k).strip().lower() in PROHIBITED_HARDWARE_CONTROL_KEYS:
+                continue  # Already captured and legal-flagged in step 0
             if k == "max_temp_c":
                 if not _is_finite_number(v):
                     reasons.append(f"invalid safety_envelope.max_temp_c={v!r}")
@@ -444,6 +799,8 @@ def check_autonomy_boundary(
 
     # 4. Runtime config knobs must be allowlisted, schema-valid, and not expand VRAM ceiling.
     for knob, val in proposal.runtime_changes.items():
+        if str(knob).strip().lower() in PROHIBITED_HARDWARE_CONTROL_KEYS:
+            continue  # Already captured and legal-flagged in step 0
         validator = AUTONOMOUS_KNOB_VALIDATORS.get(knob)
         if validator is None:
             if category == "runtime_knob":
@@ -472,7 +829,9 @@ def check_autonomy_boundary(
     approved_rec = (approved_map or {}).get(proposal.proposal_id)
     if approved_rec is not None and approved_rec.get("status") == "approved":
         rec_digest = approved_rec.get("approval_digest")
-        if rec_digest is None or rec_digest == digest:
+        # Hardware power/clock/voltage overrides additionally require legal_review_approved=True
+        legal_ok = (not legal_review_flagged) or bool(approved_rec.get("legal_review_approved"))
+        if legal_ok and (rec_digest is None or rec_digest == digest):
             effective = copy.deepcopy(bounds)
             if "max_temp_c" in proposal.safety_envelope_changes and _is_finite_number(
                 proposal.safety_envelope_changes["max_temp_c"]
@@ -486,8 +845,22 @@ def check_autonomy_boundary(
                 proposal.safety_envelope_changes["estimated_vram_gib"]
             ):
                 effective.estimated_vram_gib = float(proposal.safety_envelope_changes["estimated_vram_gib"])
+            if "max_power_w" in proposal.safety_envelope_changes and _is_finite_number(
+                proposal.safety_envelope_changes["max_power_w"]
+            ):
+                effective.max_power_w = float(proposal.safety_envelope_changes["max_power_w"])
+            if "max_power_pct_of_tdp" in proposal.safety_envelope_changes and _is_finite_number(
+                proposal.safety_envelope_changes["max_power_pct_of_tdp"]
+            ):
+                effective.max_power_pct_of_tdp = float(proposal.safety_envelope_changes["max_power_pct_of_tdp"])
             return True, None, effective
 
+    risk_str = (
+        f"CRITICAL / {LEGAL_REVIEW_GATE}: modifying GPU power limits, clocks, or voltage is prohibited autonomously "
+        f"and requires explicit customer approval plus legal review"
+        if legal_review_flagged
+        else (proposal.risk or "medium: changes parameters outside default safety envelope")
+    )
     pending = PendingApproval(
         proposal_id=proposal.proposal_id,
         approval_digest=digest,
@@ -495,7 +868,7 @@ def check_autonomy_boundary(
         title=proposal.title,
         changes=proposal.all_changes(),
         rationale=proposal.rationale or "; ".join(reasons),
-        risk=proposal.risk or "medium: changes parameters outside default safety envelope",
+        risk=risk_str,
         expected_impact=proposal.expected_impact or "requires customer review before measurement",
         current_bounds=current_bounds,
         requested_bounds=requested_bounds,
@@ -849,6 +1222,200 @@ class ApprovalStore:
 
 
 # ---------------------------------------------------------------------------
+# Legal Consent Store (LEGAL_REVIEW_REQUIRED Gate)
+# ---------------------------------------------------------------------------
+
+
+class ConsentStore:
+    """Persists customer acceptance of tuning terms (tuning-consent.json)."""
+
+    def __init__(self, config_dir: pathlib.Path) -> None:
+        self.state_dir = config_dir / STATE_SUBDIR
+        self.consent_path = self.state_dir / "tuning-consent.json"
+
+    def load(self) -> Optional[Dict[str, Any]]:
+        if not self.consent_path.is_file():
+            return None
+        try:
+            data = json.loads(self.consent_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def has_valid_consent(self) -> bool:
+        rec = self.load()
+        if not rec:
+            return False
+        return (
+            rec.get("accepted") is True
+            and isinstance(rec.get("consent_version"), str)
+            and bool(rec["consent_version"].strip())
+            and isinstance(rec.get("accepted_at"), str)
+            and bool(rec["accepted_at"].strip())
+        )
+
+    def record_acceptance(
+        self,
+        *,
+        accepted_by: str = "customer",
+        consent_version: str = CURRENT_CONSENT_VERSION,
+    ) -> Dict[str, Any]:
+        rec = {
+            "consent_version": consent_version,
+            "accepted": True,
+            "accepted_at": _utc_now_iso(),
+            "accepted_by": accepted_by,
+            "scope": "barbatos_software_runtime_knobs_only",
+            "overclocking_prohibited": True,
+            "hardware_protection_enforced": True,
+            "legal_review_status": LEGAL_REVIEW_GATE,
+        }
+        _atomic_write_json_any(self.consent_path, rec)
+        return rec
+
+
+# ---------------------------------------------------------------------------
+# Convergence, TurboFit Roofline, Fingerprint Dormancy & Monthly Session Cap
+# ---------------------------------------------------------------------------
+
+
+def compute_convergence_fingerprint(
+    hw: Dict[str, Any],
+    profile: Dict[str, Any],
+    *,
+    barbatos_version: Optional[str] = None,
+) -> Dict[str, str]:
+    """Compute the 4-tuple convergence fingerprint: (hardware_id, driver_version, barbatos_version, model_pack_sha)."""
+    prov = profile.get("provenance") or {}
+    mt = profile.get("model_target") or {}
+    hw_id = hardware_class_key(hw)
+    driver_ver = str(hw.get("driver") or "unknown").strip()
+    barb_ver = str(
+        barbatos_version
+        or prov.get("engine_commit")
+        or br._detect_git_short_sha()
+        or "unknown"
+    ).strip()
+    pack_sha = str(
+        prov.get("pack_sha256")
+        or mt.get("primary_pack_sha256")
+        or f"model:{mt.get('primary_model') or 'unknown'}:{mt.get('primary_quant') or 'unknown'}"
+    ).strip()
+    fp = {
+        "hardware_id": hw_id,
+        "driver_version": driver_ver,
+        "barbatos_version": barb_ver,
+        "model_pack_sha": pack_sha,
+    }
+    fp["fingerprint_sha256"] = _sha256_bytes(_canonical_json_bytes(fp))
+    return fp
+
+
+def estimate_turbofit_roofline_decode_tok_s(
+    hw: Dict[str, Any],
+    profile: Dict[str, Any],
+) -> Optional[float]:
+    """Estimate theoretical memory-bandwidth decode ceiling (tok/s) for the active pack."""
+    se = profile.get("safety_envelope") or {}
+    mt = profile.get("model_target") or {}
+    sc = profile.get("scorecard") or {}
+
+    explicit_ceiling = se.get("roofline_decode_tok_s") or sc.get("roofline_decode_tok_s")
+    if _is_finite_number(explicit_ceiling) and float(explicit_ceiling) > 0:
+        return round(float(explicit_ceiling), 2)
+
+    bw_gbps = hw.get("bandwidth_gbps")
+    if not _is_finite_number(bw_gbps) or float(bw_gbps) <= 0:
+        return None
+    bw = float(bw_gbps)
+
+    active_gb = mt.get("active_weights_gb") or se.get("active_weights_gb")
+    if not (_is_finite_number(active_gb) and float(active_gb) > 0):
+        model_l = str(mt.get("primary_model") or "").lower()
+        quant_l = str(mt.get("primary_quant") or "").lower()
+        # Active bytes per decoded token for Barbatos NVFP4/FP8 MoE vs dense packs
+        if any(k in model_l for k in ("qwen4", "inkling", "glimmer", "35b-a3b", "30b")):
+            active_gb = 3.6 if ("nvfp4" in quant_l or "mxfp4" in quant_l or "q4" in quant_l) else 5.5
+        elif "27b" in model_l:
+            active_gb = 4.2 if "q1" in quant_l else 14.0
+        else:
+            est_vram = float(se.get("estimated_vram_gib") or 12.0)
+            active_gb = max(2.0, min(est_vram * 0.25, 12.0))
+
+    return round(bw / float(active_gb), 2)
+
+
+class ConvergenceStore:
+    """Persists converged fingerprints and monthly session counts for dormancy & cap enforcement."""
+
+    def __init__(self, config_dir: pathlib.Path) -> None:
+        self.state_dir = config_dir / STATE_SUBDIR
+        self.state_path = self.state_dir / "convergence-state.json"
+
+    def load(self) -> Dict[str, Any]:
+        if not self.state_path.is_file():
+            return {"converged_fingerprint": None, "monthly_sessions": {}}
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("converged_fingerprint", None)
+                data.setdefault("monthly_sessions", {})
+                return data
+        except (OSError, ValueError):
+            pass
+        return {"converged_fingerprint": None, "monthly_sessions": {}}
+
+    def save(self, state: Dict[str, Any]) -> None:
+        _atomic_write_json_any(self.state_path, state)
+
+    def current_month_key(self) -> str:
+        return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
+
+    def monthly_session_count(self, month_key: Optional[str] = None) -> int:
+        mk = month_key or self.current_month_key()
+        state = self.load()
+        raw = (state.get("monthly_sessions") or {}).get(mk, 0)
+        return int(raw) if isinstance(raw, int) else 0
+
+    def record_session_run(self, month_key: Optional[str] = None) -> int:
+        mk = month_key or self.current_month_key()
+        state = self.load()
+        ms = state.setdefault("monthly_sessions", {})
+        ms[mk] = int(ms.get(mk, 0)) + 1
+        self.save(state)
+        return ms[mk]
+
+    def is_dormant_for(self, fingerprint: Dict[str, str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        state = self.load()
+        conv = state.get("converged_fingerprint")
+        if not isinstance(conv, dict):
+            return False, None
+        if conv.get("fingerprint_sha256") == fingerprint.get("fingerprint_sha256"):
+            return True, conv
+        return False, conv
+
+    def record_converged(
+        self,
+        fingerprint: Dict[str, str],
+        *,
+        reason: str,
+        session_id: str,
+        roofline_utilization_pct: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        state = self.load()
+        rec = dict(fingerprint)
+        rec["converged_at"] = _utc_now_iso()
+        rec["reason"] = reason
+        rec["session_id"] = session_id
+        rec["roofline_utilization_pct"] = roofline_utilization_pct
+        state["converged_fingerprint"] = rec
+        self.save(state)
+        return rec
+
+
+# ---------------------------------------------------------------------------
 # AI-Assisted / Heuristic Candidate Proposer
 # ---------------------------------------------------------------------------
 
@@ -1184,9 +1751,23 @@ def make_live_evaluator(
             )
         temp_c = metrics.get("gpu_temp_c") if isinstance(metrics, dict) else None
         free_gib = metrics.get("free_vram_gib") if isinstance(metrics, dict) else None
+        power_draw_w: Optional[float] = None
+        power_limit_w: Optional[float] = None
+        tdp_w: Optional[float] = None
+        if vendor == "nvidia":
+            power_draw_w, power_limit_w, tdp_w = sample_nvidia_power_telemetry()
+            if isinstance(metrics, dict):
+                if power_draw_w is not None:
+                    metrics["power_draw_w"] = round(power_draw_w, 1)
+                if power_limit_w is not None:
+                    metrics["power_limit_w"] = round(power_limit_w, 1)
+                if tdp_w is not None:
+                    metrics["tdp_w"] = round(tdp_w, 1)
         if not ok:
             low = reason.lower()
-            if "temp" in low:
+            if "power" in low or "watt" in low or "tdp" in low:
+                cat = "power_violation"
+            elif "temp" in low:
                 cat = "thermal_violation"
             elif "vram" in low or "oom" in low:
                 cat = "vram_violation"
@@ -1197,10 +1778,13 @@ def make_live_evaluator(
             return MeasurementResult(
                 ok=False,
                 reason=reason,
-                parity_canary_passed=False if cat == "parity_canary_failed" else False,
+                parity_canary_passed=False,
                 metrics=metrics or {},
                 gpu_temp_c=float(temp_c) if _is_finite_number(temp_c) else None,
                 free_vram_gib=float(free_gib) if _is_finite_number(free_gib) else None,
+                power_draw_w=power_draw_w,
+                power_limit_w=power_limit_w,
+                tdp_w=tdp_w,
                 failure_category=cat,
             )
         return MeasurementResult(
@@ -1210,6 +1794,9 @@ def make_live_evaluator(
             metrics=metrics,
             gpu_temp_c=float(temp_c) if _is_finite_number(temp_c) else None,
             free_vram_gib=float(free_gib) if _is_finite_number(free_gib) else None,
+            power_draw_w=power_draw_w,
+            power_limit_w=power_limit_w,
+            tdp_w=tdp_w,
             failure_category=None,
         )
 
@@ -1221,6 +1808,8 @@ def make_simulated_evaluator(
     *,
     base_temp_c: float = 64.0,
     base_free_vram_gib: float = 12.0,
+    tdp_w: float = 350.0,
+    base_power_w: float = 275.0,
 ) -> Callable[[Dict[str, Any], SafetyEnvelopeBounds], MeasurementResult]:
     """Deterministic simulated machine evaluator reusing barbatos_tune.make_dry_run_evaluator."""
     dry_fn = bt.make_dry_run_evaluator(preset)
@@ -1230,12 +1819,17 @@ def make_simulated_evaluator(
         rc = candidate.get("runtime_config") or {}
         chunk = int(rc.get("prefill_chunk_rows") or 1024)
         moe = int(rc.get("moe_m_tile") or 64)
-        # Small realistic deterministic thermal & VRAM response
+        # Small realistic deterministic thermal, VRAM, and wattage response
         temp_c = round(base_temp_c + (2.0 if moe >= 128 else 0.0) + (1.5 if chunk >= 2048 else 0.0), 1)
         free_vram = round(base_free_vram_gib - (0.4 if chunk >= 2048 else 0.0), 2)
+        eff_tdp = float(bounds.tdp_w or tdp_w)
+        power_w = round(base_power_w + (10.0 if moe >= 128 else 0.0) + (8.0 if chunk >= 2048 else 0.0), 1)
         metrics = dict(metrics)
         metrics["gpu_temp_c"] = temp_c
         metrics["free_vram_gib"] = free_vram
+        metrics["power_draw_w"] = power_w
+        metrics["power_limit_w"] = eff_tdp
+        metrics["tdp_w"] = eff_tdp
         metrics["parity_canary_passed"] = True
         return MeasurementResult(
             ok=ok,
@@ -1244,6 +1838,9 @@ def make_simulated_evaluator(
             metrics=metrics,
             gpu_temp_c=temp_c,
             free_vram_gib=free_vram,
+            power_draw_w=power_w,
+            power_limit_w=eff_tdp,
+            tdp_w=eff_tdp,
             failure_category=None,
         )
 
@@ -1266,6 +1863,21 @@ def enforce_measurement_safety_gates(
             False,
             "thermal_violation",
             f"GPU temperature {result.gpu_temp_c:.1f}C exceeded safety envelope max_temp_c={bounds.max_temp_c:.1f}C",
+        )
+
+    power_cap_w = bounds.effective_max_power_w(result.tdp_w or result.power_limit_w)
+    if result.power_draw_w is not None and power_cap_w is not None and result.power_draw_w > power_cap_w:
+        tdp_ref = result.tdp_w or bounds.tdp_w or result.power_limit_w
+        pct_note = (
+            f" ({result.power_draw_w / tdp_ref * 100.0:.1f}% of {tdp_ref:.0f}W TDP; "
+            f"cap={bounds.max_power_pct_of_tdp:.0f}% TDP)"
+            if tdp_ref and tdp_ref > 0
+            else ""
+        )
+        return (
+            False,
+            "power_violation",
+            f"GPU power draw {result.power_draw_w:.1f}W exceeded hard wattage ceiling {power_cap_w:.1f}W{pct_note}",
         )
 
     if result.free_vram_gib is not None and result.free_vram_gib < bounds.min_free_vram_gib:
@@ -1301,8 +1913,12 @@ def enforce_measurement_safety_gates(
 def _metric_snapshot(metrics: Dict[str, Any], bounds: SafetyEnvelopeBounds, profile_sha256: str) -> Dict[str, Any]:
     temp_c = metrics.get("gpu_temp_c")
     free_vram = metrics.get("free_vram_gib")
+    power_w = metrics.get("power_draw_w")
+    tdp_w = metrics.get("tdp_w") or bounds.tdp_w
+    max_power_w = bounds.effective_max_power_w(tdp_w)
     temp_headroom = round(bounds.max_temp_c - float(temp_c), 1) if _is_finite_number(temp_c) else None
     vram_headroom = round(float(free_vram) - bounds.min_free_vram_gib, 2) if _is_finite_number(free_vram) else None
+    power_headroom = round(max_power_w - float(power_w), 1) if (_is_finite_number(power_w) and max_power_w is not None) else None
     return {
         "profile_sha256": profile_sha256,
         "workload_preset": metrics.get("workload_preset"),
@@ -1315,6 +1931,12 @@ def _metric_snapshot(metrics: Dict[str, Any], bounds: SafetyEnvelopeBounds, prof
         "gpu_temp_c": temp_c,
         "max_temp_c": bounds.max_temp_c,
         "thermal_headroom_c": temp_headroom,
+        "power_draw_w": power_w,
+        "power_limit_w": metrics.get("power_limit_w"),
+        "tdp_w": tdp_w,
+        "max_power_w": max_power_w,
+        "max_power_pct_of_tdp": bounds.max_power_pct_of_tdp,
+        "power_headroom_w": power_headroom,
         "free_vram_gib": free_vram,
         "min_free_vram_gib": bounds.min_free_vram_gib,
         "vram_headroom_gib": vram_headroom,
@@ -1343,6 +1965,14 @@ def run_hill_climb_session(
     max_seconds: int = DEFAULT_MAX_SECONDS,
     min_gain_pct: float = DEFAULT_MIN_GAIN_PCT,
     max_temp_cap_c: float = DEFAULT_MAX_TEMP_C,
+    max_power_w: Optional[float] = None,
+    max_power_pct_of_tdp: float = DEFAULT_MAX_POWER_PCT_OF_TDP,
+    plateau_trials: int = DEFAULT_PLATEAU_TRIALS,
+    roofline_stop_pct: float = DEFAULT_ROOFLINE_STOP_PCT,
+    max_monthly_sessions: int = DEFAULT_MAX_MONTHLY_SESSIONS,
+    force_retune: bool = False,
+    accept_tuning_terms: bool = False,
+    barbatos_version: Optional[str] = None,
     scratch_bind: str = DEFAULT_SCRATCH_BIND,
     assume_idle: bool = False,
     dry_run: bool = False,
@@ -1351,6 +1981,7 @@ def run_hill_climb_session(
     proposer: Optional[Any] = None,
     evaluator_fn: Optional[Callable[[Dict[str, Any], SafetyEnvelopeBounds], MeasurementResult]] = None,
     hw_probe_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    health_probe_fn: Optional[Callable[[Dict[str, Any]], HardwareHealthReport]] = None,
     idle_sample_fn: Optional[Callable[[], Tuple[Optional[float], Optional[float], bool]]] = None,
     post_promote_verify_fn: Optional[Callable[[Dict[str, Any], pathlib.Path], Tuple[bool, str]]] = None,
     barbatos_bin: str = "barbatos",
@@ -1369,6 +2000,14 @@ def run_hill_climb_session(
         raise ValueError(f"max_trials must be in [1, {DEFAULT_MAX_TRIALS}], got {max_trials}")
     if max_seconds < 1 or max_seconds > DEFAULT_MAX_SECONDS:
         raise ValueError(f"max_seconds must be in [1, {DEFAULT_MAX_SECONDS}], got {max_seconds}")
+    if plateau_trials < 1:
+        raise ValueError(f"plateau_trials must be >= 1, got {plateau_trials}")
+    if not (0.0 < roofline_stop_pct <= 100.0):
+        raise ValueError(f"roofline_stop_pct must be in (0, 100], got {roofline_stop_pct}")
+    if not (0.0 < max_power_pct_of_tdp <= 100.0):
+        raise ValueError(f"max_power_pct_of_tdp must be in (0, 100], got {max_power_pct_of_tdp}")
+    if max_monthly_sessions < 1:
+        raise ValueError(f"max_monthly_sessions must be >= 1, got {max_monthly_sessions}")
 
     config_dir.mkdir(parents=True, exist_ok=True)
     state_dir = config_dir / STATE_SUBDIR
@@ -1378,6 +2017,77 @@ def run_hill_climb_session(
 
     snapshots = SnapshotStore(config_dir)
     approvals = ApprovalStore(config_dir)
+    consent_store = ConsentStore(config_dir)
+    conv_store = ConvergenceStore(config_dir)
+
+    # 0. Legal Consent Gate (LEGAL_REVIEW_REQUIRED) — fail closed before probing or mutating anything
+    if accept_tuning_terms:
+        consent_rec = consent_store.record_acceptance(accepted_by="customer_cli")
+    else:
+        consent_rec = consent_store.load()
+
+    if not consent_store.has_valid_consent():
+        legal_gate = {
+            "consent_recorded": False,
+            "consent_path": str(consent_store.consent_path),
+            "required_consent_version": CURRENT_CONSENT_VERSION,
+            "legal_review_status": LEGAL_REVIEW_GATE,
+            "scope": "barbatos_software_runtime_knobs_only",
+            "overclocking_prohibited": True,
+        }
+        refusal_report: Dict[str, Any] = {
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "session_id": session_id,
+            "started_at": started_at,
+            "finished_at": _utc_now_iso(),
+            "duration_sec": round(time.monotonic() - started_monotonic, 2),
+            "status": "consent_required",
+            "dry_run": bool(dry_run),
+            "legal_gate": legal_gate,
+            "hardware": {},
+            "hardware_health": None,
+            "autonomy_policy": {
+                "max_temp_c": max_temp_cap_c,
+                "max_power_w": max_power_w,
+                "max_power_pct_of_tdp": max_power_pct_of_tdp,
+                "min_gain_pct": min_gain_pct,
+                "max_trials": max_trials,
+                "max_seconds": max_seconds,
+                "plateau_trials": plateau_trials,
+                "roofline_stop_pct": roofline_stop_pct,
+                "max_monthly_sessions": max_monthly_sessions,
+                "telemetry_opt_in": bool(telemetry_opt_in),
+            },
+            "idle_gate": {"idle_ready": False, "reasons": ["consent_required"]},
+            "convergence": {"converged": False, "dormant": False, "reason": None},
+            "baseline": None,
+            "final": None,
+            "delta": {},
+            "trials_run": 0,
+            "accepted_changes": [],
+            "rejected_proposals": [],
+            "rollbacks": [],
+            "pending_approvals": [],
+            "trials": [],
+            "snapshots": snapshots.pointer_summary(),
+            "telemetry": {"opt_in": bool(telemetry_opt_in), "emitted": False, "receipt_path": None, "validation_errors": []},
+            "notes": [
+                f"Refused to run hill climb without recorded customer consent ({LEGAL_REVIEW_GATE}). "
+                f"Record consent with --accept-tuning-terms or `barbatos_hill_climb_agent.py consent --config-dir {config_dir} --accept`."
+            ],
+        }
+        _atomic_write_json_any(state_dir / "last-report.json", refusal_report)
+        _atomic_write_text(state_dir / "last-report.md", render_customer_report_markdown(refusal_report))
+        return EXIT_CONSENT_REQUIRED, refusal_report
+
+    legal_gate = {
+        "consent_recorded": True,
+        "consent_version": (consent_rec or {}).get("consent_version"),
+        "accepted_at": (consent_rec or {}).get("accepted_at"),
+        "legal_review_status": LEGAL_REVIEW_GATE,
+        "scope": "barbatos_software_runtime_knobs_only",
+        "overclocking_prohibited": True,
+    }
 
     # Apply any inline --approve <id> passed on CLI for this session
     for pid in approved_proposal_ids or []:
@@ -1389,7 +2099,8 @@ def run_hill_climb_session(
     reg_data = json.loads(registry_path.read_text(encoding="utf-8"))
     reg_profiles = reg_data.get("profiles") or []
 
-    # Load active profile if present, else select starting prior and seed active-profile.json
+    # Load active profile if present, else select starting prior (wait to write until health/dormancy pass!)
+    seeded_new_active = False
     if active_path.is_file():
         incumbent = json.loads(active_path.read_text(encoding="utf-8"))
         matched_prior = incumbent
@@ -1398,8 +2109,7 @@ def run_hill_climb_session(
         incumbent = copy.deepcopy(matched_prior)
         incumbent.setdefault("provenance", {})["profile_sha256"] = bt.canonical_profile_sha256(incumbent)
         incumbent["provenance"].setdefault("source", "ai-hill-climb:bootstrap")
-        bi._atomic_write_json(active_path, incumbent)
-        bi._atomic_write_json(ceiling_path, bi._build_mod19_ceiling(hw, incumbent))
+        seeded_new_active = True
 
     # Classify hardware familiarity against the registry
     hw_match_class, hw_match_note = classify_hardware_match(hw, matched_prior, reg_profiles)
@@ -1409,7 +2119,15 @@ def run_hill_climb_session(
         incumbent,
         max_temp_cap_c=max_temp_cap_c,
         min_gain_pct=min_gain_pct,
+        max_power_w=max_power_w,
+        max_power_pct_of_tdp=max_power_pct_of_tdp,
+        tdp_w=_estimate_gpu_tdp_w(hw) if dry_run else None,
     )
+
+    conv_fingerprint = compute_convergence_fingerprint(hw, incumbent, barbatos_version=barbatos_version)
+    roofline_tok_s = estimate_turbofit_roofline_decode_tok_s(hw, incumbent)
+    month_key = conv_store.current_month_key()
+    monthly_used = conv_store.monthly_session_count(month_key)
 
     # Helper to finalize & persist reports
     def _finish(
@@ -1417,6 +2135,8 @@ def run_hill_climb_session(
         status: str,
         *,
         idle_gate: Dict[str, Any],
+        health_report: Optional[HardwareHealthReport] = None,
+        convergence_info: Optional[Dict[str, Any]] = None,
         baseline_snap: Optional[Dict[str, Any]] = None,
         final_snap: Optional[Dict[str, Any]] = None,
         trials: Optional[List[TrialRecord]] = None,
@@ -1487,6 +2207,22 @@ def run_hill_climb_session(
                 telemetry_info["emitted"] = True
                 telemetry_info["receipt_path"] = str(tel_path)
 
+        default_conv = {
+            "converged": False,
+            "dormant": False,
+            "reason": None,
+            "fingerprint": conv_fingerprint,
+            "roofline_decode_tok_s": roofline_tok_s,
+            "roofline_stop_pct": roofline_stop_pct,
+            "roofline_utilization_pct": None,
+            "plateau_trials": plateau_trials,
+            "monthly_sessions_used": conv_store.monthly_session_count(month_key),
+            "max_monthly_sessions": max_monthly_sessions,
+            "month": month_key,
+        }
+        if convergence_info:
+            default_conv.update(convergence_info)
+
         report: Dict[str, Any] = {
             "schema_version": REPORT_SCHEMA_VERSION,
             "session_id": session_id,
@@ -1495,6 +2231,7 @@ def run_hill_climb_session(
             "duration_sec": round(time.monotonic() - started_monotonic, 2),
             "status": status,
             "dry_run": bool(dry_run),
+            "legal_gate": legal_gate,
             "hardware": {
                 "vendor": hw.get("vendor"),
                 "backend": hw.get("backend"),
@@ -1508,18 +2245,26 @@ def run_hill_climb_session(
                 "match_note": hw_match_note,
                 "profile_id": incumbent.get("profile_id"),
             },
+            "hardware_health": asdict(health_report) if health_report is not None else None,
             "autonomy_policy": {
                 "max_temp_c": bounds.max_temp_c,
+                "max_power_w": bounds.effective_max_power_w(),
+                "max_power_pct_of_tdp": bounds.max_power_pct_of_tdp,
+                "tdp_w": bounds.tdp_w,
                 "min_free_vram_gib": bounds.min_free_vram_gib,
                 "min_gain_pct": bounds.min_gain_pct,
                 "max_trials": max_trials,
                 "max_seconds": max_seconds,
+                "plateau_trials": plateau_trials,
+                "roofline_stop_pct": roofline_stop_pct,
+                "max_monthly_sessions": max_monthly_sessions,
                 "idle_required": not assume_idle,
                 "ac_power_required": not assume_idle,
                 "scratch_bind": scratch_bind,
                 "telemetry_opt_in": bool(telemetry_opt_in),
             },
             "idle_gate": idle_gate,
+            "convergence": default_conv,
             "baseline": baseline_snap,
             "final": final_snap,
             "delta": delta,
@@ -1538,6 +2283,41 @@ def run_hill_climb_session(
         md_text = render_customer_report_markdown(report)
         _atomic_write_text(state_dir / "last-report.md", md_text)
         return rc, report
+
+    # 1b. Fingerprint-Based Dormancy & Monthly Session Cap Check
+    is_dormant, prev_conv = conv_store.is_dormant_for(conv_fingerprint)
+    if is_dormant and not force_retune:
+        return _finish(
+            EXIT_OK,
+            "dormant_converged",
+            idle_gate={"idle_ready": True, "skipped": True, "reasons": []},
+            convergence_info={
+                "converged": True,
+                "dormant": True,
+                "reason": f"dormant: already converged for unchanged fingerprint ({conv_fingerprint['fingerprint_sha256'][:12]})",
+                "previous_convergence": prev_conv,
+            },
+            notes=[
+                "Skipping hill climb: hardware, driver, Barbatos version, and model pack SHA are unchanged since last convergence. "
+                "Pass --force-retune to run again (subject to monthly session cap)."
+            ],
+        )
+
+    if monthly_used >= max_monthly_sessions:
+        return _finish(
+            EXIT_MONTHLY_CAP,
+            "monthly_cap_reached",
+            idle_gate={"idle_ready": False, "skipped": True, "reasons": ["monthly_cap_reached"]},
+            convergence_info={
+                "converged": bool(is_dormant),
+                "dormant": False,
+                "reason": f"monthly session cap reached ({monthly_used}/{max_monthly_sessions} in {month_key})",
+            },
+            notes=[
+                f"Monthly hill climb session cap reached ({monthly_used}/{max_monthly_sessions} sessions in {month_key}). "
+                "Wait for next month or increase --max-monthly-sessions."
+            ],
+        )
 
     # 2. Idle & AC Power Gate (autonomous runs require idle GPU + AC power)
     if assume_idle:
@@ -1579,6 +2359,34 @@ def run_hill_climb_session(
                 notes=["Autonomous hill climb deferred until GPU is idle (<15% util, <60C) and host is on AC power."],
             )
 
+    # 2b. Healthy-Hardware Pre-Flight Gate (refuse to climb on unhealthy/unreadable GPU sensors)
+    raw_health = (
+        health_probe_fn(hw)
+        if health_probe_fn is not None
+        else probe_hardware_health(hw, dry_run=dry_run)
+    )
+    if raw_health.tdp_w is not None and bounds.tdp_w is None:
+        bounds.tdp_w = raw_health.tdp_w
+    elif raw_health.tdp_w is not None:
+        bounds.tdp_w = raw_health.tdp_w
+    require_power_sensors = (str(hw.get("vendor") or "").lower() == "nvidia") and (not dry_run or health_probe_fn is not None)
+    health_report = evaluate_hardware_health(
+        raw_health,
+        bounds,
+        require_power_sensors=require_power_sensors,
+    )
+    if not health_report.healthy:
+        return _finish(
+            EXIT_UNHEALTHY_HARDWARE,
+            "unhealthy_hardware",
+            idle_gate=idle_gate,
+            health_report=health_report,
+            notes=[
+                "Refused to run hill climb because pre-flight hardware health check failed: "
+                + "; ".join(health_report.reasons)
+            ],
+        )
+
     # 3. Unknown Hardware Class First-Run Approval Gate
     if hw_match_class == "unknown_hardware_class" and not approvals.is_hardware_approved(hw_key):
         hw_proposal_id = f"approve-hw-{_sha256_bytes(hw_key.encode('utf-8'))[:10]}"
@@ -1619,10 +2427,12 @@ def run_hill_climb_session(
                 current_bounds={
                     "max_temp_c": bounds.max_temp_c,
                     "min_free_vram_gib": bounds.min_free_vram_gib,
+                    "max_power_w": bounds.effective_max_power_w(),
                 },
                 requested_bounds={
                     "max_temp_c": bounds.max_temp_c,
                     "min_free_vram_gib": bounds.min_free_vram_gib,
+                    "max_power_w": bounds.effective_max_power_w(),
                 },
                 reasons=[f"first run on unknown hardware class ({hw_key}) requires explicit customer approval"],
             )
@@ -1631,6 +2441,7 @@ def run_hill_climb_session(
                 EXIT_APPROVAL_REQUIRED,
                 "approval_required",
                 idle_gate=idle_gate,
+                health_report=health_report,
                 pending_list=[pending_hw],
                 notes=[
                     f"Refused autonomous run on unrecognized hardware class '{hw_key}'. "
@@ -1638,13 +2449,20 @@ def run_hill_climb_session(
                 ],
             )
 
+    # Now that consent, dormancy, monthly cap, idle/AC, health, and hardware familiarity passed,
+    # seed active-profile.json if missing and record this session against the monthly cap.
+    if seeded_new_active and not active_path.is_file():
+        bi._atomic_write_json(active_path, incumbent)
+        bi._atomic_write_json(ceiling_path, bi._build_mod19_ceiling(hw, incumbent))
+    conv_store.record_session_run(month_key)
+
     # 4. Snapshot Pre-Session Last Known Good Config (byte-exact)
     snapshots.capture_snapshot("pre-session", role="pre_session")
 
     # 5. Resolve Evaluator & Proposer
     if evaluator_fn is None:
         if dry_run:
-            evaluator_fn = make_simulated_evaluator(preset)
+            evaluator_fn = make_simulated_evaluator(preset, tdp_w=bounds.tdp_w or 350.0)
         else:
             if not model_path:
                 raise ValueError("--model-path is required for live hill climb (or pass --dry-run)")
@@ -1670,6 +2488,7 @@ def run_hill_climb_session(
             EXIT_ERROR,
             "baseline_failed",
             idle_gate=idle_gate,
+            health_report=health_report,
             notes=[f"Baseline incumbent failed safety/parity gate ({base_fail_cat}): {base_fail_reason}"],
         )
 
@@ -1678,32 +2497,60 @@ def run_hill_climb_session(
         incumbent_metrics["gpu_temp_c"] = baseline_res.gpu_temp_c
     if baseline_res.free_vram_gib is not None:
         incumbent_metrics["free_vram_gib"] = baseline_res.free_vram_gib
+    if baseline_res.power_draw_w is not None:
+        incumbent_metrics["power_draw_w"] = baseline_res.power_draw_w
+    if baseline_res.power_limit_w is not None:
+        incumbent_metrics["power_limit_w"] = baseline_res.power_limit_w
+    if baseline_res.tdp_w is not None:
+        incumbent_metrics["tdp_w"] = baseline_res.tdp_w
     incumbent_metrics["parity_canary_passed"] = True
 
     baseline_sha = bt.canonical_profile_sha256(incumbent)
     baseline_snapshot = _metric_snapshot(incumbent_metrics, bounds, baseline_sha)
     incumbent_score = float(incumbent_metrics["composite_score"])
 
-    # 7. Iterative Agent Hill Climb Loop
+    # Helper to compute current TurboFit roofline utilization %
+    def _roofline_util_pct(metrics_dict: Dict[str, Any]) -> Optional[float]:
+        if roofline_tok_s is None or roofline_tok_s <= 0:
+            return None
+        dec = metrics_dict.get("c1_decode_tok_s")
+        if not _is_finite_number(dec):
+            return None
+        return round((float(dec) / roofline_tok_s) * 100.0, 2)
+
+    # 7. Iterative Agent Hill Climb Loop (with plateau + TurboFit roofline convergence stops)
     trials: List[TrialRecord] = []
     rollbacks: List[RollbackEvent] = []
     pending_approvals: List[PendingApproval] = []
     accepted_count = 0
     trials_executed = 0
+    consecutive_non_improving = 0
+    converged = False
+    convergence_reason: Optional[str] = None
+    roofline_util = _roofline_util_pct(incumbent_metrics)
 
-    while trials_executed < max_trials:
+    # Check if baseline ALREADY meets TurboFit roofline stopping threshold
+    if roofline_util is not None and roofline_util >= roofline_stop_pct:
+        converged = True
+        convergence_reason = (
+            f"turbofit_roofline: baseline decode {incumbent_metrics.get('c1_decode_tok_s')} tok/s "
+            f"reached {roofline_util:.1f}% >= {roofline_stop_pct:.1f}% of ceiling ({roofline_tok_s:.1f} tok/s)"
+        )
+
+    while not converged and trials_executed < max_trials:
         if (time.monotonic() - started_monotonic) >= max_seconds:
             break
 
         proposal = proposer.next_proposal(hw, incumbent, baseline_snapshot, incumbent_metrics, trials)
         if proposal is None:
+            converged = True
+            convergence_reason = "search_exhausted: no further candidate proposals within current space"
             break
 
         # Refresh approvals map (includes CLI --approve and persisted approvals)
         approved_map = approvals.load_all()
         for pid in approved_proposal_ids or []:
             if pid not in approved_map:
-                # Allow direct pre-approval by exact proposal_id supplied by caller
                 approved_map[pid] = {
                     "proposal_id": pid,
                     "status": "approved",
@@ -1769,7 +2616,7 @@ def run_hill_climb_session(
         safe, fail_cat, fail_reason = enforce_measurement_safety_gates(res, effective_bounds)
 
         if not safe:
-            # Safety, parity, or crash/timeout violation -> AUTOMATIC ROLLBACK to byte-identical LKG
+            # Safety (thermal/power/VRAM), parity, or crash/timeout violation -> AUTOMATIC ROLLBACK to byte-identical LKG
             rb_event = snapshots.restore_snapshot(
                 snapshot_id=snap_id,
                 mode="automatic",
@@ -1800,18 +2647,26 @@ def run_hill_climb_session(
                     parity_canary_passed=res.parity_canary_passed,
                     gpu_temp_c=res.gpu_temp_c,
                     free_vram_gib=res.free_vram_gib,
+                    power_draw_w=res.power_draw_w,
+                    power_limit_w=res.power_limit_w,
+                    tdp_w=res.tdp_w,
                     metrics=res.metrics,
                     snapshot_id=snap_id,
                     rollback_triggered=True,
                 )
             )
+            consecutive_non_improving += 1
+            if consecutive_non_improving >= plateau_trials:
+                converged = True
+                convergence_reason = (
+                    f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
+                )
             continue
 
         cand_score = float(res.metrics["composite_score"])
         gain_pct = round(((cand_score - incumbent_score) / max(incumbent_score, 1e-6)) * 100.0, 2)
 
         if gain_pct < effective_bounds.min_gain_pct:
-            # Insufficient gain or regression -> reject and guarantee active profile stays byte-identical to LKG
             cur_sha = _sha256_file_bytes(active_path)
             rb_triggered = False
             if cur_sha != pre_trial_snap["active_raw_sha256"]:
@@ -1845,11 +2700,20 @@ def run_hill_climb_session(
                     parity_canary_passed=True,
                     gpu_temp_c=res.gpu_temp_c,
                     free_vram_gib=res.free_vram_gib,
+                    power_draw_w=res.power_draw_w,
+                    power_limit_w=res.power_limit_w,
+                    tdp_w=res.tdp_w,
                     metrics=res.metrics,
                     snapshot_id=snap_id,
                     rollback_triggered=rb_triggered,
                 )
             )
+            consecutive_non_improving += 1
+            if consecutive_non_improving >= plateau_trials:
+                converged = True
+                convergence_reason = (
+                    f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
+                )
             continue
 
         # Verified strictly better AND within all bounds -> promote atomically
@@ -1896,14 +2760,23 @@ def run_hill_climb_session(
                         parity_canary_passed=True,
                         gpu_temp_c=res.gpu_temp_c,
                         free_vram_gib=res.free_vram_gib,
+                        power_draw_w=res.power_draw_w,
+                        power_limit_w=res.power_limit_w,
+                        tdp_w=res.tdp_w,
                         metrics=res.metrics,
                         snapshot_id=snap_id,
                         rollback_triggered=True,
                     )
                 )
+                consecutive_non_improving += 1
+                if consecutive_non_improving >= plateau_trials:
+                    converged = True
+                    convergence_reason = (
+                        f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
+                    )
                 continue
 
-        # Promotion succeeded: update incumbent, bounds (if approved expansion), and LKG snapshot
+        # Promotion succeeded: update incumbent, bounds, and LKG snapshot; reset plateau counter
         prev_incumbent_score = incumbent_score
         incumbent = promoted_profile
         bounds = effective_bounds
@@ -1913,8 +2786,15 @@ def run_hill_climb_session(
             incumbent_metrics["gpu_temp_c"] = res.gpu_temp_c
         if res.free_vram_gib is not None:
             incumbent_metrics["free_vram_gib"] = res.free_vram_gib
+        if res.power_draw_w is not None:
+            incumbent_metrics["power_draw_w"] = res.power_draw_w
+        if res.power_limit_w is not None:
+            incumbent_metrics["power_limit_w"] = res.power_limit_w
+        if res.tdp_w is not None:
+            incumbent_metrics["tdp_w"] = res.tdp_w
         incumbent_metrics["parity_canary_passed"] = True
         accepted_count += 1
+        consecutive_non_improving = 0
 
         if autonomy_label == "customer_approved":
             approvals.mark_applied(proposal.proposal_id)
@@ -1931,7 +2811,7 @@ def run_hill_climb_session(
                 rationale=proposal.rationale,
                 autonomy=autonomy_label,
                 decision="accepted",
-                reason=f"verified gain +{gain_pct:.2f}% (parity=PASS, temp/VRAM within bounds)",
+                reason=f"verified gain +{gain_pct:.2f}% (parity=PASS, temp/power/VRAM within bounds)",
                 failure_category=None,
                 incumbent_score=prev_incumbent_score,
                 candidate_score=cand_score,
@@ -1939,19 +2819,44 @@ def run_hill_climb_session(
                 parity_canary_passed=True,
                 gpu_temp_c=res.gpu_temp_c,
                 free_vram_gib=res.free_vram_gib,
+                power_draw_w=res.power_draw_w,
+                power_limit_w=res.power_limit_w,
+                tdp_w=res.tdp_w,
                 metrics=res.metrics,
                 snapshot_id=snap_id,
                 rollback_triggered=False,
             )
         )
 
+        # Check TurboFit roofline convergence stopping rule after improvement
+        roofline_util = _roofline_util_pct(incumbent_metrics)
+        if roofline_util is not None and roofline_util >= roofline_stop_pct:
+            converged = True
+            convergence_reason = (
+                f"turbofit_roofline: decode {incumbent_metrics.get('c1_decode_tok_s')} tok/s "
+                f"reached {roofline_util:.1f}% >= {roofline_stop_pct:.1f}% of ceiling ({roofline_tok_s:.1f} tok/s)"
+            )
+
     final_sha = bt.canonical_profile_sha256(incumbent)
     final_snapshot = _metric_snapshot(incumbent_metrics, bounds, final_sha)
+    roofline_util = _roofline_util_pct(incumbent_metrics)
+
+    # Persist converged fingerprint for dormancy on future runs (recompute in case model pack changed via approval)
+    final_fp = compute_convergence_fingerprint(hw, incumbent, barbatos_version=barbatos_version)
+    if converged and (trials_executed > 0 or (roofline_util is not None and roofline_util >= roofline_stop_pct)):
+        conv_store.record_converged(
+            final_fp,
+            reason=convergence_reason or "converged",
+            session_id=session_id,
+            roofline_utilization_pct=roofline_util,
+        )
 
     if accepted_count > 0:
         final_status = "improved"
     elif pending_approvals and trials_executed == 0:
         final_status = "approval_required"
+    elif converged:
+        final_status = "converged"
     else:
         final_status = "no_change"
 
@@ -1959,6 +2864,15 @@ def run_hill_climb_session(
         EXIT_OK,
         final_status,
         idle_gate=idle_gate,
+        health_report=health_report,
+        convergence_info={
+            "converged": converged,
+            "dormant": False,
+            "reason": convergence_reason,
+            "fingerprint": final_fp,
+            "roofline_utilization_pct": roofline_util,
+            "consecutive_non_improving": consecutive_non_improving,
+        },
         baseline_snap=baseline_snapshot,
         final_snap=final_snapshot,
         trials=trials,
@@ -2005,22 +2919,52 @@ def render_customer_report_markdown(report: Dict[str, Any]) -> str:
     pending = report.get("pending_approvals") or []
     tel = report.get("telemetry") or {}
     snaps = report.get("snapshots") or {}
+    health = report.get("hardware_health") or {}
+    conv = report.get("convergence") or {}
+    legal = report.get("legal_gate") or {}
 
     lines: List[str] = []
     lines.append("# Barbatos AI-Assisted Hill Climb Report")
     lines.append("")
     lines.append(f"- **Session:** `{report.get('session_id')}` ({report.get('status')})")
-    lines.append(
-        f"- **Hardware:** {hw.get('gpu_model')} ({hw.get('vendor')} / {hw.get('arch_tag')} / "
-        f"{hw.get('vram_gib')} GiB / {hw.get('bandwidth_gbps')} GB/s)"
+    if hw:
+        lines.append(
+            f"- **Hardware:** {hw.get('gpu_model')} ({hw.get('vendor')} / {hw.get('arch_tag')} / "
+            f"{hw.get('vram_gib')} GiB / {hw.get('bandwidth_gbps')} GB/s)"
+        )
+        lines.append(f"- **Profile:** `{hw.get('profile_id')}` (match: `{hw.get('match_class')}`)")
+    pw_str = (
+        f", max power <= {pol.get('max_power_w')}W ({pol.get('max_power_pct_of_tdp')}% TDP)"
+        if pol.get("max_power_w") is not None
+        else f", max power <= {pol.get('max_power_pct_of_tdp')}% TDP"
     )
-    lines.append(f"- **Profile:** `{hw.get('profile_id')}` (match: `{hw.get('match_class')}`)")
     lines.append(
         f"- **Budget & Envelope:** {report.get('trials_run', 0)}/{pol.get('max_trials')} trials, "
         f"{report.get('duration_sec', 0)}s/{pol.get('max_seconds')}s, "
-        f"max temp <= {pol.get('max_temp_c')}C, min free VRAM >= {pol.get('min_free_vram_gib')} GiB, "
-        f"min gain >= {pol.get('min_gain_pct')}%"
+        f"max temp <= {pol.get('max_temp_c')}C{pw_str}, "
+        f"min free VRAM >= {pol.get('min_free_vram_gib')} GiB, min gain >= {pol.get('min_gain_pct')}%"
     )
+    if conv:
+        lines.append(
+            f"- **Convergence:** converged=`{conv.get('converged')}`, dormant=`{conv.get('dormant')}`"
+            + (f", reason=`{conv.get('reason')}`" if conv.get("reason") else "")
+            + (
+                f", roofline={conv.get('roofline_utilization_pct')}% of {conv.get('roofline_decode_tok_s')} tok/s"
+                if conv.get("roofline_utilization_pct") is not None
+                else ""
+            )
+            + f", monthly sessions={conv.get('monthly_sessions_used', 0)}/{conv.get('max_monthly_sessions', DEFAULT_MAX_MONTHLY_SESSIONS)}"
+        )
+    if health:
+        lines.append(
+            f"- **Pre-Flight Hardware Health:** {'HEALTHY' if health.get('healthy') else 'UNHEALTHY'}"
+            + (f" ({'; '.join(health.get('reasons') or [])})" if health.get("reasons") else "")
+        )
+    if legal:
+        lines.append(
+            f"- **Legal Consent Gate:** consent_recorded=`{legal.get('consent_recorded')}`, "
+            f"status=`{legal.get('legal_review_status')}` (software execution knobs only; overclocking prohibited)"
+        )
     lines.append("")
 
     if base and fin:
@@ -2053,6 +2997,12 @@ def render_customer_report_markdown(report: Dict[str, Any]) -> str:
             f"{_fmt_num(base.get('gpu_temp_c'), 'C')} (+{_fmt_num(base.get('thermal_headroom_c'), 'C')}) | "
             f"{_fmt_num(fin.get('gpu_temp_c'), 'C')} (+{_fmt_num(fin.get('thermal_headroom_c'), 'C')}) | within bounds |"
         )
+        if base.get("power_draw_w") is not None or fin.get("power_draw_w") is not None:
+            lines.append(
+                f"| GPU power (cap {fin.get('max_power_w')}W / {fin.get('max_power_pct_of_tdp')}% TDP) | "
+                f"{_fmt_num(base.get('power_draw_w'), 'W')} (+{_fmt_num(base.get('power_headroom_w'), 'W')}) | "
+                f"{_fmt_num(fin.get('power_draw_w'), 'W')} (+{_fmt_num(fin.get('power_headroom_w'), 'W')}) | within bounds |"
+            )
         lines.append(
             f"| Free VRAM (headroom above {fin.get('min_free_vram_gib')} GiB) | "
             f"{_fmt_num(base.get('free_vram_gib'), ' GiB', 2)} (+{_fmt_num(base.get('vram_headroom_gib'), ' GiB', 2)}) | "
@@ -2167,6 +3117,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_seconds=args.max_seconds,
         min_gain_pct=args.min_gain_pct,
         max_temp_cap_c=args.max_temp_c,
+        max_power_w=args.max_power_w,
+        max_power_pct_of_tdp=args.max_power_pct_of_tdp,
+        plateau_trials=args.plateau_trials,
+        roofline_stop_pct=args.roofline_stop_pct,
+        max_monthly_sessions=args.max_monthly_sessions,
+        force_retune=bool(args.force_retune),
+        accept_tuning_terms=bool(args.accept_tuning_terms),
         scratch_bind=args.scratch_bind,
         assume_idle=bool(args.assume_idle),
         dry_run=bool(args.dry_run) or not bool(args.live),
@@ -2273,6 +3230,35 @@ def cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_consent(args: argparse.Namespace) -> int:
+    config_dir = pathlib.Path(args.config_dir).expanduser()
+    store = ConsentStore(config_dir)
+    if args.accept:
+        rec = store.record_acceptance(accepted_by=args.accepted_by)
+        if args.json:
+            print(json.dumps(rec, indent=2))
+        else:
+            print(
+                f"BARBATOS_TUNING_CONSENT_RECORDED version={rec['consent_version']} "
+                f"accepted_at={rec['accepted_at']} legal_gate={rec['legal_review_status']}"
+            )
+        return EXIT_OK
+    rec = store.load()
+    if args.json:
+        print(json.dumps(rec or {"accepted": False, "legal_review_status": LEGAL_REVIEW_GATE}, indent=2))
+    elif rec and store.has_valid_consent():
+        print(
+            f"Tuning consent recorded: version={rec['consent_version']}, "
+            f"accepted_at={rec['accepted_at']} ({rec.get('legal_review_status')})"
+        )
+    else:
+        print(
+            f"Tuning consent NOT recorded ({LEGAL_REVIEW_GATE}). "
+            f"Run with --accept or pass --accept-tuning-terms to `run`."
+        )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="barbatos_hill_climb_agent.py",
@@ -2290,6 +3276,33 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--max-seconds", type=int, default=DEFAULT_MAX_SECONDS)
     run_p.add_argument("--min-gain-pct", type=float, default=DEFAULT_MIN_GAIN_PCT)
     run_p.add_argument("--max-temp-c", type=float, default=DEFAULT_MAX_TEMP_C)
+    run_p.add_argument("--max-power-w", type=float, default=None, help="Explicit hard GPU power cap in watts")
+    run_p.add_argument(
+        "--max-power-pct-of-tdp",
+        type=float,
+        default=DEFAULT_MAX_POWER_PCT_OF_TDP,
+        help=f"Hard GPU wattage cap as %% of stock TDP (default: {DEFAULT_MAX_POWER_PCT_OF_TDP:.0f}%%, max 100%%)",
+    )
+    run_p.add_argument(
+        "--plateau-trials",
+        type=int,
+        default=DEFAULT_PLATEAU_TRIALS,
+        help=f"Stop early and mark converged after N consecutive non-improving trials (default: {DEFAULT_PLATEAU_TRIALS})",
+    )
+    run_p.add_argument(
+        "--roofline-stop-pct",
+        type=float,
+        default=DEFAULT_ROOFLINE_STOP_PCT,
+        help=f"Stop and mark converged when decode hits >= N%% of TurboFit bandwidth ceiling (default: {DEFAULT_ROOFLINE_STOP_PCT:.0f}%%)",
+    )
+    run_p.add_argument(
+        "--max-monthly-sessions",
+        type=int,
+        default=DEFAULT_MAX_MONTHLY_SESSIONS,
+        help=f"Maximum hill climb sessions per UTC month (default: {DEFAULT_MAX_MONTHLY_SESSIONS})",
+    )
+    run_p.add_argument("--force-retune", action="store_true", help="Override fingerprint dormancy (still bounded by monthly session cap)")
+    run_p.add_argument("--accept-tuning-terms", action="store_true", help="Record tuning-consent.json accepting Barbatos software-only tuning terms")
     run_p.add_argument("--scratch-bind", default=DEFAULT_SCRATCH_BIND)
     run_p.add_argument("--dry-run", action="store_true", help="Run against deterministic simulated evaluator")
     run_p.add_argument("--live", action="store_true", help="Run live against staging barbatos serve")
@@ -2332,6 +3345,13 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--config-dir", default=str(bi.DEFAULT_CONFIG_DIR), help="Barbatos config directory")
     rep_p.add_argument("--format", choices=["markdown", "json"], default="markdown")
     rep_p.set_defaults(func=cmd_report)
+
+    cons_p = sub.add_parser("consent", help="Inspect or record tuning-consent.json (LEGAL_REVIEW_REQUIRED gate)")
+    cons_p.add_argument("--config-dir", default=str(bi.DEFAULT_CONFIG_DIR), help="Barbatos config directory")
+    cons_p.add_argument("--accept", action="store_true", help="Record customer acceptance of software-only tuning terms")
+    cons_p.add_argument("--accepted-by", default="customer", help="Local label recorded in tuning-consent.json")
+    cons_p.add_argument("--json", action="store_true", help="Emit JSON output")
+    cons_p.set_defaults(func=cmd_consent)
 
     return ap
 
