@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::fsm::VIEW_IMAGE_TOOL_NAME;
 use crate::security::redact_secrets;
 
 /// Default RPC call timeout (2.5 seconds).
@@ -77,6 +78,9 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
 
 /// Hard upper bound on a single JSON-RPC line read from the Unix socket.
 pub const DEFAULT_MAX_RPC_LINE_BYTES: usize = 262_144;
+
+/// Response line limit for `view_image` only: 20 MiB of image bytes as base64, plus framing.
+pub const VIEW_IMAGE_MAX_RPC_LINE_BYTES: usize = 28 * 1024 * 1024;
 
 /// Transport endpoint for connecting to the Tier-1 TIR worker daemon.
 ///
@@ -252,10 +256,14 @@ pub struct WorkerResponse {
     pub output: String,
     pub latency_ms: f64,
     pub error: Option<String>,
+    /// Base64 image payload (`view_image` only); bypasses text redaction and clipping.
+    pub image_b64: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct WireResponse {
+    #[serde(default)]
+    image_b64: Option<String>,
     #[serde(default)]
     ok: bool,
     #[serde(default)]
@@ -466,7 +474,12 @@ impl TirWorkerClient {
         payload.push(b'\n');
 
         let allow_retry = !is_mutating_worker_method(method);
-        let fut = self.exchange_with_reconnect(&payload, allow_retry);
+        let max_line_bytes = if method == VIEW_IMAGE_TOOL_NAME {
+            self.config.max_rpc_line_bytes.max(VIEW_IMAGE_MAX_RPC_LINE_BYTES)
+        } else {
+            self.config.max_rpc_line_bytes
+        };
+        let fut = self.exchange_with_reconnect(&payload, allow_retry, max_line_bytes);
         let raw_line = match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res?,
             Err(_) => {
@@ -495,6 +508,7 @@ impl TirWorkerClient {
                 output: processed,
                 latency_ms,
                 error: None,
+                image_b64: wire.image_b64.filter(|_| method == VIEW_IMAGE_TOOL_NAME),
             })
         } else {
             let err_raw = wire
@@ -506,11 +520,17 @@ impl TirWorkerClient {
                 output: format!("ERROR: {err_clean}"),
                 latency_ms,
                 error: Some(err_clean),
+                image_b64: None,
             })
         }
     }
 
-    async fn exchange_with_reconnect(&self, payload: &[u8], allow_retry: bool) -> Result<String> {
+    async fn exchange_with_reconnect(
+        &self,
+        payload: &[u8],
+        allow_retry: bool,
+        max_line_bytes: usize,
+    ) -> Result<String> {
         let _permit = self
             .pool_sem
             .acquire()
@@ -559,7 +579,7 @@ impl TirWorkerClient {
             };
 
             let active_gen = active.generation;
-            match send_and_read_line(&mut active.reader, payload, self.config.max_rpc_line_bytes)
+            match send_and_read_line(&mut active.reader, payload, max_line_bytes)
                 .await
             {
                 Ok(line) => {

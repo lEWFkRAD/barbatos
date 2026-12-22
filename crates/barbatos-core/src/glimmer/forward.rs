@@ -156,6 +156,20 @@ impl GlimmerVisionEmbeddings {
         Ok(Self { data, hidden, row_hashes })
     }
 
+    /// Append rows for images that appear later in the token stream (a TIR continuation).
+    pub fn append(&mut self, later: Self) -> Result<()> {
+        if later.hidden != self.hidden {
+            bail!(
+                "GlimmerVisionEmbeddings: cannot append hidden width {} to {}",
+                later.hidden,
+                self.hidden
+            );
+        }
+        self.data.extend(later.data);
+        self.row_hashes.extend(later.row_hashes);
+        Ok(())
+    }
+
     #[inline]
     pub fn row_hash(&self, row_idx: usize) -> Option<u64> {
         self.row_hashes.get(row_idx).copied()

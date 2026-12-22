@@ -47,6 +47,7 @@ pub const READONLY_WORKER_METHODS: &[&str] = &[
     "ws_read",
     "ws_stat",
     "ws_sqlite",
+    "view_image",
 ];
 
 /// Read configurable max batch size from `BARBATOS_TIR_MAX_BATCH_SIZE` (default 8, clamped 1..=32).
@@ -351,6 +352,7 @@ pub async fn execute_single_kernel_decision(
         per_call_timeout
     };
 
+    let mut image_b64: Option<Arc<str>> = None;
     let (tool_name, summary, output, is_tier0, is_error) = match dec {
         TirDispatchDecision::InterceptTier0 {
             tool_name,
@@ -383,7 +385,10 @@ pub async fn execute_single_kernel_decision(
                     .call_with_timeout(&worker_method, worker_params, timeout)
                     .await
                 {
-                    Ok(r) => (r.output, !r.ok),
+                    Ok(r) => {
+                        image_b64 = r.image_b64.map(Arc::from);
+                        (r.output, !r.ok)
+                    }
                     Err(e) => (format!("ERROR: tir_worker: {e}"), true),
                 }
             } else {
@@ -458,6 +463,7 @@ pub async fn execute_single_kernel_decision(
         latency_ms: ms,
         is_tier0,
         is_error,
+        image_b64,
     }
 }
 
@@ -594,6 +600,7 @@ pub async fn execute_tir_batch(
                             latency_ms: 0.0,
                             is_tier0,
                             is_error: true,
+                            image_b64: None,
                         });
                 }
 
@@ -604,10 +611,16 @@ pub async fn execute_tir_batch(
                             let dup_out = PassOutcome {
                                 tool_name: dup_tool,
                                 summary: format!("{dup_summary} [dedup]"),
-                                output: outcome.output.clone(),
+                                // One copy of the pixels is enough: point at the leader's image.
+                                output: if outcome.image_b64.is_some() {
+                                    format!("{} [same image as the identical call]", outcome.output)
+                                } else {
+                                    outcome.output.clone()
+                                },
                                 latency_ms: 0.0,
                                 is_tier0: outcome.is_tier0,
                                 is_error: outcome.is_error,
+                                image_b64: None,
                             };
                             if mode == BatchExecMode::Parallel {
                                 parallel_count += 1;
