@@ -17,14 +17,14 @@ extern "C" {
 }
 // Index bits: NVFP4, SWA, split (high to low).
 static PREFILL: [Kernel; 8] = [
-    Kernel::new("rk_fa2_prefill_000"),
-    Kernel::new("rk_fa2_prefill_001"),
-    Kernel::new("rk_fa2_prefill_010"),
-    Kernel::new("rk_fa2_prefill_011"),
-    Kernel::new("rk_fa2_prefill_100"),
-    Kernel::new("rk_fa2_prefill_101"),
-    Kernel::new("rk_fa2_prefill_110"),
-    Kernel::new("rk_fa2_prefill_111"),
+    Kernel::serial("rk_fa2_prefill_000"),
+    Kernel::serial("rk_fa2_prefill_001"),
+    Kernel::serial("rk_fa2_prefill_010"),
+    Kernel::serial("rk_fa2_prefill_011"),
+    Kernel::serial("rk_fa2_prefill_100"),
+    Kernel::serial("rk_fa2_prefill_101"),
+    Kernel::serial("rk_fa2_prefill_110"),
+    Kernel::serial("rk_fa2_prefill_111"),
 ];
 static VERIFY: [Kernel; 8] = [
     Kernel::new("rk_fa2_verify_000"),
