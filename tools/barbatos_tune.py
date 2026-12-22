@@ -269,6 +269,12 @@ def _estimate_nvidia_bw(name: str, sm_tag: str) -> float:
         return 1008.0
     if "3090" in n:
         return 936.0
+    if "3080" in n:
+        return 760.0
+    if "3060 TI" in n:
+        return 448.0
+    if "3060" in n:
+        return 360.0
     if "GB10" in n or "SPARK" in n:
         return 273.0
     if sm_tag == "sm_120":
@@ -334,6 +340,7 @@ def select_starting_prior(
     model_l = (model or "").lower()
     wants_qwen4 = "qwen4" in model_l
     wants_inkling = "inkling" in model_l
+    wants_glimmer = "glimmer" in model_l or "muse" in model_l
 
     # Filter by vendor + mem_class + VRAM fit
     fitting = []
@@ -364,6 +371,10 @@ def select_starting_prior(
             if "qwen4" in pid_l or mode_l == "single_qwen4" or "qwen4" in primary_l:
                 return 0
             return 1
+        if wants_glimmer:
+            if "glimmer" in pid_l or mode_l == "single_glimmer" or "glimmer" in primary_l:
+                return 0
+            return 1
         if wants_inkling:
             if "inkling" in pid_l or "inkling" in primary_l or mode_l == "twin_reactor":
                 return 0
@@ -373,7 +384,10 @@ def select_starting_prior(
     def rank_key(p: Dict[str, Any]) -> Tuple[int, int, int, float, int]:
         fp = p["hardware_fingerprint"]
         model_rank = _model_affinity(p)
-        exact_model = 0 if fp["gpu_model"].lower() in hw["gpu_model"].lower() and fp["gpu_count"] == hw["gpu_count"] else 1
+        fp_m = fp["gpu_model"].lower()
+        hw_m = hw["gpu_model"].lower()
+        model_match = bool(hw_m) and (fp_m in hw_m or hw_m in fp_m)
+        exact_model = 0 if model_match and fp["gpu_count"] == hw["gpu_count"] else 1
         exact_arch = 0 if fp["arch_tag"] == hw["arch_tag"] else 1
         bw_diff = abs(float(fp["bandwidth_gbps"]) - float(hw["bandwidth_gbps"]))
         prov_rank = STATUS_RANK.get(p["provenance"]["status"], 3)
