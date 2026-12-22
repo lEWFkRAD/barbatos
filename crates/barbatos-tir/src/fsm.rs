@@ -59,6 +59,11 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "sandbox_shell",
 ];
 
+/// Read-only Tier-1 syscall that returns image pixels instead of text. Kept out of
+/// [`TIER1_KERNEL_NAMES`] because only backends that can splice vision rows into a live
+/// turn may intercept it (see [`TirSessionConfig::view_image_enabled`]).
+pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
+
 /// Subset of Tier-1 kernel syscalls that mutate state or execute arbitrary code;
 /// refused when `TirSessionConfig::readonly_only` is set (`X-Barbatos-Tir-Policy: readonly`).
 pub const TIER1_MUTATING_NAMES: &[&str] = &["sandbox_patch", "sandbox_test", "sandbox_shell"];
@@ -190,6 +195,10 @@ pub struct PassOutcome {
     pub latency_ms: f64,
     pub is_tier0: bool,
     pub is_error: bool,
+    /// Base64 image bytes returned by `view_image`. Never part of `output`, so pixels cannot
+    /// leak into telemetry markers, hop history, or logs.
+    #[serde(skip)]
+    pub image_b64: Option<std::sync::Arc<str>>,
 }
 
 impl PassOutcome {
@@ -257,6 +266,8 @@ pub struct TirSessionConfig {
     pub max_batch_size: usize,
     /// Individual per-call timeout applied inside a parallel TIR batch (default 2.5s).
     pub per_call_timeout: Duration,
+    /// Intercept `view_image` (default false: backend cannot continue a turn with new images).
+    pub view_image_enabled: bool,
 }
 
 impl Default for TirSessionConfig {
@@ -285,6 +296,7 @@ impl Default for TirSessionConfig {
             readonly_only: false,
             max_batch_size: default_max_batch_size(),
             per_call_timeout: DEFAULT_WORKER_TIMEOUT,
+            view_image_enabled: false,
         }
     }
 }
@@ -975,7 +987,8 @@ impl TirSessionFsm {
         }
 
         // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, cua_inspect, fork_think, sandbox_*)
-        if TIER1_KERNEL_NAMES.contains(&name) && !client_owned {
+        let is_view_image = name == VIEW_IMAGE_TOOL_NAME && self.config.view_image_enabled;
+        if (TIER1_KERNEL_NAMES.contains(&name) || is_view_image) && !client_owned {
             if !self.config.kernel_enabled() {
                 return TirDispatchDecision::RefusedTier1 {
                     tool_name: call.name.clone(),
