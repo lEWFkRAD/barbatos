@@ -18,6 +18,8 @@ fn download(s: &CudaStream, b: &DeviceBuf) -> Vec<u8> {
     v
 }
 
+/// The last shape is the real LM head, whose grid is larger than 65535 blocks.
+///
 /// Row counts that are not a multiple of 128 leave padding in the scale layout. The buffers start
 /// dirty, so padding that is not cleared shows up.
 #[test]
@@ -26,8 +28,8 @@ fn convert_weight_matches_and_clears_padding() {
     init_device(0).unwrap();
     rk::preload().unwrap();
     let s = CudaStream::new().unwrap();
-    for (out_dim, in_dim) in [(128i32, 6656i32), (192, 6656), (1, 64), (130, 4096)] {
-        let n = (out_dim * in_dim / 64) as usize * 36;
+    for (out_dim, in_dim) in [(128i32, 6656i32), (192, 6656), (1, 64), (130, 4096), (202_048, 6656)] {
+        let n = out_dim as usize * in_dim as usize / 64 * 36;
         let w = upload(&s, &(0..n).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect::<Vec<_>>());
         // SAFETY: size queries take only scalars.
         let (nc, ns) = unsafe {
@@ -51,7 +53,9 @@ fn convert_weight_matches_and_clears_padding() {
             (download(&s, &codes), download(&s, &scales))
         };
         let (a, b) = (run(false), run(true));
-        assert!(a.0 == b.0, "{out_dim}x{in_dim}: codes differ");
+        let row = in_dim as usize / 2;
+        let bad_rows: Vec<usize> = (0..out_dim as usize).filter(|&i| a.0[i * row..][..row] != b.0[i * row..][..row]).collect();
+        assert!(bad_rows.is_empty(), "{out_dim}x{in_dim}: {} rows differ, first {}", bad_rows.len(), bad_rows[0]);
         let bad = a.1.iter().zip(&b.1).filter(|(x, y)| x != y).count();
         assert_eq!(bad, 0, "{out_dim}x{in_dim}: {bad} of {ns} scale bytes differ");
     }
