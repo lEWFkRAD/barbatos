@@ -1464,6 +1464,25 @@ def cmd_fetch_pack(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_hill_climb(args: argparse.Namespace) -> int:
+    """MOD-1145: delegate to tools/barbatos_hill_climb_agent.py."""
+    import barbatos_hill_climb_agent as hca  # local import avoids circular startup import
+
+    return hca.main(["run", *list(args.agent_args or [])])
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    """MOD-1145: delegate explicit rollback to tools/barbatos_hill_climb_agent.py."""
+    import barbatos_hill_climb_agent as hca
+
+    argv = ["rollback", "--config-dir", str(args.config_dir), "--target", str(args.target)]
+    if args.snapshot_id:
+        argv += ["--snapshot-id", str(args.snapshot_id)]
+    if args.json:
+        argv.append("--json")
+    return hca.main(argv)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1571,10 +1590,32 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     fetch.set_defaults(func=cmd_fetch_pack)
 
+    hc = sub.add_parser(
+        "hill-climb",
+        help="MOD-1145: run AI-assisted hill climb tuning loop (forwards args to barbatos_hill_climb_agent.py run)",
+    )
+    hc.add_argument("agent_args", nargs=argparse.REMAINDER, help="Arguments forwarded to barbatos_hill_climb_agent.py run")
+    hc.set_defaults(func=cmd_hill_climb)
+
+    rb = sub.add_parser(
+        "rollback",
+        help="MOD-1145: explicitly restore byte-identical prior known-good profile",
+    )
+    rb.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR), help=f"Config directory (default: {DEFAULT_CONFIG_DIR})")
+    rb.add_argument("--snapshot-id", default=None, help="Specific snapshot_id to restore")
+    rb.add_argument("--target", choices=["prior", "pre-session", "last-known-good"], default="prior")
+    rb.add_argument("--json", action="store_true", help="Emit JSON rollback event")
+    rb.set_defaults(func=cmd_rollback)
+
     return ap
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "hill-climb" and not (len(raw_argv) >= 2 and raw_argv[1] in ("-h", "--help")):
+        import barbatos_hill_climb_agent as hca
+
+        return hca.main(["run", *raw_argv[1:]])
     args = build_parser().parse_args(argv)
     return int(args.func(args))
 
