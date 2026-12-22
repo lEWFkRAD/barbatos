@@ -8,6 +8,7 @@ pub mod dsv41_dspark;
 pub mod dsv41_nvfp4;
 pub mod glimmer;
 pub mod glimmer_cublaslt;
+pub mod glimmer_dflash2;
 pub mod glimmer_fa2;
 #[cfg(feature = "inkling2")]
 pub mod inkling;
@@ -23,6 +24,7 @@ pub use dsv41_dspark::*;
 pub use dsv41_nvfp4::*;
 pub use glimmer::*;
 pub use glimmer_cublaslt::*;
+pub use glimmer_dflash2::*;
 #[cfg(not(feature = "rust-kernels"))]
 pub use glimmer_fa2::*;
 #[cfg(feature = "inkling2")]
@@ -38,6 +40,10 @@ pub use crate::rk::switch::{
     barbatos_glimmer_apply_penalties_f32,
     barbatos_glimmer_argmax_f32,
     barbatos_glimmer_bf16_to_f32,
+    barbatos_glimmer_df2_clear_cells,
+    barbatos_glimmer_df2_commit_indexed,
+    barbatos_glimmer_df2_commit_slot,
+    barbatos_glimmer_df2_forward,
     barbatos_glimmer_embed_rmsnorm_f32,
     barbatos_glimmer_fa2_prefill_gate_f32,
     barbatos_glimmer_fa2_prefill_slot_gate_f32,

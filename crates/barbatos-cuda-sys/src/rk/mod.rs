@@ -7,6 +7,7 @@
 
 pub mod glimmer;
 pub mod glimmer_cublaslt;
+pub mod glimmer_dflash2;
 pub mod glimmer_fa2;
 pub mod switch;
 
@@ -166,7 +167,7 @@ pub(crate) use launch;
 /// Loads the module and resolves every kernel. Call once after device init and before any graph
 /// capture, so a bad cubin fails at startup.
 pub fn preload() -> Result<usize, (&'static str, i32)> {
-    let direct = [glimmer::ALL, glimmer_cublaslt::ALL].concat();
+    let direct = [glimmer::ALL, glimmer_cublaslt::ALL, glimmer_dflash2::ALL].concat();
     for k in &direct {
         k.resolve().map_err(|e| (k.name, e))?;
     }
