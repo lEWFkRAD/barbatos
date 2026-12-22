@@ -6,6 +6,8 @@
 //! messages. ATEM markup echoed inside `to=self`, `to=user`, `to=commentary`,
 //! or unframed text is never treated as a tool call.
 
+use std::collections::HashMap;
+
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -32,6 +34,65 @@ pub fn decode_parameter_value(raw: &str) -> Value {
     }
 }
 
+/// Declared JSON-Schema types for tool parameters: tool name -> parameter
+/// name -> declared `type` (e.g. `"string"`, `"integer"`). Built from the
+/// same tool definitions the model was shown (see
+/// [`tool_param_types`]); the ATEM parser consults it before coercing.
+pub type ToolParamTypes = HashMap<String, HashMap<String, String>>;
+
+/// Extract declared parameter types from OpenAI-style tool definitions
+/// (`{"type":"function","function":{"name":...,"parameters":{...}}}` or the
+/// bare `{"name":...,"parameters":...}` form). A parameter whose schema type
+/// is an array (e.g. `["string","null"]`) records its first non-`"null"`
+/// entry. Tools or parameters without a readable string type are skipped,
+/// which preserves the legacy schema-blind behavior for them.
+pub fn tool_param_types(tools: &[Value]) -> ToolParamTypes {
+    let mut out: ToolParamTypes = HashMap::new();
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        let Some(name) = func.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let entry = out.entry(name.to_string()).or_default();
+        for (param, schema) in props {
+            let ty = match schema.get("type") {
+                Some(Value::String(t)) => Some(t.clone()),
+                Some(Value::Array(ts)) => ts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|t| *t != "null")
+                    .map(str::to_string),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                entry.insert(param.clone(), ty);
+            }
+        }
+    }
+    out
+}
+
+/// Schema-aware variant of [`decode_parameter_value`]: when the parameter is
+/// declared `string`, the raw text is the value, verbatim — `"90210"` stays
+/// the string `"90210"`, `"true"` stays `"true"`, and a JSON-looking string
+/// (e.g. the contents of a `package.json`) is never re-parsed into an object.
+/// Any other (or unknown) declared type keeps the legacy JSON-decode
+/// behavior, which already agrees with the declared type for well-formed
+/// model output.
+pub fn decode_parameter_value_typed(raw: &str, declared: Option<&str>) -> Value {
+    if declared == Some("string") {
+        return Value::String(raw.to_string());
+    }
+    decode_parameter_value(raw)
+}
+
 struct AtemRegexes {
     invoke: Regex,
     name: Regex,
@@ -53,6 +114,10 @@ impl AtemRegexes {
     }
 
     fn parse_invokes(&self, text: &str) -> Vec<ToolCall> {
+        self.parse_invokes_typed(text, &ToolParamTypes::new())
+    }
+
+    fn parse_invokes_typed(&self, text: &str, types: &ToolParamTypes) -> Vec<ToolCall> {
         let mut out = Vec::new();
         for m in self.invoke.find_iter(text) {
             let raw = m.as_str();
@@ -74,7 +139,11 @@ impl AtemRegexes {
                 if key.is_empty() {
                     continue;
                 }
-                args.insert(key.to_string(), decode_parameter_value(value));
+                let declared = types
+                    .get(&name)
+                    .and_then(|params| params.get(key))
+                    .map(String::as_str);
+                args.insert(key.to_string(), decode_parameter_value_typed(value, declared));
             }
             out.push(ToolCall {
                 name,
@@ -96,6 +165,12 @@ pub fn parse_atem_tool_calls(text: &str) -> Vec<ToolCall> {
 /// Parse a single parameter value (public helper mirroring `_decode_value`).
 pub fn parse_atem_parameter_value(raw: &str) -> Value {
     decode_parameter_value(raw)
+}
+
+/// Like [`parse_atem_tool_calls`], but parameters declared `string` in
+/// `types` are kept as raw strings instead of being JSON-coerced.
+pub fn parse_atem_tool_calls_typed(text: &str, types: &ToolParamTypes) -> Vec<ToolCall> {
+    AtemRegexes::new().parse_invokes_typed(text, types)
 }
 
 /// Extract complete invokes from one tool-channel body.
@@ -131,6 +206,7 @@ pub struct GlimmerTirDetector {
     header_re: Regex,
     end_re: Regex,
     atem: AtemRegexes,
+    param_types: ToolParamTypes,
 }
 
 impl Default for GlimmerTirDetector {
@@ -150,7 +226,16 @@ impl GlimmerTirDetector {
             .expect("valid header regex"),
             end_re: Regex::new(r"<\|eom\|>|<\|eot\|>").expect("valid end regex"),
             atem: AtemRegexes::new(),
+            param_types: ToolParamTypes::new(),
         }
+    }
+
+    /// Supply the declared parameter types for the tools in this session
+    /// (from [`tool_param_types`] over the rendered tool definitions).
+    /// Parameters declared `string` are then kept verbatim instead of being
+    /// JSON-coerced during ATEM parsing.
+    pub fn set_param_types(&mut self, types: ToolParamTypes) {
+        self.param_types = types;
     }
 
     pub fn reset(&mut self) {
@@ -235,7 +320,7 @@ impl GlimmerTirDetector {
             if !seg.complete && !include_open {
                 continue;
             }
-            calls.extend(self.atem.parse_invokes(seg.body));
+            calls.extend(self.atem.parse_invokes_typed(seg.body, &self.param_types));
         }
         calls
     }
@@ -429,5 +514,61 @@ mod tests {
         // Reset clears state.
         det.reset();
         assert!(det.current_text().is_empty());
+    }
+
+    #[test]
+    fn string_declared_parameters_are_never_json_coerced() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "send_package",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "zip": { "type": "string" },
+                        "fragile": { "type": "string" },
+                        "manifest": { "type": "string" },
+                        "count": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let types = tool_param_types(&tools);
+        let text = "<atem:function_calls><atem:invoke name=\"send_package\">"
+            .to_string()
+            + "<atem:parameter name=\"zip\">90210</atem:parameter>"
+            + "<atem:parameter name=\"fragile\">true</atem:parameter>"
+            + "<atem:parameter name=\"manifest\">{\"name\": \"widget\"}</atem:parameter>"
+            + "<atem:parameter name=\"count\">3</atem:parameter>"
+            + "</atem:invoke></atem:function_calls>";
+        let calls = parse_atem_tool_calls_typed(&text, &types);
+        assert_eq!(calls.len(), 1);
+        let args = &calls[0].arguments;
+        assert_eq!(args["zip"], Value::String("90210".to_string()));
+        assert_eq!(args["fragile"], Value::String("true".to_string()));
+        assert_eq!(args["manifest"], Value::String("{\"name\": \"widget\"}".to_string()));
+        assert_eq!(args["count"], serde_json::json!(3));
+        // Without schema knowledge the legacy coercion still applies.
+        let blind = parse_atem_tool_calls(&text);
+        assert_eq!(blind[0].arguments["zip"], serde_json::json!(90210));
+        assert_eq!(blind[0].arguments["fragile"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn detector_applies_param_types_from_feed() {
+        let mut det = GlimmerTirDetector::new();
+        let tools = vec![serde_json::json!({
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": { "zip": { "type": ["string", "null"] } }
+            }
+        })];
+        det.set_param_types(tool_param_types(&tools));
+        let calls = det.feed(
+            "<|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"zip\">90210</atem:parameter></atem:invoke></atem:function_calls><|eom|>",
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["zip"], Value::String("90210".to_string()));
     }
 }
