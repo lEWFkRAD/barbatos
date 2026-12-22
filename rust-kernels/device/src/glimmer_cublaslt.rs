@@ -5,7 +5,7 @@
 //! `k_lt_nvfp4_gemv` (MAX_M=8, breaks on rows) covers MAX_M 1/2/4/8.
 
 use crate::common::*;
-use cuda_device::{DynamicSharedArray, SharedArray, kernel, launch_bounds, ptx_asm, thread, warp};
+use cuda_device::{DynamicSharedArray, SharedArray, kernel, launch_bounds, thread, warp};
 use cuda_host::cuda_module;
 
 /// Every kernel with a loop here is launched with 256 threads. Reading the block size at run time
@@ -509,7 +509,6 @@ pub mod kernels {
             if row >= rows { return; }
             let sh: *mut f32 = DynamicSharedArray::<f32>::get();
             let inv_rms = rmsnorm_load_and_inv_rms::<true>(x, row, k, eps, sh);
-            let xr = x.add(row as usize * k as usize);
             let yr = x_norm.add(row as usize * k as usize);
             let mut local_max = 0.0f32;
             let mut j = tid();

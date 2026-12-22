@@ -8,6 +8,7 @@ An experimental port of `cuda/src/*.cu` to Rust with
 | `glimmer_ops.cu` | `device/src/glimmer_ops.rs` | 24 | bit-exact, speed parity |
 | `glimmer_fa2_prefill.cu` | `device/src/glimmer_fa2.rs` | 17 | bit-exact, speed parity |
 | `glimmer_cublaslt.cu` | `device/src/glimmer_cublaslt.rs` | 20 | bit-exact, speed parity; the low-row GEMV and the scale/pad/convert helpers are launched from C++ cuBLASLt entry points and still run in C++ |
+| `glimmer_dflash2.cu` | `device/src/glimmer_dflash2.rs` | 19 | bit-exact, 1-9% faster per call; the matrix products inside it (cuBLASLt and dense NVFP4) stay in C++ |
 | everything else | | | not started |
 
 `barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32` launches kernels from `qwen4_nvfp4_dense.cu`, so
@@ -80,3 +81,8 @@ Each of these cost real time or real bits on the first file.
 12. **Do not read the block size at run time in a loop stride.** It blocks unrolling (up to 2x).
 13. **Check that a sanitizer run was real.** It can print `Device not supported` and still end with a
     clean-looking summary.
+14. **Test through the entry points the engine calls**, not only the kernels. A host wrapper that
+    cleared nothing passed every kernel-level test.
+15. **Prove the parity test can fail.** Plant a bug and watch it get caught, check that activations
+    are finite, and check that discrete outputs vary. Make a failed build stop the script, or the
+    previous binary runs and "passes".

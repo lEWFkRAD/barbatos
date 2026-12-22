@@ -7,8 +7,8 @@
 //! mid-process would silently mix the two.
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
-use super::{glimmer as rust, glimmer_cublaslt as rust_lt};
-use crate::ffi::{glimmer as cpp, glimmer_cublaslt as cpp_lt};
+use super::{glimmer as rust, glimmer_cublaslt as rust_lt, glimmer_dflash2 as rust_df2};
+use crate::ffi::{glimmer as cpp, glimmer_cublaslt as cpp_lt, glimmer_dflash2 as cpp_df2};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -281,4 +281,27 @@ pub unsafe fn barbatos_glimmer_lt_scratch_layout(
         if enabled() { rust_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
         else { cpp_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
     }
+}
+
+macro_rules! switch_df2 {
+    ($(fn $f:ident($($a:ident: $t:ty),+ $(,)?);)+) => {$(
+        pub unsafe fn $f($($a: $t),+) -> i32 {
+            unsafe { if enabled() { rust_df2::$f($($a),+) } else { cpp_df2::$f($($a),+) } }
+        }
+    )+};
+}
+
+switch_df2! {
+    fn barbatos_glimmer_df2_forward(d: *const c_void, b: i32, k: i32, stream: *mut c_void);
+    fn barbatos_glimmer_df2_commit_slot(
+        d: *const c_void, n: i32, taps: *const f32, token_stride: i32, tap_stride: i32, slot: i32,
+        pos0: i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_df2_commit_indexed(
+        d: *const c_void, n: i32, taps: *const f32, token_stride: i32, tap_stride: i32,
+        src_rows: *const i32, pairs: *const i32, stream: *mut c_void,
+    );
+    fn barbatos_glimmer_df2_clear_cells(
+        d: *const c_void, slot: i32, lo_pos: i32, hi_pos: i32, stream: *mut c_void,
+    );
 }
