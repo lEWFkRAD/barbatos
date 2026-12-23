@@ -11,13 +11,13 @@
 //! The module intentionally mirrors `dsv41_server.rs`: same config/env conventions,
 //! same `GlimmerSessionEngine` trait seam (mockable for GPU-free CI), same SSE framing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
@@ -30,7 +30,7 @@ use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_ker
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
-    GlimmerSamplingParams as CoreSamplingParams, GlimmerStopReason,
+    GlimmerSamplingParams as CoreSamplingParams, GlimmerStepOutput, GlimmerStopReason,
 };
 use barbatos_cuda_sys::{CudaError, CudaStream};
 use barbatos_loader::glimmer_tokenizer::{
@@ -795,6 +795,9 @@ pub struct GlimmerEngineRequest {
     pub overlay_id: u64,
     /// Raw `X-Barbatos-Overlay` tag requested by the caller (if any).
     pub overlay_tag: Option<String>,
+    /// Set by the server once the answer reached one of `stop`. The engine then ends the turn
+    /// and still sends `Done`, with the real token counts.
+    pub end_turn: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -817,7 +820,11 @@ pub struct GlimmerSessionsTelemetry {
     pub active_turns: usize,
     pub prefilling_turns: usize,
     pub decoding_turns: usize,
+    /// Turns waiting for a slot.
+    pub waiting_turns: usize,
     pub completed_turns: u64,
+    /// Turns dropped because the client went away.
+    pub cancelled_turns: u64,
     pub max_slots: usize,
     pub max_ctx: usize,
 }
@@ -1241,6 +1248,32 @@ fn estimate_tir_tokens(decisions: &[TirDispatchDecision]) -> usize {
         .map(|d| serde_json::to_string(d).map(|s| s.len()).unwrap_or(64))
         .sum();
     bytes.div_ceil(4)
+}
+
+/// Where a response lists the tool calls that ran inside the engine.
+const TIR_CALLS_FIELD: &str = "barbatos_tir_calls";
+/// Longest tool output repeated in that list.
+const TIR_CALL_OUTPUT_CHARS: usize = 2_000;
+
+/// One hop's tool calls as data. The marker in the reasoning text says the same, but the model
+/// can write text that looks like a marker.
+fn tir_calls_json(hop: usize, outcomes: &[PassOutcome]) -> Vec<Value> {
+    let calls = outcomes.iter().enumerate();
+    calls
+        .map(|(index, o)| {
+            json!({
+                "hop": hop,
+                "index": index,
+                "name": o.tool_name,
+                "summary": o.summary,
+                "tier": u8::from(!o.is_tier0),
+                "ok": !o.is_error,
+                "latency_ms": o.latency_ms,
+                "output": o.output.chars().take(TIR_CALL_OUTPUT_CHARS).collect::<String>(),
+                "output_chars": o.output.chars().count(),
+            })
+        })
+        .collect()
 }
 
 async fn run_tir_batch(
@@ -2263,6 +2296,7 @@ pub fn translate_chat_request_with_image_counts_and_tir(
             vision_embeddings: None,
             overlay_id: 0,
             overlay_tag: None,
+            end_turn: Arc::default(),
         },
         effort,
         thinking,
@@ -2478,6 +2512,70 @@ fn filter_glimmer_stop_piece(
     let emit = pending[..emit_len].to_string();
     pending.drain(..emit_len);
     (emit, false)
+}
+
+/// Ends the visible answer at the first `stop` string, which may arrive in several pieces.
+/// Reasoning and tool calls are not searched.
+struct StopFilter {
+    stops: Vec<String>,
+    /// Text held back because it could be the start of a stop string.
+    held: String,
+    hit: bool,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        Self {
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            held: String::new(),
+            hit: false,
+        }
+    }
+
+    fn filter(&mut self, events: Vec<GlimmerParseEvent>) -> Vec<GlimmerParseEvent> {
+        if self.stops.is_empty() {
+            return events;
+        }
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            if self.hit {
+                break;
+            }
+            match ev {
+                // Both kinds reach the client as `content`.
+                GlimmerParseEvent::ContentDelta(s) | GlimmerParseEvent::CommentaryDelta(s) => {
+                    let (text, hit) = filter_glimmer_stop_piece(&mut self.held, &s, &self.stops);
+                    self.hit = hit;
+                    if !text.is_empty() {
+                        out.push(GlimmerParseEvent::ContentDelta(text));
+                    }
+                }
+                other => {
+                    out.extend(self.flush());
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
+    /// Text still held back once no more of the answer follows.
+    fn flush(&mut self) -> Option<GlimmerParseEvent> {
+        let held = std::mem::take(&mut self.held);
+        (!held.is_empty()).then_some(GlimmerParseEvent::ContentDelta(held))
+    }
+}
+
+/// The engine's next event, or `None` as soon as the client goes away.
+async fn next_event(
+    rx: &mut mpsc::UnboundedReceiver<GlimmerEngineEvent>,
+    client: &mpsc::UnboundedSender<String>,
+) -> Option<GlimmerEngineEvent> {
+    tokio::select! {
+        biased;
+        () = client.closed() => None,
+        ev = rx.recv() => ev,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2760,10 +2858,50 @@ struct HiddenProbeReq {
 // Axum router & endpoints
 // ---------------------------------------------------------------------------
 
+/// How long a worker ping may take. Short, because callers give `/health` about a second.
+const WORKER_PING_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long the answer to a ping is reused.
+const WORKER_PING_EVERY: Duration = Duration::from_secs(10);
+
+/// Asks the tool worker whether it is alive. A configured worker may have stopped.
+struct WorkerCheck {
+    /// Not the client that runs tools: long calls can use up all of its connections.
+    client: Option<TirWorkerClient>,
+    last: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl WorkerCheck {
+    fn new(tir: &GlimmerTirRuntime) -> Self {
+        let config = tir.worker_client.as_ref().map(|c| c.config().clone());
+        Self {
+            client: config.map(TirWorkerClient::new),
+            last: Default::default(),
+        }
+    }
+
+    async fn connected(&self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let mut last = self.last.lock().await;
+        if let Some((_, up)) = last.filter(|(at, _)| at.elapsed() < WORKER_PING_EVERY) {
+            return up;
+        }
+        let ping = tokio::time::timeout(WORKER_PING_TIMEOUT, client.ping()).await;
+        let up = matches!(ping, Ok(Ok(_)));
+        if !up && last.is_none_or(|(_, was_up)| was_up) {
+            tracing::warn!("the TIR tool worker does not answer");
+        }
+        *last = Some((Instant::now(), up));
+        up
+    }
+}
+
 #[derive(Clone)]
 struct GlimmerRouterState {
     engine: Arc<dyn GlimmerSessionEngine>,
     security_gate: Arc<TirSecurityGate>,
+    worker_check: Arc<WorkerCheck>,
     tir: GlimmerTirRuntime,
 }
 
@@ -2785,6 +2923,7 @@ pub fn build_glimmer_router_with_gate(
     let state = GlimmerRouterState {
         engine,
         security_gate,
+        worker_check: Arc::new(WorkerCheck::new(&tir)),
         tir,
     };
     let mut router = Router::new()
@@ -2834,6 +2973,7 @@ fn health_payload(
             "active_turns": t.sessions.active_turns,
             "decoding_turns": t.sessions.decoding_turns,
             "prefilling_turns": t.sessions.prefilling_turns,
+            "waiting_turns": t.sessions.waiting_turns,
             "kv_format": t.kv_format,
             "dflash2_loaded": t.dflash2_loaded,
             "graphs_enabled": t.graphs_enabled,
@@ -2852,7 +2992,7 @@ async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     t.vision_enabled = vision_url_from_env().is_some();
     let mut payload = health_payload(
         &t,
-        state.tir.worker_client.is_some(),
+        state.worker_check.connected().await,
         load_glimmer_probe_weights().is_some(),
     );
     payload["tir_vision"] = json!(state.tir.view_image_enabled());
@@ -2935,7 +3075,7 @@ async fn handle_telemetry(
         barbatos_core::glimmer::executor::prompt_checkpoint_counts();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
-    t.tir_worker_connected = state.tir.worker_client.is_some();
+    t.tir_worker_connected = state.worker_check.connected().await;
     t.jepa_probe_loaded = load_glimmer_probe_weights().is_some();
     t.vision_enabled = vision_url_from_env().is_some();
     Ok(Json(t))
@@ -3636,7 +3776,7 @@ async fn handle_chat_completions(
     } else {
         None
     };
-    let stops = engine_req.stop.clone();
+    let mut stop = StopFilter::new(&engine_req.stop);
 
     let mut rx = match state.engine.submit(engine_req.clone()) {
         Ok(rx) => rx,
@@ -3656,6 +3796,7 @@ async fn handle_chat_completions(
         let mut all_content = String::new();
         let mut hops = 0usize;
         let mut tir_images = 0usize;
+        let mut tir_calls: Vec<Value> = Vec::new();
         let mut intercepted_calls = 0u64;
         let mut prompt_tokens_max = 0usize;
         let mut cached_tokens_max = 0usize;
@@ -3670,19 +3811,26 @@ async fn handle_chat_completions(
             decode_tps,
             session_id,
         ) = loop {
+            let init_rcpt = if hops == 0 {
+                engine_req.pre_opened_recipient.clone()
+            } else {
+                None
+            };
             let mut raw = String::new();
-            let mut stop_pending = String::new();
-            let mut stopped_on_sequence = false;
+            let mut parser = GlimmerStreamParser::new_with_recipient(init_rcpt.clone());
+            let mut events = Vec::new();
             let mut done = None;
             while let Some(ev) = rx.recv().await {
                 match ev {
                     GlimmerEngineEvent::Token(piece) => {
-                        let (emit, hit) =
-                            filter_glimmer_stop_piece(&mut stop_pending, &piece, &stops);
-                        raw.push_str(&emit);
-                        if hit {
-                            stopped_on_sequence = true;
-                            break;
+                        // Parsing piece by piece is only needed to find a stop string.
+                        if stop.stops.is_empty() {
+                            raw.push_str(&piece);
+                        } else if !stop.hit {
+                            events.extend(stop.filter(parser.feed(&piece)));
+                            if stop.hit {
+                                engine_req.end_turn.store(true, Ordering::Release);
+                            }
                         }
                     }
                     GlimmerEngineEvent::Done {
@@ -3708,40 +3856,32 @@ async fn handle_chat_completions(
                     }
                 }
             }
-            let (fr, pt, cached_toks, ct, tps, sid, gen_toks) = match done {
-                Some(v) => v,
-                None if stopped_on_sequence => (
-                    "stop".to_string(),
-                    0usize,
-                    0usize,
-                    raw.chars().count(),
-                    0.0,
-                    0usize,
-                    Vec::new(),
-                ),
-                None => {
-                    return openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "stream_incomplete",
-                        "glimmer engine stream ended without a Done event",
-                    )
-                    .into_response();
-                }
+            let Some((mut fr, pt, cached_toks, ct, tps, sid, gen_toks)) = done else {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "stream_incomplete",
+                    "glimmer engine stream ended without a Done event",
+                )
+                .into_response();
             };
+            if stop.hit {
+                fr = "stop".to_string();
+            }
             prompt_tokens_max = pt.max(prompt_tokens_max);
             cached_tokens_max = cached_toks.max(cached_tokens_max);
             completion_tokens_max = completion_tokens_max.max(ct);
 
-            let init_rcpt = if hops == 0 {
-                engine_req.pre_opened_recipient.as_deref()
+            let segment = if stop.stops.is_empty() {
+                parse_glimmer_complete(&raw, init_rcpt.as_deref(), &req_id)
             } else {
-                None
+                events.extend(stop.filter(parser.finish()));
+                events.extend(stop.flush());
+                parse_glimmer_segment(events, &req_id)
             };
-            let segment = parse_glimmer_complete(&raw, init_rcpt, &req_id);
 
             // ---- Optional native TIR interception loop --------------------------------
-            if let Some(f) = fsm.as_mut() {
+            if let Some(f) = fsm.as_mut().filter(|_| !stop.hit) {
                 if !segment.tool_calls.is_empty() && hops < request_tir.max_hops {
                     let decisions: Vec<TirDispatchDecision> = segment
                         .tool_calls
@@ -3758,6 +3898,7 @@ async fn handle_chat_completions(
                             &mut telemetry_block,
                         )
                         .await;
+                        tir_calls.extend(tir_calls_json(hops, &outcomes));
                         let injection = build_glimmer_tool_injection(&outcomes);
                         let mut cont_req = engine_req.clone();
                         cont_req.prompt_tokens.extend_from_slice(&gen_toks);
@@ -3843,6 +3984,9 @@ async fn handle_chat_completions(
         if !final_tool_calls.is_empty() {
             msg.insert("tool_calls".to_string(), Value::Array(final_tool_calls));
         }
+        if !tir_calls.is_empty() {
+            msg.insert(TIR_CALLS_FIELD.to_string(), Value::Array(tir_calls));
+        }
 
         return Json(json!({
             "id": req_id,
@@ -3896,9 +4040,12 @@ async fn handle_chat_completions(
         let _ = &req_for_tir; // tools already folded into `fsm` via `build_tir_fsm`
 
         'turns: loop {
-            while let Some(ev) = rx.recv().await {
+            while let Some(ev) = next_event(&mut rx, &sse_tx).await {
                 match ev {
                     GlimmerEngineEvent::Token(piece) => {
+                        if stop.hit {
+                            continue; // The answer is complete; only `Done` still matters.
+                        }
                         if fsm.is_some() {
                             for call in tir.feed(&piece) {
                                 tir_calls.push(call);
@@ -3906,7 +4053,11 @@ async fn handle_chat_completions(
                         }
                         let mut plain: Vec<String> = Vec::new();
                         let mut tools: Vec<String> = Vec::new();
-                        for pev in parser.feed(&piece) {
+                        let events = stop.filter(parser.feed(&piece));
+                        if stop.hit {
+                            engine_req.end_turn.store(true, Ordering::Release);
+                        }
+                        for pev in events {
                             emit_glimmer_parse_event(
                                 pev,
                                 &req_id,
@@ -3945,7 +4096,9 @@ async fn handle_chat_completions(
                     } => {
                         let mut plain: Vec<String> = Vec::new();
                         let mut tools: Vec<String> = Vec::new();
-                        for pev in parser.finish() {
+                        let mut events = stop.filter(parser.finish());
+                        events.extend(stop.flush());
+                        for pev in events {
                             emit_glimmer_parse_event(
                                 pev,
                                 &req_id,
@@ -3970,7 +4123,7 @@ async fn handle_chat_completions(
                         }
 
                         // ---- Optional native TIR interception loop --------------------
-                        if let Some(f) = fsm.as_mut() {
+                        if let Some(f) = fsm.as_mut().filter(|_| !stop.hit) {
                             if hops < tir_cfg.max_hops {
                                 for call in tir.flush() {
                                     tir_calls.push(call);
@@ -3989,6 +4142,14 @@ async fn handle_chat_completions(
                                             &mut telemetry_block,
                                         )
                                         .await;
+                                        let calls = tir_calls_json(hops, &outcomes);
+                                        let _ = sse_tx.send(sse_chunk_json(
+                                            &req_id,
+                                            created,
+                                            &model,
+                                            json!({ TIR_CALLS_FIELD: calls }),
+                                            None,
+                                        ));
                                         let injection = build_glimmer_tool_injection(&outcomes);
                                         let mut cont_req = engine_req.clone();
                                         cont_req.prompt_tokens.extend_from_slice(&generated_tokens);
@@ -4070,6 +4231,9 @@ async fn handle_chat_completions(
                         }
                         if tir_active && (hops > 0 || intercepted_calls > 0) {
                             engine.record_tir(hops as u64, intercepted_calls);
+                        }
+                        if stop.hit {
+                            finish_reason = "stop".to_string();
                         }
                         if saw_tool_call && finish_reason == "stop" {
                             finish_reason = "tool_calls".to_string();
@@ -4156,11 +4320,14 @@ async fn handle_chat_completions(
 //
 // DFlash-2 drafter telemetry (`dflash2_*`) stays zero until the Lane-6 sidecar is bound.
 
+#[derive(Default)]
 struct GlimmerLiveCounters {
     active_turns: AtomicUsize,
     prefilling_turns: AtomicUsize,
     decoding_turns: AtomicUsize,
+    waiting_turns: AtomicUsize,
     completed_turns: AtomicU64,
+    cancelled_turns: AtomicU64,
     prompt_tokens: AtomicU64,
     prefill_eval_tokens: AtomicU64,
     prefix_reused_tokens: AtomicU64,
@@ -4254,6 +4421,9 @@ fn trigger_fatal_cuda_shutdown(
     );
 }
 
+/// Turns that may wait for a slot before new ones are refused.
+const MAX_WAITING_TURNS: usize = 256;
+
 struct LiveTurnJob {
     req: GlimmerEngineRequest,
     extra_tokens: Option<Vec<i32>>,
@@ -4343,6 +4513,150 @@ struct ActiveLiveTurn {
     generated: Vec<i32>,
     decoder: Utf8StreamDecoder,
     first_token_at: Option<Instant>,
+    end_turn: Arc<AtomicBool>,
+}
+
+impl ActiveLiveTurn {
+    /// Send the end of the turn to the client.
+    fn finish(mut self, slot: usize, finish_reason: String, counters: &GlimmerLiveCounters) {
+        let tail = self.decoder.finish();
+        if !tail.is_empty() {
+            self.first_token_at.get_or_insert_with(Instant::now);
+            let _ = self.tx.send(GlimmerEngineEvent::Token(tail));
+        }
+        let elapsed = self
+            .first_token_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+            .max(0.001);
+        let decode_tps = self.generated.len() as f64 / elapsed;
+        counters.completed_turns.fetch_add(1, Ordering::Relaxed);
+        counters
+            .last_decode_tps_bits
+            .store(decode_tps.to_bits(), Ordering::Relaxed);
+        let _ = self.tx.send(GlimmerEngineEvent::Done {
+            finish_reason,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.generated.len(),
+            decode_tps,
+            session_id: slot,
+            generated_tokens: self.generated,
+        });
+    }
+}
+
+/// What the worker loop needs from the executor. A trait so the loop can be tested without a
+/// GPU.
+trait TurnExecutor {
+    /// Whether `admit` can find a slot: a free one, or a finished one to recycle.
+    fn has_slot(&self) -> bool;
+    /// Start a turn. Returns its slot and how many prompt tokens were already cached.
+    fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)>;
+    fn step(&mut self) -> Result<GlimmerStepOutput>;
+    /// End a turn between two steps. What it cached stays reusable.
+    fn cancel(&mut self, slot: usize);
+    /// Free a slot and forget what it cached.
+    fn release(&mut self, slot: usize);
+    fn probe(&mut self, tokens: &[i32], top_k: usize) -> Result<GlimmerHiddenProbeSummary>;
+    fn load_overlay(&mut self, path: &Path) -> Result<DenseOverlayInfo>;
+    /// Copy pool and graph counters to where `/v1/telemetry` reads them.
+    fn publish(&self, counters: &GlimmerLiveCounters);
+    fn shutdown(&mut self);
+}
+
+impl TurnExecutor for GlimmerExecutor {
+    fn has_slot(&self) -> bool {
+        self.pool.free_slot().is_some()
+    }
+
+    fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)> {
+        let sampling = CoreSamplingParams {
+            temperature: req.sampling.temperature,
+            top_k: req.sampling.top_k,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            presence_penalty: req.sampling.presence_penalty,
+            frequency_penalty: req.sampling.frequency_penalty,
+            seed: req.sampling.seed,
+        };
+        let prompt = &req.prompt_tokens;
+        let max_tokens = req.max_tokens.max(1);
+        let slot = self.admit_with_vision_and_overlay(
+            prompt,
+            sampling,
+            max_tokens,
+            req.vision_embeddings,
+            req.overlay_id,
+        )?;
+        let cached = self.pool.slots[slot].prompt_cursor.min(prompt.len());
+        Ok((slot, cached))
+    }
+
+    fn step(&mut self) -> Result<GlimmerStepOutput> {
+        GlimmerExecutor::step(self)
+    }
+
+    fn cancel(&mut self, slot: usize) {
+        GlimmerExecutor::cancel(self, slot);
+    }
+
+    fn release(&mut self, slot: usize) {
+        GlimmerExecutor::release(self, slot);
+    }
+
+    fn probe(&mut self, tokens: &[i32], top_k: usize) -> Result<GlimmerHiddenProbeSummary> {
+        self.probe_hidden_tokens(tokens, top_k)
+    }
+
+    fn load_overlay(&mut self, path: &Path) -> Result<DenseOverlayInfo> {
+        let g = &self.weights.geometry;
+        self.overlay_registry.load_from_path_gpu_for_dims(
+            path,
+            &self.stream,
+            g.n_layers,
+            g.n_embd,
+            g.q_dim(),
+            g.kv_dim(),
+            g.n_ff,
+            barbatos_rsi::MAX_DENSE_LORA_RANK as usize,
+        )
+    }
+
+    fn publish(&self, counters: &GlimmerLiveCounters) {
+        let st = self.pool_stats();
+        counters.active_turns.store(st.active, Ordering::Relaxed);
+        counters
+            .prefilling_turns
+            .store(st.prefill, Ordering::Relaxed);
+        counters.decoding_turns.store(st.decode, Ordering::Relaxed);
+        counters
+            .graph_captures
+            .store(self.graph_cache.captures, Ordering::Relaxed);
+        counters
+            .graph_replays
+            .store(self.graph_cache.replays, Ordering::Relaxed);
+        counters
+            .graph_eager_fallbacks
+            .store(self.graph_cache.fallbacks, Ordering::Relaxed);
+        counters
+            .dflash2_loaded
+            .store(self.dflash2_loaded(), Ordering::Relaxed);
+        let (df_steps, df_acc, df_prop) = self.dflash2_stats();
+        counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
+        counters
+            .interleaved_spec_steps
+            .store(self.interleaved_spec_steps, Ordering::Relaxed);
+        counters
+            .interleaved_prefill_steps
+            .store(self.interleaved_prefill_steps, Ordering::Relaxed);
+        counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
+        counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
+    }
+
+    fn shutdown(&mut self) {
+        GlimmerExecutor::shutdown(self);
+    }
 }
 
 /// Live single-owner continuous-batching GPU engine wrapping `GlimmerExecutor`.
@@ -4406,29 +4720,8 @@ impl LiveGlimmerEngine {
         };
 
         let counters = Arc::new(GlimmerLiveCounters {
-            active_turns: AtomicUsize::new(0),
-            prefilling_turns: AtomicUsize::new(0),
-            decoding_turns: AtomicUsize::new(0),
-            completed_turns: AtomicU64::new(0),
-            prompt_tokens: AtomicU64::new(0),
-            prefill_eval_tokens: AtomicU64::new(0),
-            prefix_reused_tokens: AtomicU64::new(0),
-            generated_tokens: AtomicU64::new(0),
-            last_decode_tps_bits: AtomicU64::new(0f64.to_bits()),
-            graph_captures: AtomicU64::new(0),
-            graph_replays: AtomicU64::new(0),
-            graph_eager_fallbacks: AtomicU64::new(0),
             dflash2_loaded: AtomicBool::new(cfg.dflash2_path.is_some()),
-            dflash2_steps: AtomicU64::new(0),
-            interleaved_spec_steps: AtomicU64::new(0),
-            interleaved_prefill_steps: AtomicU64::new(0),
-            dflash2_accepted: AtomicU64::new(0),
-            dflash2_proposed: AtomicU64::new(0),
-            tir_hops: AtomicU64::new(0),
-            tir_intercepted_calls: AtomicU64::new(0),
-            shutdown: AtomicBool::new(false),
-            fatal_cuda_code: AtomicI32::new(0),
-            fatal_notify: Notify::new(),
+            ..Default::default()
         });
 
         let overlay_registry = Arc::new(DenseOverlayRegistry::new());
@@ -4578,71 +4871,52 @@ fn glimmer_finish_reason(reason: Option<GlimmerStopReason>) -> String {
 
 /// Admit one queued turn as a fresh slot (reusing a `Finished` slot's KV via `reuse_prefix`
 /// when a prefix is available, including the TIR continuation splice).
-fn admit_live_job(
-    exec: &mut GlimmerExecutor,
+fn admit_live_job<E: TurnExecutor>(
+    exec: &mut E,
     active: &mut HashMap<usize, ActiveLiveTurn>,
     job: LiveTurnJob,
-    counters: &Arc<GlimmerLiveCounters>,
+    counters: &GlimmerLiveCounters,
 ) {
-    let mut prompt = job.req.prompt_tokens.clone();
-    if let Some(extra) = job.extra_tokens.as_ref() {
-        // Continuation: `job.req.prompt_tokens` already carries every accumulated prompt +
-        // generated token up through the just-finished hop, so appending `extra` stays exact
-        // across multi-hop TIR (even if a prior Finished slot was recycled) while hitting
-        // zero-copy KV prefix reuse on the still-resident Finished slot.
-        prompt.extend(extra.iter().copied());
-    }
-    let sampling = CoreSamplingParams {
-        temperature: job.req.sampling.temperature,
-        top_k: job.req.sampling.top_k,
-        top_p: job.req.sampling.top_p,
-        min_p: job.req.sampling.min_p,
-        presence_penalty: job.req.sampling.presence_penalty,
-        frequency_penalty: job.req.sampling.frequency_penalty,
-        seed: job.req.sampling.seed,
-    };
-    let prompt_len = prompt.len();
-    let vision = job.req.vision_embeddings.clone();
+    let LiveTurnJob {
+        mut req,
+        extra_tokens,
+        tx,
+    } = job;
+    // Continuation: `req.prompt_tokens` already carries every accumulated prompt + generated
+    // token up through the just-finished hop, so appending the extra tokens stays exact across
+    // multi-hop TIR (even if a prior Finished slot was recycled) while hitting zero-copy KV
+    // prefix reuse on the still-resident Finished slot.
+    req.prompt_tokens.extend(extra_tokens.unwrap_or_default());
+    let prompt_len = req.prompt_tokens.len();
+    let end_turn = Arc::clone(&req.end_turn);
     tracing::debug!(
-        effort = %job.req.reasoning_effort,
-        thinking = job.req.thinking,
+        effort = %req.reasoning_effort,
+        thinking = req.thinking,
         prompt_tokens = prompt_len,
-        has_vision = vision.is_some(),
+        has_vision = req.vision_embeddings.is_some(),
         "admitting glimmer turn"
     );
-    match exec.admit_with_vision_and_overlay(
-        &prompt,
-        sampling,
-        job.req.max_tokens.max(1),
-        vision,
-        job.req.overlay_id,
-    ) {
-        Ok(slot) => {
-            let reused = exec
-                .pool
-                .slots
-                .get(slot)
-                .map(|s| s.prompt_cursor.min(prompt_len))
-                .unwrap_or(0);
-            let eval_toks = prompt_len.saturating_sub(reused);
+    match exec.admit(req) {
+        Ok((slot, cached)) => {
             counters
                 .prompt_tokens
                 .fetch_add(prompt_len as u64, Ordering::Relaxed);
             counters
                 .prefill_eval_tokens
-                .fetch_add(eval_toks as u64, Ordering::Relaxed);
+                .fetch_add(prompt_len.saturating_sub(cached) as u64, Ordering::Relaxed);
             counters
                 .prefix_reused_tokens
-                .fetch_add(reused as u64, Ordering::Relaxed);
+                .fetch_add(cached as u64, Ordering::Relaxed);
             active.insert(
                 slot,
                 ActiveLiveTurn {
-                    tx: job.tx,
+                    tx,
                     prompt_tokens: prompt_len,
-                    cached_tokens: reused,
+                    cached_tokens: cached,
                     generated: Vec::new(),
                     decoder: Utf8StreamDecoder::default(),
                     first_token_at: None,
+                    end_turn,
                 },
             );
         }
@@ -4650,23 +4924,36 @@ fn admit_live_job(
             if let Some(code) = fatal_cuda_error_code(&e) {
                 trigger_fatal_cuda_shutdown(counters, code, "admit", &e);
             }
-            let _ = job
-                .tx
-                .send(GlimmerEngineEvent::Error(format!("admit: {e}")));
+            let _ = tx.send(GlimmerEngineEvent::Error(format!("admit: {e}")));
         }
     }
 }
 
-fn handle_live_worker_job(
-    exec: &mut GlimmerExecutor,
-    active: &mut HashMap<usize, ActiveLiveTurn>,
+/// Run a probe now, or line a turn up for the next free slot.
+fn take_live_worker_job<E: TurnExecutor>(
+    exec: &mut E,
+    waiting: &mut VecDeque<LiveTurnJob>,
     job: LiveWorkerJob,
-    counters: &Arc<GlimmerLiveCounters>,
+    counters: &GlimmerLiveCounters,
 ) {
     match job {
-        LiveWorkerJob::Turn(turn_job) => admit_live_job(exec, active, turn_job, counters),
+        // A turn coming back from a tool call goes before new ones. Its cached tokens sit in a
+        // finished slot, which the next new turn could take over.
+        LiveWorkerJob::Turn(turn) if turn.extra_tokens.is_some() => {
+            let at = waiting
+                .iter()
+                .take_while(|job| job.extra_tokens.is_some())
+                .count();
+            waiting.insert(at, turn);
+        }
+        LiveWorkerJob::Turn(turn) if waiting.len() >= MAX_WAITING_TURNS => {
+            let _ = turn.tx.send(GlimmerEngineEvent::Error(format!(
+                "engine is busy: {MAX_WAITING_TURNS} requests are already waiting"
+            )));
+        }
+        LiveWorkerJob::Turn(turn) => waiting.push_back(turn),
         LiveWorkerJob::Probe(probe_job) => {
-            let res = exec.probe_hidden_tokens(&probe_job.tokens, probe_job.top_k);
+            let res = exec.probe(&probe_job.tokens, probe_job.top_k);
             if let Err(ref e) = res {
                 if let Some(code) = fatal_cuda_error_code(e) {
                     trigger_fatal_cuda_shutdown(counters, code, "probe", e);
@@ -4675,65 +4962,101 @@ fn handle_live_worker_job(
             let _ = probe_job.reply.send(res);
         }
         LiveWorkerJob::LoadOverlay(ov_job) => {
-            let g = &exec.weights.geometry;
-            let res = exec.overlay_registry.load_from_path_gpu_for_dims(
-                &ov_job.path,
-                &exec.stream,
-                g.n_layers,
-                g.n_embd,
-                g.q_dim(),
-                g.kv_dim(),
-                g.n_ff,
-                barbatos_rsi::MAX_DENSE_LORA_RANK as usize,
-            );
-            let _ = ov_job.reply.send(res);
+            let _ = ov_job.reply.send(exec.load_overlay(&ov_job.path));
         }
     }
 }
 
-fn run_live_glimmer_worker(
-    mut exec: GlimmerExecutor,
+/// End the turns that need no more tokens: the client went away, or the answer reached a
+/// `stop` string.
+fn end_unneeded_turns<E: TurnExecutor>(
+    exec: &mut E,
+    active: &mut HashMap<usize, ActiveLiveTurn>,
+    waiting: &mut VecDeque<LiveTurnJob>,
+    counters: &GlimmerLiveCounters,
+) {
+    let mut cancelled = waiting.len();
+    waiting.retain(|job| !job.tx.is_closed());
+    cancelled -= waiting.len();
+
+    let unneeded: Vec<usize> = active
+        .iter()
+        .filter(|(_, turn)| turn.tx.is_closed() || turn.end_turn.load(Ordering::Acquire))
+        .map(|(&slot, _)| slot)
+        .collect();
+    for slot in unneeded {
+        exec.cancel(slot);
+        let turn = active.remove(&slot).expect("active turn");
+        if turn.tx.is_closed() {
+            cancelled += 1;
+        } else {
+            turn.finish(slot, "stop".to_string(), counters);
+        }
+    }
+    counters
+        .cancelled_turns
+        .fetch_add(cancelled as u64, Ordering::Relaxed);
+}
+
+fn run_live_glimmer_worker<E: TurnExecutor>(
+    mut exec: E,
     tokenizer: Arc<GlimmerTokenizer>,
     job_rx: std::sync::mpsc::Receiver<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
 ) {
     let mut active: HashMap<usize, ActiveLiveTurn> = HashMap::new();
+    let mut waiting: VecDeque<LiveTurnJob> = VecDeque::new();
 
     while !counters.shutdown.load(Ordering::Acquire) {
-        // 1. Admit queued turns/probes; block while idle so the thread sleeps at zero cost.
-        if active.is_empty() {
+        // 1. Collect queued jobs; block while idle so the thread sleeps at zero cost.
+        if active.is_empty() && waiting.is_empty() {
             match job_rx.recv() {
-                Ok(job) => handle_live_worker_job(&mut exec, &mut active, job, &counters),
+                Ok(job) => take_live_worker_job(&mut exec, &mut waiting, job, &counters),
                 Err(_) => break,
             }
         }
-        while !counters.shutdown.load(Ordering::Acquire) {
-            match job_rx.try_recv() {
-                Ok(job) => handle_live_worker_job(&mut exec, &mut active, job, &counters),
-                Err(_) => break,
-            }
+        while let Ok(job) = job_rx.try_recv() {
+            take_live_worker_job(&mut exec, &mut waiting, job, &counters);
         }
-        if counters.shutdown.load(Ordering::Acquire) {
-            break;
+
+        // 2. Drop turns nobody needs, then give free slots to waiting ones. With no turn
+        // running, admit anyway: a turn that can't start then gets an error, not a hang.
+        end_unneeded_turns(&mut exec, &mut active, &mut waiting, &counters);
+        while !counters.shutdown.load(Ordering::Acquire) && (exec.has_slot() || active.is_empty()) {
+            let Some(job) = waiting.pop_front() else {
+                break;
+            };
+            admit_live_job(&mut exec, &mut active, job, &counters);
         }
-        if active.is_empty() {
+        counters
+            .waiting_turns
+            .store(waiting.len(), Ordering::Relaxed);
+        if active.is_empty() || counters.shutdown.load(Ordering::Acquire) {
+            exec.publish(&counters);
             continue;
         }
 
-        // 2. One continuous-batching step across every admitted slot.
+        // 3. One continuous-batching step across every admitted slot.
         let out = match exec.step() {
             Ok(o) => o,
             Err(e) => {
-                for (_, turn) in active.drain() {
+                let fatal_code = fatal_cuda_error_code(&e);
+                for (slot, turn) in active.drain() {
+                    // A failed step may have half-written the slot, so forget its KV. After a
+                    // fatal error the GPU must not be called again.
+                    if fatal_code.is_none() {
+                        exec.release(slot);
+                    }
                     let _ = turn
                         .tx
                         .send(GlimmerEngineEvent::Error(format!("step: {e}")));
                 }
-                if let Some(code) = fatal_cuda_error_code(&e) {
+                if let Some(code) = fatal_code {
                     trigger_fatal_cuda_shutdown(&counters, code, "step", &e);
                     break;
                 }
                 tracing::error!(error = %e, "glimmer executor step failed; active turns aborted");
+                exec.publish(&counters);
                 continue;
             }
         };
@@ -4748,78 +5071,26 @@ fn run_live_glimmer_worker(
             // (special framing tokens <|start|>, <|message|>, <|eom|>, <|eot|> are
             // preserved verbatim by `token_bytes`) and emit only the newly valid prefix,
             // keeping at most 1..=3 incomplete trailing UTF-8 bytes for the next token.
-            let delta = turn
-                .decoder
-                .push(tokenizer.token_bytes(o.token as u32));
+            let delta = turn.decoder.push(tokenizer.token_bytes(o.token as u32));
             if !delta.is_empty() {
-                if turn.first_token_at.is_none() {
-                    turn.first_token_at = Some(Instant::now());
-                }
+                turn.first_token_at.get_or_insert_with(Instant::now);
                 let _ = turn.tx.send(GlimmerEngineEvent::Token(delta));
             }
             if o.finished {
-                let mut turn = active.remove(&o.slot).expect("active turn");
-                let tail = turn.decoder.finish();
-                if !tail.is_empty() {
-                    if turn.first_token_at.is_none() {
-                        turn.first_token_at = Some(Instant::now());
-                    }
-                    let _ = turn.tx.send(GlimmerEngineEvent::Token(tail));
-                }
-                let elapsed = turn
-                    .first_token_at
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(0.0)
-                    .max(0.001);
-                let decode_tps = turn.generated.len() as f64 / elapsed;
-                counters.completed_turns.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_decode_tps_bits
-                    .store(decode_tps.to_bits(), Ordering::Relaxed);
-                let completion_tokens = turn.generated.len();
-                let _ = turn.tx.send(GlimmerEngineEvent::Done {
-                    finish_reason: glimmer_finish_reason(o.stop_reason),
-                    prompt_tokens: turn.prompt_tokens,
-                    cached_tokens: turn.cached_tokens,
-                    completion_tokens,
-                    decode_tps,
-                    session_id: o.slot,
-                    generated_tokens: turn.generated,
-                });
                 // Deliberately keep the slot `Finished`: its KV feeds TIR continuation and
                 // prefix reuse on the next turn. `free_slot()` recycles it when full.
+                let turn = active.remove(&o.slot).expect("active turn");
+                turn.finish(o.slot, glimmer_finish_reason(o.stop_reason), &counters);
             }
         }
 
-        // 3. Publish pool + graph counters for `/v1/telemetry`.
-        let st = exec.pool_stats();
-        counters.active_turns.store(st.active, Ordering::Relaxed);
-        counters
-            .prefilling_turns
-            .store(st.prefill, Ordering::Relaxed);
-        counters.decoding_turns.store(st.decode, Ordering::Relaxed);
-        counters
-            .graph_captures
-            .store(exec.graph_cache.captures, Ordering::Relaxed);
-        counters
-            .graph_replays
-            .store(exec.graph_cache.replays, Ordering::Relaxed);
-        counters
-            .graph_eager_fallbacks
-            .store(exec.graph_cache.fallbacks, Ordering::Relaxed);
-        counters
-            .dflash2_loaded
-            .store(exec.dflash2_loaded(), Ordering::Relaxed);
-        let (df_steps, df_acc, df_prop) = exec.dflash2_stats();
-        counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
-        counters.interleaved_spec_steps.store(exec.interleaved_spec_steps, Ordering::Relaxed);
-        counters.interleaved_prefill_steps.store(exec.interleaved_prefill_steps, Ordering::Relaxed);
-        counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
-        counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
+        // 4. Publish pool + graph counters for `/v1/telemetry`.
+        exec.publish(&counters);
     }
 
-    for (_, turn) in active.drain() {
-        let _ = turn.tx.send(GlimmerEngineEvent::Error(
+    let running = active.into_values().map(|turn| turn.tx);
+    for tx in running.chain(waiting.into_iter().map(|job| job.tx)) {
+        let _ = tx.send(GlimmerEngineEvent::Error(
             "glimmer worker shutting down".into(),
         ));
     }
@@ -4865,7 +5136,9 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
                 active_turns: active,
                 prefilling_turns: self.counters.prefilling_turns.load(Ordering::Relaxed),
                 decoding_turns: self.counters.decoding_turns.load(Ordering::Relaxed),
+                waiting_turns: self.counters.waiting_turns.load(Ordering::Relaxed),
                 completed_turns: completed,
+                cancelled_turns: self.counters.cancelled_turns.load(Ordering::Relaxed),
                 max_slots: self.max_slots,
                 max_ctx: self.max_ctx,
             },
@@ -5082,8 +5355,9 @@ pub async fn serve_glimmer_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    mod live_worker;
 
     fn sample_geometry() -> GlimmerGeometry {
         let n_layers = 52usize;
@@ -5218,7 +5492,9 @@ mod tests {
                     active_turns: self.active.load(Ordering::Relaxed),
                     prefilling_turns: 0,
                     decoding_turns: self.active.load(Ordering::Relaxed),
+                    waiting_turns: 0,
                     completed_turns: self.completed.load(Ordering::Relaxed),
+                    cancelled_turns: 0,
                     max_slots: self.max_slots,
                     max_ctx: self.max_ctx,
                 },
@@ -6518,17 +6794,29 @@ mod tests {
         let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
         let (status, payload) = strip_http_headers_and_unchunk(&raw);
         assert_eq!(status, 200, "{payload}");
+        // The same calls as data, which the model can't imitate.
+        let is_calc = |calls: &Value| {
+            let calls = calls.as_array().expect("tool calls as data");
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let c = &calls[0];
+            assert_eq!((&c["name"], &c["ok"]), (&json!("calc"), &json!(true)));
+            assert!(c["output"].as_str().unwrap().contains("42"), "{c}");
+            assert!(c["latency_ms"].is_number(), "{c}");
+        };
         let mut reasoning = String::new();
+        let mut calls = Vec::new();
         for c in parse_sse_payloads(&payload) {
             if let Some(choices) = c["choices"].as_array() {
-                if let Some(s) = choices
-                    .first()
-                    .and_then(|ch| ch["delta"]["reasoning_content"].as_str())
-                {
+                let delta = choices.first().map(|ch| &ch["delta"]);
+                if let Some(s) = delta.and_then(|d| d["reasoning_content"].as_str()) {
                     reasoning.push_str(s);
                 }
+                calls.extend(delta.map(|d| d[TIR_CALLS_FIELD].clone()));
             }
         }
+        calls.retain(|c| !c.is_null());
+        assert_eq!(calls.len(), 1, "one hop");
+        is_calc(&calls[0]);
         assert!(
             reasoning.contains("=>") && reasoning.contains("42") && reasoning.contains("ms)"),
             "expected TIR telemetry line in SSE reasoning_content, got: {reasoning:?}"
@@ -6558,7 +6846,48 @@ mod tests {
             rc2.contains("=>") && rc2.contains("42") && rc2.contains("ms)"),
             "expected TIR telemetry line in non-stream reasoning_content, got: {rc2:?}"
         );
+        is_calc(&v2["choices"][0]["message"][TIR_CALLS_FIELD]);
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn health_reports_whether_the_tool_worker_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("glimmer-ping-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listen = |name: &str| {
+            let sock = dir.join(name);
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        };
+        let answering = listen("answering");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = answering.accept().await {
+                let mut r = BufReader::new(stream);
+                let _ = r.read_line(&mut String::new()).await;
+                let pong = b"{\"ok\":true,\"output\":\"pong\",\"ms\":0.1}\n";
+                let _ = r.get_mut().write_all(pong).await;
+            }
+        });
+        let _silent = listen("silent");
+        for (name, want) in [("answering", true), ("silent", false), ("missing", false)] {
+            let mut tir = tir_runtime(TirMode::Both, true);
+            let config = TirWorkerConfig::new(dir.join(name));
+            tir.worker_client = Some(Arc::new(TirWorkerClient::new(config)));
+            let check = WorkerCheck::new(&tir);
+            let start = Instant::now();
+            assert_eq!(check.connected().await, want, "{name}");
+            assert!(start.elapsed() < Duration::from_millis(600), "{name}");
+        }
+        assert!(
+            !WorkerCheck::new(&tir_runtime(TirMode::Both, true))
+                .connected()
+                .await
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

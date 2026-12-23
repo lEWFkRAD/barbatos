@@ -166,13 +166,13 @@ pub fn dflash2_ring_slots_from_env(max_slots: usize, dflash2_max_b: usize) -> us
 /// when reusing target KV from a donor whose drafter ring wrapped or was
 /// out-of-ring. Re-prefilling the final `df2_window` tokens populates the
 /// drafter SWA ring so the turn still speculates instead of poisoning the batch.
+/// `donor_ring_start` is the donor's [`GlimmerSlotRuntime::ring_start`].
 pub fn df2_tail_recovery_start(
     prompt_len: usize,
     matched_len: usize,
-    donor_pos: usize,
+    donor_ring_start: usize,
     df2_window: usize,
     target_sliding_window: usize,
-    target_swa_cap: usize,
 ) -> Option<usize> {
     if prompt_len == 0 || df2_window == 0 {
         return None;
@@ -181,10 +181,7 @@ pub fn df2_tail_recovery_start(
     if new_start == 0 {
         return Some(0);
     }
-    if target_swa_cap > 0
-        && donor_pos.saturating_sub(target_swa_cap)
-            > new_start.saturating_sub(target_sliding_window)
-    {
+    if donor_ring_start > new_start.saturating_sub(target_sliding_window) {
         return None;
     }
     Some(new_start)
@@ -507,6 +504,8 @@ pub enum GlimmerSlotState {
 
 mod checkpoint;
 pub use checkpoint::prompt_checkpoint_counts;
+#[cfg(test)]
+mod reuse_tests;
 
 /// Request submitted to [`GlimmerExecutor::admit_request`], tagged with `overlay_id`.
 #[derive(Clone, Debug)]
@@ -576,6 +575,9 @@ pub struct GlimmerSlotRuntime {
     pub loop_guard: RepetitionLoopGuard,
     /// Monotonic recency counter for true-LRU recycling of `Finished` slots.
     pub last_used_seq: u64,
+    /// First position whose sliding-window KV the slot held when this turn began. Older rows
+    /// in its ring may belong to another text. See [`GlimmerSlotPool::window_from`].
+    pub window_from: usize,
     checkpoint: Option<usize>,
 }
 
@@ -608,6 +610,7 @@ impl GlimmerSlotRuntime {
             vision_row_map: Vec::new(),
             loop_guard: new_glimmer_loop_guard(),
             last_used_seq: 0,
+            window_from: 0,
             checkpoint: None,
         }
     }
@@ -630,6 +633,7 @@ impl GlimmerSlotRuntime {
         self.vision_row_map.clear();
         self.loop_guard = new_glimmer_loop_guard();
         self.last_used_seq = 0;
+        self.window_from = 0;
     }
 
     /// Vision embedding row index for prompt position `pos`, if any.
@@ -658,6 +662,13 @@ impl GlimmerSlotRuntime {
     /// Total logical sequence length (prompt + generated) currently in KV.
     pub fn kv_len(&self) -> usize {
         (self.pos.max(0) as usize).max(self.prompt_cursor)
+    }
+
+    /// First position whose sliding-window KV is still in this slot's ring.
+    pub fn ring_start(&self, swa_cap: usize) -> usize {
+        // Rejected draft tokens leave rows behind past `pos`.
+        let written = self.pos.max(0) as usize + DF2_MAX_DRAFT_K;
+        self.window_from.max(written.saturating_sub(swa_cap))
     }
 
     /// Tokens this slot can offer for prefix reuse: the `kv_len()` positions
@@ -1584,13 +1595,11 @@ impl GlimmerSlotPool {
     }
 
     /// Like [`find_prefix_match`], but also rejects a donor whose sliding-window
-    /// ring has wrapped past the matched prefix.
+    /// ring no longer holds, or never held, the end of the matched prefix.
     ///
-    /// A donor that has written positions `0..donor.pos` into a ring of
-    /// capacity `swa_cap` only retains positions `p >= donor.pos - swa_cap`.
     /// The target's SWA attention at `matched_len` needs positions
     /// `[matched_len - sliding_window, matched_len)`, so reuse is safe iff
-    /// `donor.pos - swa_cap <= matched_len - sliding_window`.
+    /// `donor.ring_start(swa_cap) <= matched_len - sliding_window`.
     pub fn find_prefix_match_bounded(
         &self,
         prompt: &[i32],
@@ -1724,18 +1733,13 @@ impl GlimmerSlotPool {
             if capped < min_len {
                 continue;
             }
-            // Donor SWA ring overwrite guard: the target's live window must
-            // still be intact in the donor's ring.
-            if swa_cap > 0 {
-                let donor_pos = s.pos.max(0) as usize;
-                if donor_pos.saturating_sub(swa_cap)
-                    > capped.saturating_sub(sliding_window)
-                {
-                    let Some(p) = s.checkpoint.filter(|&p| p >= min_len && p <= capped) else {
-                        continue;
-                    };
-                    capped = p;
-                }
+            // Donor SWA ring guard: the target's live window must be intact in
+            // the donor's ring.
+            if swa_cap > 0 && s.ring_start(swa_cap) > capped.saturating_sub(sliding_window) {
+                let Some(p) = s.checkpoint.filter(|&p| p >= min_len && p <= capped) else {
+                    continue;
+                };
+                capped = p;
             }
             let cand = GlimmerPrefixMatch {
                 slot: s.slot_id,
@@ -1776,6 +1780,25 @@ impl GlimmerSlotPool {
             }
             (Some(bs), None) => Some(bs),
             (None, None) => None,
+        }
+    }
+
+    /// The `window_from` of a turn in `slot` that continues the first `start_pos` tokens of
+    /// `donor`. Copying to another slot and restoring a checkpoint both bring one window
+    /// along. Without either, the slot keeps what its ring still holds.
+    pub fn window_from(
+        &self,
+        donor: usize,
+        slot: usize,
+        start_pos: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+    ) -> usize {
+        let one_window = start_pos.saturating_sub(sliding_window);
+        if donor == slot {
+            one_window.min(self.slots[slot].ring_start(swa_cap))
+        } else {
+            one_window
         }
     }
 
@@ -2444,10 +2467,12 @@ impl GlimmerExecutor {
         // synced alongside (zero-copy for self-reuse) when intact, and the slot
         // is simply kept out of speculation when the ring wrapped.
         let mut df2_synced = self.dflash2.is_none() && overlay_id == 0;
+        let mut window_from = 0;
         if let Some(m) = decision.donor {
-            let donor_pos = self.pool.slots[m.slot].pos.max(0) as usize;
-            let restore = checkpoint::needs_restore(&self.pool.slots[m.slot], start_pos,
-                self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap);
+            let (window, swa_cap) = (self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap);
+            let donor_ring_start = self.pool.slots[m.slot].ring_start(swa_cap);
+            let restore =
+                checkpoint::needs_restore(&self.pool.slots[m.slot], start_pos, window, swa_cap);
             if restore {
                 if overlay_id == 0 {
                     if let Some(df2) = self.dflash2.as_mut().filter(|_| in_ring) {
@@ -2474,10 +2499,9 @@ impl GlimmerExecutor {
                         if let Some(rec_start) = df2_tail_recovery_start(
                             prompt.len(),
                             m.matched_len,
-                            donor_pos,
+                            donor_ring_start,
                             df2.sliding_window(),
-                            self.weights.geometry.sliding_window,
-                            self.kv_pool.swa_cap,
+                            window,
                         ) {
                             start_pos = rec_start;
                             df2.clear_slot_ring(slot, &self.stream)?;
@@ -2495,6 +2519,9 @@ impl GlimmerExecutor {
                     }
                 }
             }
+            window_from = self
+                .pool
+                .window_from(m.slot, slot, start_pos, window, swa_cap);
             if restore {
                 self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
             } else if !decision.zero_copy() && start_pos > 0 {
@@ -2519,6 +2546,7 @@ impl GlimmerExecutor {
             overlay_id,
             overlay_handle,
         )?;
+        self.pool.slots[slot].window_from = window_from;
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = df2_synced;
         }
@@ -2535,6 +2563,20 @@ impl GlimmerExecutor {
         }
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = true;
+        }
+    }
+
+    /// End a turn between two steps because nobody needs the rest of it. Its KV stays
+    /// reusable, like the KV of a turn that finished on its own.
+    pub fn cancel(&mut self, slot: usize) {
+        let mid_prefill = self.pool.slots.get(slot).is_some_and(|s| s.needs_prefill());
+        self.pool.finish(slot, GlimmerStopReason::Cancelled);
+        // The drafter sees only the end of a long prompt, but its committed length counts all
+        // of it. Reset it, so that the next turn here rebuilds the drafter's window.
+        if let Some(df2) = self.dflash2.as_mut().filter(|_| mid_prefill) {
+            if slot < df2.ring_slots() {
+                let _ = df2.reset_slot(slot);
+            }
         }
     }
 
@@ -5170,24 +5212,21 @@ mod tests {
     fn df2_tail_recovery_start_bounds_and_swa_guard() {
         // Out-of-ring donor with small slack: backing up to prompt_len - 2048 fits SWA cap.
         assert_eq!(
-            df2_tail_recovery_start(50_000, 49_500, 49_600, 2048, 4096, 6144),
+            df2_tail_recovery_start(50_000, 49_500, 49_600 - 6144, 2048, 4096),
             Some(47_952)
         );
         // New tail already >= 2048 tokens: zero extra prefill required.
         assert_eq!(
-            df2_tail_recovery_start(50_000, 47_000, 47_500, 2048, 4096, 6144),
+            df2_tail_recovery_start(50_000, 47_000, 47_500 - 6144, 2048, 4096),
             Some(47_000)
         );
         // Donor ran far past matched_len: backing up violates target SWA ring -> None.
         assert_eq!(
-            df2_tail_recovery_start(50_000, 49_500, 50_500, 2048, 4096, 6144),
+            df2_tail_recovery_start(50_000, 49_500, 50_500 - 6144, 2048, 4096),
             None
         );
         // Short prompt <= df2_window -> restart from 0 cleanly.
-        assert_eq!(
-            df2_tail_recovery_start(1000, 900, 1200, 2048, 4096, 6144),
-            Some(0)
-        );
+        assert_eq!(df2_tail_recovery_start(1000, 900, 0, 2048, 4096), Some(0));
     }
 
 

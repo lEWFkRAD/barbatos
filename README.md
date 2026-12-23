@@ -101,6 +101,9 @@ cargo test --locked --workspace --lib
 cargo build --release -p barbatos-server
 ```
 
+`scripts/check_release.py` checks a running Glimmer engine for mistakes that no error message shows, such as
+wrong answers behind a partly cached text. Run it on every new release before it takes traffic.
+
 ### 2. Pack a BF16 `Qwen4-35B-A3B` Checkpoint into `.basalt` (NVFP4 + Q8_0 Coda)
 
 ```bash
