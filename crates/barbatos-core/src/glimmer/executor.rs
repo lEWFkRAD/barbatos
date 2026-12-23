@@ -2264,6 +2264,20 @@ impl GlimmerExecutor {
         }
     }
 
+    /// End a turn between two steps because nobody needs the rest of it. Its KV stays
+    /// reusable, like the KV of a turn that finished on its own.
+    pub fn cancel(&mut self, slot: usize) {
+        let mid_prefill = self.pool.slots.get(slot).is_some_and(|s| s.needs_prefill());
+        self.pool.finish(slot, GlimmerStopReason::Cancelled);
+        // The drafter sees only the end of a long prompt, but its committed length counts all
+        // of it. Reset it, so that the next turn here rebuilds the drafter's window.
+        if let Some(df2) = self.dflash2.as_mut().filter(|_| mid_prefill) {
+            if slot < df2.ring_slots() {
+                let _ = df2.reset_slot(slot);
+            }
+        }
+    }
+
     /// Run one continuous-batching step.
     ///
     /// With a DFlash-2 drafter loaded and every active slot decoding greedily
