@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Check a running Glimmer engine for mistakes that no error message shows.
+
+    scripts/check_release.py                   reuse, stop and cancel
+    scripts/check_release.py --only reuse
+    scripts/check_release.py --only crowd      40 requests at once
+
+  reuse   A question behind a partly cached text must get the answer it gets with nothing cached.
+  stop    A `stop` string ends the answer, streamed or not.
+  cancel  The engine stops working within a second after a client goes away.
+  crowd   More requests than slots: all of them must finish.
+
+Needs an engine that nobody else is using, because `cancel` waits for it to be idle. Every check
+takes cached chats out of some slots, and `crowd` out of all of them. The next message in such a
+chat is slower, once. Exits with 1 if a check fails.
+"""
+
+import argparse
+import http.client
+import json
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+WORDS = (
+    "ledger river stone copper signal window orbit maple anchor violet harbor lantern pepper "
+    "marble falcon garden ticket saddle velvet candle bridge timber pocket mirror planet button "
+    "feather carbon basket tunnel whistle meadow"
+).split()
+STORY = "Write a very long, detailed story of at least 3500 words about a lighthouse keeper."
+
+
+class Engine:
+    def __init__(self, port, model):
+        self.port, self.model = port, model
+
+    def get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path)
+        reply = json.loads(conn.getresponse().read())
+        conn.close()
+        return reply
+
+    def open(self, text, max_tokens, **extra):
+        body = {
+            "model": self.model,
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": text}],
+            **extra,
+        }
+        headers = {"Content-Type": "application/json", "X-Basalt-TIR": "off"}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
+        return conn, conn.getresponse()
+
+    def ask(self, text, max_tokens, **extra):
+        """The answer, why it ended, and the usage."""
+        conn, reply = self.open(text, max_tokens, **extra)
+        raw = reply.read().decode()
+        conn.close()
+        if reply.status != 200:
+            raise RuntimeError(f"HTTP {reply.status}: {raw[:200]}")
+        if not extra.get("stream"):
+            data = json.loads(raw)
+            choice = data["choices"][0]
+            return choice["message"].get("content") or "", choice["finish_reason"], data["usage"]
+        answer, finish, usage = "", None, {}
+        for line in raw.splitlines():
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            data = json.loads(line[6:])
+            if data.get("error"):
+                raise RuntimeError(str(data["error"])[:200])
+            usage = data.get("usage") or usage
+            for choice in data.get("choices") or []:
+                answer += choice["delta"].get("content") or ""
+                finish = choice.get("finish_reason") or finish
+        return answer, finish, usage
+
+    def turns(self):
+        """How many turns are open, still read their prompt, and write."""
+        health = self.get("/health")
+        return [health[f"{kind}_turns"] for kind in ("active", "prefilling", "decoding")]
+
+
+def notes(title, words):
+    return f"{title} notes: " + " ".join(words)
+
+
+def plain(text):
+    return " ".join(text.lower().replace(",", " ").replace(".", " ").split())
+
+
+def check_reuse(engine, trials):
+    """One text continued in three ways, the last one branching off earliest.
+
+    The sizes matter. The first chat runs a few thousand tokens past the shared part, so the
+    second one takes over its slot. The question then needs rows that the second chat may have
+    overwritten or never received. On 64d4a40, 4 of 5 such answers were wrong.
+    """
+    shared, earlier, extra, needle = 5440, 3420, 3580, 2600
+    rng = random.Random(time.time_ns())
+    task = (
+        "\n\nTask: find the words 'station Kestrel' above and repeat the next 12 words exactly, "
+        "nothing else."
+    )
+    right = {"cached": 0, "cold": 0}
+    unused = 0
+    for trial in range(trials):
+        words = [rng.choice(WORDS) for _ in range(shared + extra)]
+        words[needle - 2 : needle] = ["station", "Kestrel"]
+        want = " ".join(words[needle : needle + 12])
+        first, other = (f"{rng.randrange(10**9)} {rng.randrange(10**9)}" for _ in range(2))
+        engine.ask(notes(first, words) + "\nReply with ok.", 4)
+        engine.ask(notes(first, words[:shared]) + "\nReply with ok.", 4)
+        for kind, title in (("cached", first), ("cold", other)):
+            answer, _, usage = engine.ask(notes(title, words[:earlier]) + task, 48)
+            ok = plain(answer).startswith(want)
+            right[kind] += ok
+            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            unused += kind == "cached" and cached == 0
+            print(f"  {trial + 1} {kind:6} {'right' if ok else 'WRONG'}, {cached} tokens reused")
+            if not ok:
+                print(f"      wanted {want}\n      got    {plain(answer)[:120]}")
+    if unused:
+        print(f"  note: {unused} of {trials} questions reused nothing, so they tested nothing")
+    if right["cold"] < trials:
+        print("  note: with nothing cached the model was wrong too, so run this again")
+    return right["cached"] == trials and unused < trials
+
+
+def check_stop(engine, _trials):
+    count = (
+        "Count from one to twelve in lowercase English words separated by spaces. "
+        "Output only the words."
+    )
+    good = True
+    for stream in (False, True):
+        extra = {"stream": True, "stream_options": {"include_usage": True}} if stream else {}
+        answer, finish, usage = engine.ask(count, 120, stop=["seven"], **extra)
+        ok = answer.split() == "one two three four five six".split() and finish == "stop"
+        good &= ok
+        kind = "stream" if stream else "whole"
+        tokens = usage.get("completion_tokens")
+        print(f"  {kind:6} {'ok   ' if ok else 'WRONG'} {answer!r}, {finish}, {tokens} tokens")
+    return good
+
+
+def check_cancel(engine, _trials):
+    good = True
+    long_text = " ".join(random.Random(time.time_ns()).choices(WORDS, k=40_000))
+    for kind, text in (("writing", STORY), ("reading", f"{long_text}\n\n{STORY}")):
+        if any(engine.turns()):
+            print("  the engine is busy with other requests; try again later")
+            return False
+        conn, reply = engine.open(text, 1500, stream=True)
+        deadline, in_time = time.time() + 5, False
+        while not in_time and time.time() < deadline:
+            _, reading, writing = engine.turns()
+            in_time = bool(writing if kind == "writing" else reading and not writing)
+        reply.close()
+        conn.close()
+        left, idle_after = time.time(), None
+        while idle_after is None and time.time() - left < 60:
+            time.sleep(0.05)
+            if not any(engine.turns()):
+                idle_after = time.time() - left
+        ok = in_time and idle_after is not None and idle_after < 1
+        good &= ok
+        took = "over 60" if idle_after is None else f"{idle_after:.2f}"
+        note = "" if in_time else f" (never seen {kind}, so this tested nothing)"
+        print(f"  while {kind} {'ok   ' if ok else 'WRONG'} idle after {took} s{note}")
+    return good
+
+
+def check_crowd(engine, _trials):
+    total = 40
+
+    def one(i):
+        try:
+            text = f"Repeat this number and nothing else: {1000 + 37 * i}"
+            return str(1000 + 37 * i) in engine.ask(text, 16)[0]
+        except (OSError, RuntimeError, ValueError) as err:
+            return f"{err}"
+
+    started = time.time()
+    with ThreadPoolExecutor(total) as pool:
+        results = list(pool.map(one, range(total)))
+    good = results.count(True)
+    print(f"  {good} of {total} right in {time.time() - started:.1f} s")
+    for problem in sorted({r for r in results if isinstance(r, str)}):
+        print(f"  {results.count(problem)} x {problem[:160]}")
+    return good == total
+
+
+CHECKS = {
+    "reuse": check_reuse,
+    "stop": check_stop,
+    "cancel": check_cancel,
+    "crowd": check_crowd,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--port", type=int, default=8019)
+    parser.add_argument("--model", default="glimmer-1.5-abliterated")
+    parser.add_argument("--trials", type=int, default=6, help="for reuse (default 6)")
+    parser.add_argument("--only", choices=CHECKS, action="append")
+    args = parser.parse_args()
+
+    engine = Engine(args.port, args.model)
+    print("build", engine.get("/health").get("build_git_sha"))
+    failed = []
+    for name in args.only or ("reuse", "stop", "cancel"):
+        print(name)
+        if not CHECKS[name](engine, args.trials):
+            failed.append(name)
+    print("failed: " + ", ".join(failed) if failed else "all passed")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
