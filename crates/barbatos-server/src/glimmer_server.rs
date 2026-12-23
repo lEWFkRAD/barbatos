@@ -17,7 +17,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
@@ -1248,6 +1248,32 @@ fn estimate_tir_tokens(decisions: &[TirDispatchDecision]) -> usize {
         .map(|d| serde_json::to_string(d).map(|s| s.len()).unwrap_or(64))
         .sum();
     bytes.div_ceil(4)
+}
+
+/// Where a response lists the tool calls that ran inside the engine.
+const TIR_CALLS_FIELD: &str = "barbatos_tir_calls";
+/// Longest tool output repeated in that list.
+const TIR_CALL_OUTPUT_CHARS: usize = 2_000;
+
+/// One hop's tool calls as data. The marker in the reasoning text says the same, but the model
+/// can write text that looks like a marker.
+fn tir_calls_json(hop: usize, outcomes: &[PassOutcome]) -> Vec<Value> {
+    let calls = outcomes.iter().enumerate();
+    calls
+        .map(|(index, o)| {
+            json!({
+                "hop": hop,
+                "index": index,
+                "name": o.tool_name,
+                "summary": o.summary,
+                "tier": u8::from(!o.is_tier0),
+                "ok": !o.is_error,
+                "latency_ms": o.latency_ms,
+                "output": o.output.chars().take(TIR_CALL_OUTPUT_CHARS).collect::<String>(),
+                "output_chars": o.output.chars().count(),
+            })
+        })
+        .collect()
 }
 
 async fn run_tir_batch(
@@ -2832,10 +2858,50 @@ struct HiddenProbeReq {
 // Axum router & endpoints
 // ---------------------------------------------------------------------------
 
+/// How long a worker ping may take. Short, because callers give `/health` about a second.
+const WORKER_PING_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long the answer to a ping is reused.
+const WORKER_PING_EVERY: Duration = Duration::from_secs(10);
+
+/// Asks the tool worker whether it is alive. A configured worker may have stopped.
+struct WorkerCheck {
+    /// Not the client that runs tools: long calls can use up all of its connections.
+    client: Option<TirWorkerClient>,
+    last: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl WorkerCheck {
+    fn new(tir: &GlimmerTirRuntime) -> Self {
+        let config = tir.worker_client.as_ref().map(|c| c.config().clone());
+        Self {
+            client: config.map(TirWorkerClient::new),
+            last: Default::default(),
+        }
+    }
+
+    async fn connected(&self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let mut last = self.last.lock().await;
+        if let Some((_, up)) = last.filter(|(at, _)| at.elapsed() < WORKER_PING_EVERY) {
+            return up;
+        }
+        let ping = tokio::time::timeout(WORKER_PING_TIMEOUT, client.ping()).await;
+        let up = matches!(ping, Ok(Ok(_)));
+        if !up && last.is_none_or(|(_, was_up)| was_up) {
+            tracing::warn!("the TIR tool worker does not answer");
+        }
+        *last = Some((Instant::now(), up));
+        up
+    }
+}
+
 #[derive(Clone)]
 struct GlimmerRouterState {
     engine: Arc<dyn GlimmerSessionEngine>,
     security_gate: Arc<TirSecurityGate>,
+    worker_check: Arc<WorkerCheck>,
     tir: GlimmerTirRuntime,
 }
 
@@ -2857,6 +2923,7 @@ pub fn build_glimmer_router_with_gate(
     let state = GlimmerRouterState {
         engine,
         security_gate,
+        worker_check: Arc::new(WorkerCheck::new(&tir)),
         tir,
     };
     let mut router = Router::new()
@@ -2925,7 +2992,7 @@ async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     t.vision_enabled = vision_url_from_env().is_some();
     let mut payload = health_payload(
         &t,
-        state.tir.worker_client.is_some(),
+        state.worker_check.connected().await,
         load_glimmer_probe_weights().is_some(),
     );
     payload["tir_vision"] = json!(state.tir.view_image_enabled());
@@ -3008,7 +3075,7 @@ async fn handle_telemetry(
         barbatos_core::glimmer::executor::prompt_checkpoint_counts();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
-    t.tir_worker_connected = state.tir.worker_client.is_some();
+    t.tir_worker_connected = state.worker_check.connected().await;
     t.jepa_probe_loaded = load_glimmer_probe_weights().is_some();
     t.vision_enabled = vision_url_from_env().is_some();
     Ok(Json(t))
@@ -3729,6 +3796,7 @@ async fn handle_chat_completions(
         let mut all_content = String::new();
         let mut hops = 0usize;
         let mut tir_images = 0usize;
+        let mut tir_calls: Vec<Value> = Vec::new();
         let mut intercepted_calls = 0u64;
         let mut prompt_tokens_max = 0usize;
         let mut cached_tokens_max = 0usize;
@@ -3830,6 +3898,7 @@ async fn handle_chat_completions(
                             &mut telemetry_block,
                         )
                         .await;
+                        tir_calls.extend(tir_calls_json(hops, &outcomes));
                         let injection = build_glimmer_tool_injection(&outcomes);
                         let mut cont_req = engine_req.clone();
                         cont_req.prompt_tokens.extend_from_slice(&gen_toks);
@@ -3914,6 +3983,9 @@ async fn handle_chat_completions(
         }
         if !final_tool_calls.is_empty() {
             msg.insert("tool_calls".to_string(), Value::Array(final_tool_calls));
+        }
+        if !tir_calls.is_empty() {
+            msg.insert(TIR_CALLS_FIELD.to_string(), Value::Array(tir_calls));
         }
 
         return Json(json!({
@@ -4070,6 +4142,14 @@ async fn handle_chat_completions(
                                             &mut telemetry_block,
                                         )
                                         .await;
+                                        let calls = tir_calls_json(hops, &outcomes);
+                                        let _ = sse_tx.send(sse_chunk_json(
+                                            &req_id,
+                                            created,
+                                            &model,
+                                            json!({ TIR_CALLS_FIELD: calls }),
+                                            None,
+                                        ));
                                         let injection = build_glimmer_tool_injection(&outcomes);
                                         let mut cont_req = engine_req.clone();
                                         cont_req.prompt_tokens.extend_from_slice(&generated_tokens);
@@ -5275,7 +5355,6 @@ pub async fn serve_glimmer_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     mod live_worker;
@@ -6715,17 +6794,29 @@ mod tests {
         let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
         let (status, payload) = strip_http_headers_and_unchunk(&raw);
         assert_eq!(status, 200, "{payload}");
+        // The same calls as data, which the model can't imitate.
+        let is_calc = |calls: &Value| {
+            let calls = calls.as_array().expect("tool calls as data");
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let c = &calls[0];
+            assert_eq!((&c["name"], &c["ok"]), (&json!("calc"), &json!(true)));
+            assert!(c["output"].as_str().unwrap().contains("42"), "{c}");
+            assert!(c["latency_ms"].is_number(), "{c}");
+        };
         let mut reasoning = String::new();
+        let mut calls = Vec::new();
         for c in parse_sse_payloads(&payload) {
             if let Some(choices) = c["choices"].as_array() {
-                if let Some(s) = choices
-                    .first()
-                    .and_then(|ch| ch["delta"]["reasoning_content"].as_str())
-                {
+                let delta = choices.first().map(|ch| &ch["delta"]);
+                if let Some(s) = delta.and_then(|d| d["reasoning_content"].as_str()) {
                     reasoning.push_str(s);
                 }
+                calls.extend(delta.map(|d| d[TIR_CALLS_FIELD].clone()));
             }
         }
+        calls.retain(|c| !c.is_null());
+        assert_eq!(calls.len(), 1, "one hop");
+        is_calc(&calls[0]);
         assert!(
             reasoning.contains("=>") && reasoning.contains("42") && reasoning.contains("ms)"),
             "expected TIR telemetry line in SSE reasoning_content, got: {reasoning:?}"
@@ -6755,7 +6846,48 @@ mod tests {
             rc2.contains("=>") && rc2.contains("42") && rc2.contains("ms)"),
             "expected TIR telemetry line in non-stream reasoning_content, got: {rc2:?}"
         );
+        is_calc(&v2["choices"][0]["message"][TIR_CALLS_FIELD]);
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn health_reports_whether_the_tool_worker_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("glimmer-ping-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listen = |name: &str| {
+            let sock = dir.join(name);
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        };
+        let answering = listen("answering");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = answering.accept().await {
+                let mut r = BufReader::new(stream);
+                let _ = r.read_line(&mut String::new()).await;
+                let pong = b"{\"ok\":true,\"output\":\"pong\",\"ms\":0.1}\n";
+                let _ = r.get_mut().write_all(pong).await;
+            }
+        });
+        let _silent = listen("silent");
+        for (name, want) in [("answering", true), ("silent", false), ("missing", false)] {
+            let mut tir = tir_runtime(TirMode::Both, true);
+            let config = TirWorkerConfig::new(dir.join(name));
+            tir.worker_client = Some(Arc::new(TirWorkerClient::new(config)));
+            let check = WorkerCheck::new(&tir);
+            let start = Instant::now();
+            assert_eq!(check.connected().await, want, "{name}");
+            assert!(start.elapsed() < Duration::from_millis(600), "{name}");
+        }
+        assert!(
+            !WorkerCheck::new(&tir_runtime(TirMode::Both, true))
+                .connected()
+                .await
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
