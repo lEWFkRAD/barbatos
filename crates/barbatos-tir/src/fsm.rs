@@ -3123,6 +3123,7 @@ mod readonly_policy_tests {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: true,
+                image_b64: None,
             }],
             48,
         );
