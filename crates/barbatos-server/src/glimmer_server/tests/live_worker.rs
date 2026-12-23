@@ -326,7 +326,8 @@ async fn a_stop_string_ends_the_answer_everywhere() {
         for (stop, want) in [
             (json!(["seven"]), "one two three four five six "),
             (json!("x seven ei"), "one two three four five si"),
-            (json!(["", "twelve!"]), &count),
+            // Never reached. The answer has the start of one in the middle, and of one at its end.
+            (json!(["", "twelve!", "299!"]), &count),
         ] {
             let rig = Rig::new(&tok, 1, 1, says(&tok, &text));
             let mut body = chat("count", stream);
