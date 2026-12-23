@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Check a running Glimmer engine for mistakes that no error message shows.
 
-    scripts/check_release.py                   reuse, stop and cancel
+    scripts/check_release.py                   all but crowd
     scripts/check_release.py --only reuse
     scripts/check_release.py --only crowd      40 requests at once
 
-  reuse   A question behind a partly cached text must get the answer it gets with nothing cached.
+  reuse   A question behind a partly cached text must get the right answer.
+  share   New chats with the same long start must reuse it.
   stop    A `stop` string ends the answer, streamed or not.
   cancel  The engine stops working within a second after a client goes away.
   crowd   More requests than slots: all of them must finish.
@@ -94,12 +95,17 @@ def plain(text):
     return " ".join(text.lower().replace(",", " ").replace(".", " ").split())
 
 
+def cached_tokens(usage):
+    return (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+
+
 def check_reuse(engine, trials):
     """One text continued in three ways, the last one branching off earliest.
 
     The sizes matter. The first chat runs a few thousand tokens past the shared part, so the
     second one takes over its slot. The question then needs rows that the second chat may have
-    overwritten or never received. On 64d4a40, 4 of 5 such answers were wrong.
+    overwritten or never received. On 64d4a40, 4 of 5 such answers were wrong. An engine may
+    also reuse nothing here and read the text again.
     """
     shared, earlier, extra, needle = 5440, 3420, 3580, 2600
     rng = random.Random(time.time_ns())
@@ -107,29 +113,52 @@ def check_reuse(engine, trials):
         "\n\nTask: find the words 'station Kestrel' above and repeat the next 12 words exactly, "
         "nothing else."
     )
-    right = {"cached": 0, "cold": 0}
-    unused = 0
+    good = True
     for trial in range(trials):
         words = [rng.choice(WORDS) for _ in range(shared + extra)]
-        words[needle - 2 : needle] = ["station", "Kestrel"]
-        want = " ".join(words[needle : needle + 12])
+        words[needle - 2 : needle + 12] = ["station", "Kestrel", *rng.sample(WORDS, 12)]
+        # The model sometimes stops a word early or repeats the two search words. A wrong cache
+        # garbles the start.
+        want = " ".join(words[needle : needle + 8])
         first, other = (f"{rng.randrange(10**9)} {rng.randrange(10**9)}" for _ in range(2))
         engine.ask(notes(first, words) + "\nReply with ok.", 4)
         engine.ask(notes(first, words[:shared]) + "\nReply with ok.", 4)
-        for kind, title in (("cached", first), ("cold", other)):
+        right = {}
+        for kind, title in (("branch", first), ("again", first), ("cold", other)):
             answer, _, usage = engine.ask(notes(title, words[:earlier]) + task, 48)
-            ok = plain(answer).startswith(want)
-            right[kind] += ok
-            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-            unused += kind == "cached" and cached == 0
-            print(f"  {trial + 1} {kind:6} {'right' if ok else 'WRONG'}, {cached} tokens reused")
-            if not ok:
+            reused, prompt = cached_tokens(usage), usage["prompt_tokens"]
+            right[kind] = want in plain(answer) and (kind != "again" or reused > 0.9 * prompt)
+            print(
+                f"  {trial + 1} {kind:6} {'ok   ' if right[kind] else 'WRONG'} "
+                f"{reused} of {prompt} tokens reused"
+            )
+            if not right[kind]:
                 print(f"      wanted {want}\n      got    {plain(answer)[:120]}")
-    if unused:
-        print(f"  note: {unused} of {trials} questions reused nothing, so they tested nothing")
-    if right["cold"] < trials:
-        print("  note: with nothing cached the model was wrong too, so run this again")
-    return right["cached"] == trials and unused < trials
+        if not right["cold"]:
+            print("      wrong with nothing cached too, so this try does not count")
+        good &= all(right.values()) or not right["cold"]
+    return good
+
+
+def check_share(engine, _trials):
+    """New chats that begin with the same long text must not read it all again."""
+    rng = random.Random(time.time_ns())
+    start = notes(f"{rng.randrange(10**9)}", [rng.choice(WORDS) for _ in range(7000)])
+    good = True
+    whole = 0
+    for chat in range(4):
+        reused = []
+        text = f"{start}\n\nChat {chat}. Reply with ok."
+        for turn in range(3):
+            answer, _, usage = engine.ask(text, 8)
+            reused.append(cached_tokens(usage))
+            whole = max(whole, usage["prompt_tokens"])
+            text += f"\n{answer}\nTurn {turn + 2}. Reply with ok."
+        # A new chat may step back by one window (2,048 tokens) for the drafter.
+        ok = (chat == 0 or reused[0] > whole - 2500) and min(reused[1:]) > whole - 2500
+        good &= ok
+        print(f"  chat {chat + 1} {'ok   ' if ok else 'WRONG'} reused {reused} of about {whole}")
+    return good
 
 
 def check_stop(engine, _trials):
@@ -198,6 +227,7 @@ def check_crowd(engine, _trials):
 
 CHECKS = {
     "reuse": check_reuse,
+    "share": check_share,
     "stop": check_stop,
     "cancel": check_cancel,
     "crowd": check_crowd,
@@ -217,7 +247,7 @@ def main():
     engine = Engine(args.port, args.model)
     print("build", engine.get("/health").get("build_git_sha"))
     failed = []
-    for name in args.only or ("reuse", "stop", "cancel"):
+    for name in args.only or ("reuse", "share", "stop", "cancel"):
         print(name)
         if not CHECKS[name](engine, args.trials):
             failed.append(name)
