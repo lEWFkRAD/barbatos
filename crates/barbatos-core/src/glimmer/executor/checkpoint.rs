@@ -13,9 +13,7 @@ pub fn prompt_checkpoint_counts() -> (u64, u64, u64) {
 }
 
 pub(super) fn needs_restore(s: &GlimmerSlotRuntime, p: usize, w: usize, cap: usize) -> bool {
-    s.checkpoint == Some(p)
-        && cap > 0
-        && (s.pos.max(0) as usize).saturating_sub(cap) > p.saturating_sub(w)
+    s.checkpoint == Some(p) && cap > 0 && s.ring_start(cap) > p.saturating_sub(w)
 }
 /// Checkpoint position for a prompt. Leaves the last token for fresh logits and,
 /// when the ring still holds it, `tail` more tokens so a restored turn re-prefills
@@ -23,6 +21,12 @@ pub(super) fn needs_restore(s: &GlimmerSlotRuntime, p: usize, w: usize, cap: usi
 pub(super) fn checkpoint_pos(len: usize, tail: usize, w: usize, cap: usize) -> usize {
     let tail = if tail + w + 1 <= cap { tail } else { 0 };
     len.saturating_sub(1 + tail)
+}
+
+/// Where to save a slot whose prompt was just read, if its ring holds the window before it.
+pub(super) fn save_pos(s: &GlimmerSlotRuntime, tail: usize, w: usize, cap: usize) -> Option<usize> {
+    let p = checkpoint_pos(s.prompt.len(), tail, w, cap);
+    (p >= w && s.window_from <= p - w).then_some(p)
 }
 
 /// True when prefilling `start..len` rebuilds the full drafter window.
@@ -62,10 +66,9 @@ impl Store {
         stream: &CudaStream,
     ) -> Result<()> {
         let l = &kv.layout;
-        let p = checkpoint_pos(s.prompt.len(), tail, l.sliding_window, l.swa_cap);
-        if p < l.sliding_window {
+        let Some(p) = save_pos(s, tail, l.sliding_window, l.swa_cap) else {
             return Ok(());
-        }
+        };
         let n = l.n_swa * 2 * l.sliding_window * l.swa_tok_bytes as usize;
         let buf = match self.buffers.entry(s.slot_id) {
             std::collections::hash_map::Entry::Occupied(x) => x.into_mut(),
