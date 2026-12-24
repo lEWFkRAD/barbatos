@@ -7,6 +7,10 @@ edition.workspace = true
 name = "barbatos"
 path = "src/main.rs"
 
+[features]
+# Rust GPU kernels, selected at run time with BARBATOS_RUST_KERNELS=1.
+rust-kernels = ["barbatos-core/rust-kernels"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

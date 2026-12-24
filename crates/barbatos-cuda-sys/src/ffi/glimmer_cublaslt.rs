@@ -79,6 +79,22 @@ extern "C" {
         in_dim: i32,
     ) -> i32;
 
+    /// BF16 weights times F32 activations, `out[rows, out_dim]`. `x_bf16_scratch` holds `rows * in_dim`.
+    ///
+    /// # Safety
+    /// Device pointers must match those shapes and `ctx` must come from `barbatos_glimmer_lt_create`.
+    pub fn barbatos_glimmer_lt_bf16_gemm_f32(
+        ctx: *mut BarbatosGlimmerLtCtx,
+        w_bf16: *const u16,
+        x_f32: *const f32,
+        x_bf16_scratch: *mut u16,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- 2. Weight conversion (load time) ----
     /// Linear E2M1 code bytes: `out_dim * (in_dim / 2)`.
     pub fn barbatos_glimmer_lt_weight_codes_bytes(out_dim: i32, in_dim: i32) -> usize;

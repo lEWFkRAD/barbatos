@@ -30,6 +30,11 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use barbatos_cuda_sys::ffi::{
+    barbatos_glimmer_df2_clear_cells, barbatos_glimmer_df2_commit_indexed,
+    barbatos_glimmer_df2_commit_slot, barbatos_glimmer_df2_forward,
+    barbatos_glimmer_df2_workspace_bytes, GdfDescriptor, GdfLayer, GdfLtMatrix, GdfMatrix,
+};
 use barbatos_cuda_sys::{ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard};
 use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
@@ -1054,42 +1059,6 @@ impl GlimmerDflash2Weights {
     }
 }
 
-// ---------------------------------------------------------------------------
-// C ABI mirror (cuda/include/barbatos_glimmer_dflash2.h)
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfMatrix {
-    data: *const u8,
-    scale: f32,
-}
-
-impl GdfMatrix {
-    fn null() -> Self {
-        Self {
-            data: std::ptr::null(),
-            scale: 0.0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfLtMatrix {
-    codes: *const u8,
-    scales: *const u8,
-}
-
-impl GdfLtMatrix {
-    fn null() -> Self {
-        Self {
-            codes: std::ptr::null(),
-            scales: std::ptr::null(),
-        }
-    }
-}
-
 fn lt_matrix(w: Option<&GlimmerLtWeight>) -> GdfLtMatrix {
     match w {
         Some(w) => GdfLtMatrix {
@@ -1098,94 +1067,6 @@ fn lt_matrix(w: Option<&GlimmerLtWeight>) -> GdfLtMatrix {
         },
         None => GdfLtMatrix::null(),
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfLayer {
-    q: GdfMatrix,
-    k: GdfMatrix,
-    v: GdfMatrix,
-    o: GdfMatrix,
-    gate: GdfMatrix,
-    up: GdfMatrix,
-    down: GdfMatrix,
-    q_lt: GdfLtMatrix,
-    k_lt: GdfLtMatrix,
-    v_lt: GdfLtMatrix,
-    o_lt: GdfLtMatrix,
-    gate_lt: GdfLtMatrix,
-    up_lt: GdfLtMatrix,
-    down_lt: GdfLtMatrix,
-    input_norm: *const f32,
-    post_norm: *const f32,
-    qn: *const f32,
-    kn: *const f32,
-    base: [*const f32; 2],
-    projection: [*const u16; 2],
-    keys: *mut u16,
-    values: *mut u16,
-}
-
-#[repr(C)]
-struct GdfDescriptor {
-    fc: GdfMatrix,
-    embedding: GdfMatrix,
-    head: GdfMatrix,
-    fc_lt: GdfLtMatrix,
-    head_lt: GdfLtMatrix,
-    lt_ctx: *mut c_void,
-    lt: i32,
-    hidden_norm: *const f32,
-    norm: *const f32,
-    layers: [GdfLayer; DF2_N_LAYERS],
-    selector: *const u16,
-    pred: *const u16,
-    succ: *const u16,
-    anchors: *const i32,
-    positions: *const i32,
-    slot_ids: *const i32,
-    ids: *mut i32,
-    workspace: *mut f32,
-    fast: i32,
-    ring_cap: i32,
-}
-
-unsafe extern "C" {
-    fn barbatos_glimmer_df2_workspace_bytes(batch: i32) -> usize;
-    fn barbatos_glimmer_df2_forward(
-        d: *const c_void,
-        b: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    fn barbatos_glimmer_df2_commit_slot(
-        d: *const c_void,
-        n: i32,
-        taps: *const f32,
-        token_stride: i32,
-        tap_stride: i32,
-        slot: i32,
-        pos0: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    fn barbatos_glimmer_df2_commit_indexed(
-        d: *const c_void,
-        n: i32,
-        taps: *const f32,
-        token_stride: i32,
-        tap_stride: i32,
-        src_rows: *const i32,
-        pairs: *const i32,
-        stream: *mut c_void,
-    ) -> i32;
-    fn barbatos_glimmer_df2_clear_cells(
-        d: *const c_void,
-        slot: i32,
-        lo_pos: i32,
-        hi_pos: i32,
-        stream: *mut c_void,
-    ) -> i32;
 }
 
 // ---------------------------------------------------------------------------

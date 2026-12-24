@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    #[cfg(feature = "rust-kernels")]
+    locate_rust_kernels();
+
     #[cfg(feature = "cpu-stub")]
     {
         build_cpu_stub();
@@ -25,6 +28,21 @@ fn main() {
     {
         build_cuda_unix();
     }
+}
+
+/// Points `src/rk` at the cubin produced by `rust-kernels/build.sh`.
+#[cfg(feature = "rust-kernels")]
+fn locate_rust_kernels() {
+    println!("cargo:rerun-if-env-changed=BARBATOS_RK_CUBIN");
+    let path = env::var("BARBATOS_RK_CUBIN").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("../../rust-kernels/artifacts/barbatos_rk_device.cubin")
+    });
+    let path = path.canonicalize().unwrap_or_else(|e| {
+        panic!("{}: {e}. Run rust-kernels/build.sh first.", path.display())
+    });
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rustc-env=BARBATOS_RK_CUBIN={}", path.display());
 }
 
 #[cfg(feature = "cpu-stub")]
