@@ -130,5 +130,8 @@ pub unsafe fn destroy(exec: *mut c_void) -> Result<()> {
     if exec.is_null() {
         return Ok(());
     }
-    check_rt(unsafe { cudaGraphExecDestroy(exec) }, "cudaGraphExecDestroy")
+    check_rt(
+        unsafe { cudaGraphExecDestroy(exec) },
+        "cudaGraphExecDestroy",
+    )
 }
