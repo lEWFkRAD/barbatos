@@ -4,16 +4,19 @@
     scripts/check_release.py                   all but crowd
     scripts/check_release.py --only reuse
     scripts/check_release.py --only crowd      40 requests at once
+    scripts/check_release.py --only copy       fills every slot first, about two minutes
 
   reuse   A question behind a partly cached text must get the right answer.
   share   New chats with the same long start must reuse it.
   stop    A `stop` string ends the answer, streamed or not.
   cancel  The engine stops working within a second after a client goes away.
   crowd   More requests than slots: all of them must finish.
+  copy    A chat that copies its start from a chat still writing must still call its tool,
+          on slots that have held long chats.
 
 Needs an engine that nobody else is using, because `cancel` waits for it to be idle. Every check
-takes cached chats out of some slots, and `crowd` out of all of them. The next message in such a
-chat is slower, once. Exits with 1 if a check fails.
+takes cached chats out of some slots, and `crowd` and `copy` out of all of them. The
+next message in such a chat is slower, once. Exits with 1 if a check fails.
 """
 
 import argparse
@@ -225,12 +228,115 @@ def check_crowd(engine, _trials):
     return good == total
 
 
+LIST_DIR = {
+    "type": "function",
+    "function": {
+        "name": "list_dir",
+        "description": "List a directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+}
+
+
+def check_copy(engine, _trials):
+    """A fresh engine hides this. Before 242f68d a copy into a slot that had held another chat
+    went wrong about one time in six, and every other check here still passed."""
+    rounds, fillers = 10, 36
+    rng = random.Random(time.time())
+
+    def words(count):
+        return " ".join(rng.choice(WORDS) for _ in range(count))
+
+    def user(text):
+        return {"role": "user", "content": text}
+
+    def post(messages, max_tokens, **extra):
+        body = {
+            "model": engine.model,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "messages": messages,
+            **extra,
+        }
+        headers = {"Content-Type": "application/json"}
+        conn = http.client.HTTPConnection("127.0.0.1", engine.port, timeout=300)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
+        reply = conn.getresponse()
+        raw = reply.read().decode()
+        conn.close()
+        if reply.status != 200:
+            raise RuntimeError(f"HTTP {reply.status}: {raw[:200]}")
+        return json.loads(raw)
+
+    def called_its_tool(reply):
+        calls = reply["choices"][0]["message"].get("tool_calls") or []
+        try:
+            return bool(calls) and all(
+                "path" in json.loads(call["function"]["arguments"]) for call in calls
+            )
+        except (ValueError, TypeError):
+            return False
+
+    # Long chats in every slot, so each later copy lands on rows of another text.
+    fill = [
+        f"Filler {i} {time.time()}: {words(7000)}\nReply with one word."
+        for i in range(fillers)
+    ]
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda text: post([user(text)], 24), fill))
+
+    copied, wrong = 0, []
+    for number in range(rounds):
+        system = {
+            "role": "system",
+            "content": "You review code. Use the tool to look at files before you answer. "
+            "Always start by listing the directory you were given.\n"
+            f"Notes {number} {time.time()}: {words(2500)}",
+        }
+        with ThreadPoolExecutor(5) as pool:
+            essay = [system, user("Write a 1200 word essay about rivers.")]
+            writer = pool.submit(post, essay, 500)
+            time.sleep(1.5)
+            readers = [
+                pool.submit(
+                    post,
+                    [system, user(f"Review the directory src/part{i}. Start now.")],
+                    2000,
+                    tools=[LIST_DIR],
+                )
+                for i in range(4)
+            ]
+            writer.result()
+            for reader in readers:
+                reply = reader.result()
+                if cached_tokens(reply["usage"]) < 1000:
+                    continue  # The writer had finished, so this chat copied nothing.
+                copied += 1
+                if not called_its_tool(reply):
+                    choice = reply["choices"][0]
+                    said = plain(choice["message"].get("content") or "")[:80]
+                    wrong.append(f"{choice['finish_reason']}: {said}")
+    print(f"  {copied - len(wrong)} of {copied} chats that copied their start called the tool")
+    for problem in wrong[:5]:
+        print(f"  WRONG {problem}")
+    if copied < 2 * rounds:
+        print("  too few chats copied, so this tested little")
+        return False
+    # Read from scratch, such a chat skips its tool call well under once in a hundred.
+    return len(wrong) <= 1
+
+
 CHECKS = {
     "reuse": check_reuse,
     "share": check_share,
     "stop": check_stop,
     "cancel": check_cancel,
     "crowd": check_crowd,
+    "copy": check_copy,
 }
 
 
