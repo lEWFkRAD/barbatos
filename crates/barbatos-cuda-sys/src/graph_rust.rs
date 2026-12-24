@@ -18,7 +18,7 @@
 //! path, so switching mid-process would silently mix the two). Default off:
 //! the C shim stays the live path until this one passes the parity gate.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_void, CStr};
 use std::sync::OnceLock;
 
 use crate::wrappers::{CudaError, Result};
@@ -39,6 +39,7 @@ pub fn enabled() -> bool {
 // cudaStreamCaptureModeThreadLocal
 const STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 
+#[cfg(not(any(feature = "cpu-stub", target_os = "macos")))]
 extern "C" {
     fn cudaStreamBeginCapture(stream: *mut c_void, mode: u32) -> i32;
     fn cudaStreamEndCapture(stream: *mut c_void, out_graph: *mut *mut c_void) -> i32;
@@ -47,9 +48,54 @@ extern "C" {
     fn cudaGraphUpload(exec: *mut c_void, stream: *mut c_void) -> i32;
     fn cudaGraphLaunch(exec: *mut c_void, stream: *mut c_void) -> i32;
     fn cudaGraphExecDestroy(exec: *mut c_void) -> i32;
-    fn cudaGetErrorName(code: i32) -> *const c_char;
-    fn cudaGetErrorString(code: i32) -> *const c_char;
+    fn cudaGetErrorName(code: i32) -> *const std::ffi::c_char;
+    fn cudaGetErrorString(code: i32) -> *const std::ffi::c_char;
 }
+
+/// The CPU-stub and Metal builds do not link libcudart. They get the same entry
+/// points here, and each one fails, so turning on `BARBATOS_RUST_GRAPHS` there
+/// returns an error instead of breaking the link.
+#[cfg(any(feature = "cpu-stub", target_os = "macos"))]
+#[allow(non_snake_case)]
+mod no_cudart {
+    use std::ffi::{c_char, c_void};
+
+    const UNAVAILABLE: i32 = -1;
+
+    pub unsafe fn cudaStreamBeginCapture(_stream: *mut c_void, _mode: u32) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaStreamEndCapture(_stream: *mut c_void, _out: *mut *mut c_void) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGraphInstantiate(
+        _out: *mut *mut c_void,
+        _graph: *mut c_void,
+        _flags: u64,
+    ) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGraphDestroy(_graph: *mut c_void) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGraphUpload(_exec: *mut c_void, _stream: *mut c_void) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGraphLaunch(_exec: *mut c_void, _stream: *mut c_void) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGraphExecDestroy(_exec: *mut c_void) -> i32 {
+        UNAVAILABLE
+    }
+    pub unsafe fn cudaGetErrorName(_code: i32) -> *const c_char {
+        std::ptr::null()
+    }
+    pub unsafe fn cudaGetErrorString(_code: i32) -> *const c_char {
+        std::ptr::null()
+    }
+}
+#[cfg(any(feature = "cpu-stub", target_os = "macos"))]
+use no_cudart::*;
 
 fn check_rt(code: i32, what: &str) -> Result<()> {
     if code == 0 {
@@ -134,4 +180,17 @@ pub unsafe fn destroy(exec: *mut c_void) -> Result<()> {
         unsafe { cudaGraphExecDestroy(exec) },
         "cudaGraphExecDestroy",
     )
+}
+
+#[cfg(all(test, feature = "cpu-stub"))]
+mod cpu_stub_tests {
+    use super::*;
+
+    #[test]
+    fn capture_and_launch_fail_cleanly_without_cudart() {
+        let null = std::ptr::null_mut();
+        assert!(unsafe { begin_capture(null) }.is_err());
+        assert!(unsafe { end_capture(null) }.is_err());
+        assert!(unsafe { launch(null, null) }.is_err());
+    }
 }
