@@ -293,7 +293,10 @@ impl CudaStream {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { ffi::barbatos_cuda_stream_create(&mut raw) })?;
         Ok(Self {
-            raw: NonNull::new(raw).expect("non-null cudaStream_t"),
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_stream_create returned null".into(),
+            })?,
         })
     }
 
@@ -354,7 +357,10 @@ impl CudaGraphExec {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
         Ok(Self {
-            raw: NonNull::new(raw).expect("non-null cudaGraphExec_t"),
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_graph_end_capture returned null".into(),
+            })?,
         })
     }
 
@@ -1439,5 +1445,23 @@ impl Drop for VmmBuf {
         if self.va != 0 && self.reserved_bytes > 0 {
             let _ = unsafe { ffi::barbatos_vmm_free_va(self.va, self.reserved_bytes) };
         }
+    }
+}
+
+#[cfg(all(test, feature = "cpu-stub"))]
+mod cpu_stub_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_stub_reports_no_devices_and_returns_errors_without_panicking() {
+        assert_eq!(device_count().unwrap(), 0);
+        assert!(init_device(0).is_err());
+        assert!(mem_info(0).is_err());
+        assert!(CudaStream::new().is_err());
+        assert!(CudaEvent::new().is_err());
+        assert!(CudaEvent::new_notiming().is_err());
+        assert!(DeviceBuf::alloc(64).is_err());
+        assert!(PinnedBuf::alloc(64).is_err());
+        assert!(VmmBuf::granularity(0).is_err());
     }
 }
