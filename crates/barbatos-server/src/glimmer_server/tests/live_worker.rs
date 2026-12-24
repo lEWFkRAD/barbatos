@@ -522,6 +522,53 @@ async fn a_prompt_without_room_waits_but_never_forever() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn turns_that_start_alike_can_wait_for_memory_too() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let shared = "the quick brown fox jumps over the lazy dog ".repeat(120);
+    let shared_tokens = tok.encode(&shared, true).len() as u64;
+    let question = |i: usize| {
+        let mut body = chat(&format!("{shared}question {i}"), i % 2 == 0);
+        body["max_tokens"] = json!(12);
+        body
+    };
+    let alone = Rig::new(&tok, 1, 0, babbles(&tok, ENDLESS));
+    for room_comes_back in [false, true] {
+        let rig = Arc::new(Rig::with(&tok, 4, 2, babbles(&tok, ENDLESS), true));
+        rig.memory.full.store(true, Ordering::Relaxed);
+        let mut running = Some(rig.open(&chat("something else", true)).await);
+        rig.wait_until("writing", |s| s.decoding_turns == 1).await;
+        let asks = [0, 1, 2].map(|i| {
+            let (rig, body) = (Arc::clone(&rig), question(i));
+            tokio::spawn(async move { rig.ask(&body).await })
+        });
+        rig.wait_until("queued", |s| s.waiting_turns == 3).await;
+        if room_comes_back {
+            // One reads the shared part while the others wait for it.
+            rig.memory.full.store(false, Ordering::Relaxed);
+        } else {
+            // One after the other.
+            running = None;
+        }
+        let mut cached = Vec::new();
+        for (i, ask) in asks.into_iter().enumerate() {
+            let got = ask.await.unwrap();
+            let want = alone.ask(&question(i)).await;
+            assert_eq!(
+                (got.content, got.finish),
+                (want.content, "length".to_string())
+            );
+            cached.push(got.cached_tokens);
+        }
+        let copied = cached.iter().filter(|&&c| c + 16 >= shared_tokens).count();
+        assert_eq!(copied, 2, "all but the first copy: {cached:?}");
+        assert_eq!(rig.sessions().waiting_turns, 0);
+        drop(running);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chat_that_runs_out_of_memory_ends_alone() {
     let Some(tok) = test_tokenizer() else {
         return;
