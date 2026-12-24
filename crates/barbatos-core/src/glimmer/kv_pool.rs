@@ -456,6 +456,22 @@ impl GlimmerKvLayout {
         dst_slot: usize,
         prefix_len: usize,
     ) -> Result<Vec<(u8, u64, u64, u64)>> {
+        let one_window = prefix_len.saturating_sub(self.sliding_window);
+        self.prefix_copy_plan_from(src_slot, dst_slot, prefix_len, one_window)
+    }
+
+    /// Like [`Self::prefix_copy_plan`], but the sliding-window rows start at position
+    /// `swa_from` when that is before the newest window. The caller passes the first
+    /// position the source ring still holds, so the target gets every row the source
+    /// has for the prefix and none of what its own ring held before. At most one ring
+    /// of rows is copied, and never less than the newest window.
+    pub fn prefix_copy_plan_from(
+        &self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+        swa_from: usize,
+    ) -> Result<Vec<(u8, u64, u64, u64)>> {
         if src_slot >= self.max_slots || dst_slot >= self.max_slots {
             bail!(
                 "KV prefix copy: slot out of range (src {src_slot}, dst {dst_slot}, max_slots {})",
@@ -488,10 +504,13 @@ impl GlimmerKvLayout {
                 plan.push((3, src, dst, bytes));
             }
         }
-        // SWA layers: copy only the newest `min(prefix_len, window)` ring rows.
-        let n = prefix_len.min(self.sliding_window);
+        // SWA layers: copy the ring rows of `start..prefix_len`. That is the newest
+        // `min(prefix_len, window)` rows, and older ones when the caller has them.
+        let start = swa_from
+            .min(prefix_len.saturating_sub(self.sliding_window))
+            .max(prefix_len.saturating_sub(self.swa_cap));
+        let n = prefix_len - start;
         if n > 0 {
-            let start = prefix_len - n;
             let ranges = ring_ranges_for(start, n, self.swa_cap);
             for layer in 0..self.n_layers {
                 let Some(s) = self.swa_index(layer) else {
@@ -787,7 +806,23 @@ impl GlimmerKvPoolGpu {
         prefix_len: usize,
         stream: &CudaStream,
     ) -> Result<()> {
-        let plan = self.layout.prefix_copy_plan(src_slot, dst_slot, prefix_len)?;
+        let one_window = prefix_len.saturating_sub(self.layout.sliding_window);
+        self.copy_prefix_from_slot_from(src_slot, dst_slot, prefix_len, one_window, stream)
+    }
+
+    /// Like [`Self::copy_prefix_from_slot`], with the sliding-window rows starting at
+    /// position `swa_from`. See [`GlimmerKvLayout::prefix_copy_plan_from`].
+    pub fn copy_prefix_from_slot_from(
+        &self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+        swa_from: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let plan = self
+            .layout
+            .prefix_copy_plan_from(src_slot, dst_slot, prefix_len, swa_from)?;
         let bufs = [&self.swa_k, &self.swa_v, &self.global_k, &self.global_v];
         for (i, from, to, n) in &plan {
             let base = bufs[*i as usize].device_addr();
@@ -1113,6 +1148,40 @@ mod tests {
         assert_eq!(swa_ops.len(), 39 * 2 * 2);
         let swa_bytes: u64 = swa_ops.iter().map(|p| p.3).sum();
         assert_eq!(swa_bytes, 39 * 2 * 2048 * 512);
+    }
+
+    #[test]
+    fn prefix_copy_can_bring_every_row_the_source_ring_holds() {
+        let l = layout(2, 8192, 64, GlimmerKvFormat::Nvfp4);
+        let swa_bytes = |from: usize| -> u64 {
+            let p = l.prefix_copy_plan_from(0, 1, 5000, from).unwrap();
+            p.iter().filter(|p| p.0 < 2).map(|p| p.3).sum()
+        };
+        let per_row = 39 * 2 * 512;
+        // The plain plan is the newest window.
+        let plain: u64 = l
+            .prefix_copy_plan(0, 1, 5000)
+            .unwrap()
+            .iter()
+            .filter(|p| p.0 < 2)
+            .map(|p| p.3)
+            .sum();
+        assert_eq!(plain, per_row * 2048);
+        assert_eq!(swa_bytes(5000 - 2048), plain);
+        // A later start never shrinks the copy below one window.
+        assert_eq!(swa_bytes(4999), plain);
+        // An earlier start brings the older rows too, up to one whole ring.
+        assert_eq!(swa_bytes(5000 - 2100), per_row * 2100);
+        assert_eq!(swa_bytes(0), per_row * l.swa_cap as u64);
+        // A prefix shorter than the window is copied whole either way.
+        let short = l.prefix_copy_plan_from(0, 1, 100, 0).unwrap();
+        assert_eq!(short, l.prefix_copy_plan(0, 1, 100).unwrap());
+        // Global rows do not depend on it.
+        let g = |from| -> Vec<_> {
+            let p = l.prefix_copy_plan_from(0, 1, 5000, from).unwrap();
+            p.into_iter().filter(|p| p.0 >= 2).collect()
+        };
+        assert_eq!(g(0), g(4999));
     }
 
     #[test]
