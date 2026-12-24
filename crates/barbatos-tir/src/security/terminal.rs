@@ -20,7 +20,7 @@ const FORBIDDEN_GREP_FLAGS: &[&str] = &["--pre", "--pre-glob", "-f", "--file"];
 /// Most paths one read-only `grep`/`rg` may name. Must match `RG_MAX_PATHS` in `tir_worker.py`.
 const MAX_GREP_PATHS: usize = 8;
 /// Largest `-A/-B/-C` value taken in-loop. Must match `RG_MAX_CONTEXT` in `tir_worker.py`.
-const MAX_GREP_CONTEXT: usize = 10;
+const MAX_GREP_CONTEXT: usize = 40;
 
 /// Parse a `grep -A/-B/-C` line count. Larger or malformed values are not clamped: the
 /// command goes to the outer harness so its output is never silently different.

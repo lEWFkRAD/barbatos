@@ -2148,7 +2148,9 @@ fn grep_context_flags() {
     let rpc = grep_rpc("grep --context=4 foo a.rs").expect("--context=4");
     assert_eq!(rpc.params["context_after"], 4);
     // Oversized or malformed context is passed to the outer harness, never clamped.
-    assert!(grep_rpc("grep -A 11 foo a.rs").is_none());
+    let rpc = grep_rpc("grep -n -A 40 foo a.rs").expect("-A 40 is the limit");
+    assert_eq!(rpc.params["context_after"], 40);
+    assert!(grep_rpc("grep -A 41 foo a.rs").is_none());
     assert!(grep_rpc("grep -A x foo a.rs").is_none());
     assert!(grep_rpc("grep -A").is_none());
 }
