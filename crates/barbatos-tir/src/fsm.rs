@@ -1240,6 +1240,24 @@ impl TirSessionFsm {
                         };
                     }
                 }
+                // A model-supplied `paths` list gets the same sensitive-path refusal as `path`.
+                if let Some(paths) = params.get("paths") {
+                    let all_ok = paths.as_array().is_some_and(|list| {
+                        list.iter().all(|item| {
+                            item.as_str().is_some_and(|p| {
+                                !p.trim().is_empty()
+                                    && !is_denied_sensitive_path_in_cwd(p, effective_cwd)
+                            })
+                        })
+                    });
+                    if !all_ok {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: "fs_inspect refused: a path in 'paths' is denied or malformed"
+                                .to_string(),
+                        };
+                    }
+                }
             }
             let op = params
                 .get("op")
@@ -1758,6 +1776,22 @@ fn worker_params_within_allowed_roots(
                 continue;
             }
             if !path_within_allowed_roots(trimmed, cwd, allowed_roots) {
+                return false;
+            }
+        }
+    }
+    // Multi-path `grep`: every named path must sit inside the roots, and a malformed
+    // `paths` value is never intercepted.
+    if let Some(paths) = params.get("paths") {
+        let Some(list) = paths.as_array() else {
+            return false;
+        };
+        for item in list {
+            let Some(raw) = item.as_str() else {
+                return false;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !path_within_allowed_roots(trimmed, cwd, allowed_roots) {
                 return false;
             }
         }

@@ -17,6 +17,20 @@ const FORBIDDEN_FIND_FLAGS: &[&str] = &[
 /// Forbidden `grep` / `rg` flags that execute preprocessors or read arbitrary pattern files.
 const FORBIDDEN_GREP_FLAGS: &[&str] = &["--pre", "--pre-glob", "-f", "--file"];
 
+/// Most paths one read-only `grep`/`rg` may name. Must match `RG_MAX_PATHS` in `tir_worker.py`.
+const MAX_GREP_PATHS: usize = 8;
+/// Largest `-A/-B/-C` value taken in-loop. Must match `RG_MAX_CONTEXT` in `tir_worker.py`.
+const MAX_GREP_CONTEXT: usize = 10;
+
+/// Parse a `grep -A/-B/-C` line count. Larger or malformed values are not clamped: the
+/// command goes to the outer harness so its output is never silently different.
+fn parse_grep_context(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok().filter(|n| *n <= MAX_GREP_CONTEXT)
+}
+
 /// Structured worker RPC produced when a `terminal` command is provably read-only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadOnlyRpc {
@@ -951,6 +965,11 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             let mut ignore_case = false;
             let mut smart_case = false;
             let mut fixed = false;
+            let mut files_only = false;
+            let mut count = false;
+            let mut only_matching = false;
+            let mut ctx_before: usize = 0;
+            let mut ctx_after: usize = 0;
             let mut glob: Option<String> = None;
             let mut explicit_pattern: Option<&str> = None;
             let mut positional: Vec<&str> = Vec::new();
@@ -961,6 +980,48 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                     "-i" | "--ignore-case" => ignore_case = true,
                     "-S" | "--smart-case" => smart_case = true,
                     "-F" | "--fixed-strings" => fixed = true,
+                    "-l" | "--files-with-matches" => files_only = true,
+                    "-c" | "--count" => count = true,
+                    "-o" | "--only-matching" => only_matching = true,
+                    "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context"
+                        if i + 1 < args.len() =>
+                    {
+                        let n = parse_grep_context(args[i + 1].as_str())?;
+                        if !matches!(a, "-B" | "--before-context") {
+                            ctx_after = n;
+                        }
+                        if !matches!(a, "-A" | "--after-context") {
+                            ctx_before = n;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    s if s.starts_with("--after-context=")
+                        || s.starts_with("--before-context=")
+                        || s.starts_with("--context=") =>
+                    {
+                        let (key, v) = s.split_once('=')?;
+                        let n = parse_grep_context(v)?;
+                        if key != "--before-context" {
+                            ctx_after = n;
+                        }
+                        if key != "--after-context" {
+                            ctx_before = n;
+                        }
+                    }
+                    // Attached short form: `-A3`, `-B2`, `-C1`.
+                    s if s.len() > 2
+                        && (s.starts_with("-A") || s.starts_with("-B") || s.starts_with("-C"))
+                        && s[2..].bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let n = parse_grep_context(&s[2..])?;
+                        if !s.starts_with("-B") {
+                            ctx_after = n;
+                        }
+                        if !s.starts_with("-A") {
+                            ctx_before = n;
+                        }
+                    }
                     "-E" | "--extended-regexp" | "-n" | "--line-number" | "--no-heading" | "-H"
                     | "--with-filename" | "-h" | "--no-filename" | "-s" | "--no-messages"
                     | "-w" | "--word-regexp" | "--color=never" | "--color=auto" => {}
@@ -1030,10 +1091,31 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                         if !short.chars().all(|c| {
                             matches!(
                                 c,
-                                'r' | 'R' | 'n' | 'i' | 'H' | 'h' | 'E' | 'F' | 's' | 'w' | 'S'
+                                'r' | 'R'
+                                    | 'n'
+                                    | 'i'
+                                    | 'H'
+                                    | 'h'
+                                    | 'E'
+                                    | 'F'
+                                    | 's'
+                                    | 'w'
+                                    | 'S'
+                                    | 'l'
+                                    | 'c'
+                                    | 'o'
                             )
                         }) {
                             return None;
+                        }
+                        if short.contains('l') {
+                            files_only = true;
+                        }
+                        if short.contains('c') {
+                            count = true;
+                        }
+                        if short.contains('o') {
+                            only_matching = true;
                         }
                         if short.contains('i') {
                             ignore_case = true;
@@ -1050,37 +1132,67 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 }
                 i += 1;
             }
-            let (pattern, target) = if let Some(pat) = explicit_pattern {
-                if positional.len() > 1 {
-                    return None;
-                }
-                (pat, positional.first().copied().unwrap_or(default_target))
+            let (pattern, targets): (&str, Vec<&str>) = if let Some(pat) = explicit_pattern {
+                (pat, positional.clone())
             } else {
-                if positional.is_empty() || positional.len() > 2 {
+                if positional.is_empty() {
                     return None;
                 }
-                (
-                    positional[0],
-                    positional.get(1).copied().unwrap_or(default_target),
-                )
+                (positional[0], positional[1..].to_vec())
             };
+            if targets.len() > MAX_GREP_PATHS {
+                return None;
+            }
+            // The worker runs exactly one of these forms per call; anything else goes outer.
+            let has_context = ctx_before > 0 || ctx_after > 0;
+            if [files_only, count, only_matching, has_context]
+                .iter()
+                .filter(|b| **b)
+                .count()
+                > 1
+            {
+                return None;
+            }
             if smart_case && !pattern.chars().any(|c| c.is_uppercase()) {
                 ignore_case = true;
             }
+            if targets
+                .iter()
+                .any(|t| t.is_empty() || is_denied_sensitive_path_in_cwd(t, cwd))
+            {
+                return None;
+            }
+            let target = targets.first().copied().unwrap_or(default_target);
             if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
-            wrap(
-                "fs_inspect",
-                json!({
-                    "op": "rg",
-                    "path": target,
-                    "pattern": pattern,
-                    "ignore_case": ignore_case,
-                    "fixed_strings": fixed,
-                    "glob": glob,
-                }),
-            )
+            let mut params = json!({
+                "op": "rg",
+                "path": target,
+                "pattern": pattern,
+                "ignore_case": ignore_case,
+                "fixed_strings": fixed,
+                "glob": glob,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if targets.len() > 1 {
+                    obj.insert("paths".to_string(), json!(targets));
+                }
+                if files_only {
+                    obj.insert("files_only".to_string(), json!(true));
+                }
+                if count {
+                    obj.insert("count".to_string(), json!(true));
+                }
+                if only_matching {
+                    obj.insert("only_matching".to_string(), json!(true));
+                }
+                if has_context {
+                    obj.insert("context_before".to_string(), json!(ctx_before));
+                    obj.insert("context_after".to_string(), json!(ctx_after));
+                }
+            }
+            wrap("fs_inspect", params)
         }
         "find" => {
             if args
