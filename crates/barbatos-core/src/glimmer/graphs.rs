@@ -302,7 +302,46 @@ pub struct GlimmerGraphCache<V = CudaGraphExec> {
     pub replays: u64,
     /// Fallbacks to eager execution after a capture failure.
     pub fallbacks: u64,
-    capture_disabled: bool,
+    backoff: CaptureBackoff,
+}
+
+/// Pause between capture attempts after a failure. A capture can fail for a passing reason, such
+/// as no free GPU memory, so it is tried again later: after 30 s, then twice as long each time up
+/// to 10 minutes, until one works.
+#[derive(Debug, Default)]
+pub struct CaptureBackoff {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl CaptureBackoff {
+    const FIRST_WAIT_SECS: u64 = 30;
+    const MAX_WAIT_SECS: u64 = 600;
+
+    pub fn paused(&self) -> bool {
+        self.paused_at(std::time::Instant::now())
+    }
+
+    pub fn paused_at(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|t| now < t)
+    }
+
+    /// Returns `true` for the first failure in a row.
+    pub fn fail(&mut self) -> bool {
+        self.fail_at(std::time::Instant::now())
+    }
+
+    pub fn fail_at(&mut self, now: std::time::Instant) -> bool {
+        let first = self.failures == 0;
+        let wait = (Self::FIRST_WAIT_SECS << self.failures.min(8)).min(Self::MAX_WAIT_SECS);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + std::time::Duration::from_secs(wait));
+        first
+    }
+
+    pub fn succeed(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl<V> GlimmerGraphCache<V> {
@@ -314,7 +353,7 @@ impl<V> GlimmerGraphCache<V> {
             captures: 0,
             replays: 0,
             fallbacks: 0,
-            capture_disabled: false,
+            backoff: CaptureBackoff::default(),
         }
     }
 
@@ -345,18 +384,17 @@ impl<V> GlimmerGraphCache<V> {
         n
     }
 
+    /// Whether new captures are paused after a failure. Graphs already cached still replay.
     #[inline]
     pub fn capture_disabled(&self) -> bool {
-        self.capture_disabled
+        self.backoff.paused()
     }
 
-    /// Mark capture as failed, count the fallback, and return `true` only the
-    /// first time so the caller logs a single warning.
+    /// Pause capture after a failure and count the fallback. Returns `true` for the first
+    /// failure in a row, so the caller logs one warning.
     pub fn disable_after_failure(&mut self) -> bool {
-        let first = !self.capture_disabled;
-        self.capture_disabled = true;
         self.fallbacks = self.fallbacks.saturating_add(1);
-        first
+        self.backoff.fail()
     }
 
     /// Look up `key`, touching its LRU recency.
@@ -406,6 +444,7 @@ impl<V> GlimmerGraphCache<V> {
     }
 
     pub fn record_captures(&mut self, count: u64) {
+        self.backoff.succeed();
         self.captures = self.captures.saturating_add(count);
     }
 
@@ -692,6 +731,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_capture_is_tried_again_later() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut b = CaptureBackoff::default();
+        assert!(!b.paused_at(t0));
+        assert!(b.fail_at(t0));
+        assert!(b.paused_at(t0 + Duration::from_secs(29)));
+        assert!(!b.paused_at(t0 + Duration::from_secs(30)));
+        // Failing again doubles the wait, and only the first failure in a row asks for a warning.
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!b.fail_at(t1));
+        assert!(b.paused_at(t1 + Duration::from_secs(59)));
+        assert!(!b.paused_at(t1 + Duration::from_secs(60)));
+        for _ in 0..20 {
+            b.fail_at(t1);
+        }
+        assert!(b.paused_at(t1 + Duration::from_secs(599)));
+        assert!(!b.paused_at(t1 + Duration::from_secs(600)));
+        b.succeed();
+        assert!(!b.paused_at(t1));
+        assert!(b.fail_at(t1));
+    }
+
+    #[test]
     fn capture_failure_disables_once_and_counts_fallbacks() {
         let mut cache: GlimmerGraphCache<u32> = GlimmerGraphCache::new(4);
         assert!(!cache.capture_disabled());
@@ -700,6 +763,7 @@ mod tests {
         assert!(cache.capture_disabled());
         assert_eq!(cache.fallbacks, 2);
         cache.record_captures(1);
+        assert!(!cache.capture_disabled(), "a capture that works ends the pause");
         cache.record_replays(5);
         assert_eq!(cache.captures, 1);
         assert_eq!(cache.replays, 5);
