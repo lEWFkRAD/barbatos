@@ -4645,6 +4645,11 @@ trait TurnExecutor {
     fn has_slot(&self) -> bool;
     /// Start a turn. Returns its slot and how many prompt tokens were already cached.
     fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)>;
+    /// Whether the turn should stay in the queue for now, because a running turn is still
+    /// reading the start of the same prompt and will soon lend it.
+    fn should_wait(&self, _req: &GlimmerEngineRequest) -> bool {
+        false
+    }
     fn step(&mut self) -> Result<GlimmerStepOutput>;
     /// End a turn between two steps. What it cached stays reusable.
     fn cancel(&mut self, slot: usize);
@@ -4683,6 +4688,15 @@ impl TurnExecutor for GlimmerExecutor {
         )?;
         let cached = self.pool.slots[slot].prompt_cursor.min(prompt.len());
         Ok((slot, cached))
+    }
+
+    fn should_wait(&self, req: &GlimmerEngineRequest) -> bool {
+        let Some(min_gain) = shared_prefill_min_gain() else {
+            return false;
+        };
+        req.overlay_id == 0
+            && req.vision_embeddings.is_none()
+            && self.should_wait_for_shared_prefill(&req.prompt_tokens, min_gain)
     }
 
     fn step(&mut self) -> Result<GlimmerStepOutput> {
@@ -4962,6 +4976,29 @@ fn glimmer_finish_reason(reason: Option<GlimmerStopReason>) -> String {
     }
 }
 
+/// Env var that lets a turn wait for a running turn that is reading the start of the same
+/// prompt, and then copy those tokens instead of computing them again. Unset, empty, `0` or
+/// `off`: no turn waits. `1`: wait when that saves [`GLIMMER_SHARED_PREFILL_MIN_GAIN`] tokens
+/// or more. Any larger number: wait when it saves that many.
+pub const GLIMMER_SHARE_PREFILL_ENV: &str = "BARBATOS_GLIMMER_SHARE_PREFILL";
+/// Default number of prompt tokens a wait must save.
+pub const GLIMMER_SHARED_PREFILL_MIN_GAIN: usize = 2048;
+
+fn parse_shared_prefill_min_gain(raw: Option<&str>) -> Option<usize> {
+    match raw.map(str::trim) {
+        None | Some("" | "0" | "off" | "false") => None,
+        Some("1" | "on" | "true") => Some(GLIMMER_SHARED_PREFILL_MIN_GAIN),
+        Some(v) => v.parse().ok().filter(|&n: &usize| n > 1),
+    }
+}
+
+fn shared_prefill_min_gain() -> Option<usize> {
+    static MIN_GAIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MIN_GAIN.get_or_init(|| {
+        parse_shared_prefill_min_gain(std::env::var(GLIMMER_SHARE_PREFILL_ENV).ok().as_deref())
+    })
+}
+
 /// Admit one queued turn as a fresh slot (reusing a `Finished` slot's KV via `reuse_prefix`
 /// when a prefix is available, including the TIR continuation splice).
 fn admit_live_job<E: TurnExecutor>(
@@ -5117,11 +5154,21 @@ fn run_live_glimmer_worker<E: TurnExecutor>(
         // 2. Drop turns nobody needs, then give free slots to waiting ones. With no turn
         // running, admit anyway: a turn that can't start then gets an error, not a hang.
         end_unneeded_turns(&mut exec, &mut active, &mut waiting, &counters);
+        // A new turn whose prompt starts like one that is still being read stays in the
+        // queue, in its place, until that turn can lend what they share.
+        let mut held: Vec<LiveTurnJob> = Vec::new();
         while !counters.shutdown.load(Ordering::Acquire) && (exec.has_slot() || active.is_empty()) {
             let Some(job) = waiting.pop_front() else {
                 break;
             };
+            if !active.is_empty() && job.extra_tokens.is_none() && exec.should_wait(&job.req) {
+                held.push(job);
+                continue;
+            }
             admit_live_job(&mut exec, &mut active, job, &counters);
+        }
+        for job in held.into_iter().rev() {
+            waiting.push_front(job);
         }
         counters
             .waiting_turns

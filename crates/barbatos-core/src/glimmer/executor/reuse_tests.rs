@@ -29,6 +29,48 @@ fn a_slot_does_not_lend_rows_it_never_wrote() {
     assert_eq!(read(3_900), 0, "overwritten by the long chat");
 }
 
+#[test]
+fn a_turn_waits_only_for_a_prompt_it_can_then_copy() {
+    let text: Vec<i32> = (0..20_000).collect();
+    let prompt = |shared: usize, tail: i32| [&text[..shared], &[-tail]].concat();
+    let greedy = GlimmerSamplingParams::greedy;
+    let (window, cap, gain) = (2048, 6144, 2048);
+    let mut pool = GlimmerSlotPool::new(4, 32_768);
+    let waits = |pool: &GlimmerSlotPool, p: &[i32]| {
+        pool.should_wait_for_shared_prefill(p, gain, window, cap)
+    };
+
+    // Nothing is being read: nothing to wait for.
+    assert!(!waits(&pool, &prompt(10_000, 1)));
+
+    // Slot 0 reads 10,000 shared tokens and a short tail of its own.
+    pool.admit_at(0, &prompt(10_000, 1), greedy(), 8, 0).unwrap();
+    assert!(waits(&pool, &prompt(10_000, 2)), "same start, other ending");
+    assert!(!waits(&pool, &prompt(1_000, 2)), "too little in common");
+    assert!(!waits(&pool, &[7; 10_000]), "another prompt");
+
+    // A slot that reads far past the shared part overwrites the window before it.
+    let other: Vec<i32> = (100_000..120_000).collect();
+    let longer = |shared: usize, tail: i32| [&other[..shared], &[-tail]].concat();
+    pool.admit_at(1, &longer(18_000, 3), greedy(), 8, 0).unwrap();
+    assert!(!waits(&pool, &longer(12_000, 4)), "slot 1 will not hold 12,000");
+    assert!(waits(&pool, &longer(17_000, 4)), "slot 1 will still hold 17,000");
+
+    // Once slot 0 has read its prompt it lends the rows, so the turn starts.
+    pool.slots[0].prompt_cursor = 10_001;
+    pool.slots[0].pos = 10_001;
+    pool.slots[0].state = GlimmerSlotState::Decode;
+    let p = prompt(10_000, 2);
+    assert!(!waits(&pool, &p));
+    let min = GLIMMER_MIN_PREFIX_REUSE;
+    let plan = plan_prefix_admit(&pool, &p, false, true, None, window, cap, min).unwrap();
+    assert_eq!((plan.donor.map(|m| m.slot), plan.start_pos), (Some(0), 10_000));
+
+    // A slot that stopped reading is not waited for.
+    pool.finish(1, GlimmerStopReason::Cancelled);
+    assert!(!waits(&pool, &longer(17_000, 4)));
+}
+
 const SLOTS: usize = 6;
 const WINDOW: usize = 64;
 const CAP: usize = 192;

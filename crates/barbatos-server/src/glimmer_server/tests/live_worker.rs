@@ -20,6 +20,8 @@ struct FakeExecutor {
     model: Model,
     step_time: Duration,
     fail_next_step: Arc<AtomicBool>,
+    /// Let a turn wait for a running one that reads the start of the same prompt.
+    share_prefill: bool,
 }
 
 impl TurnExecutor for FakeExecutor {
@@ -38,6 +40,13 @@ impl TurnExecutor for FakeExecutor {
         self.pool
             .admit_at(plan.slot, prompt, greedy, req.max_tokens, plan.start_pos)?;
         Ok((plan.slot, plan.start_pos))
+    }
+
+    fn should_wait(&self, req: &GlimmerEngineRequest) -> bool {
+        self.share_prefill
+            && self
+                .pool
+                .should_wait_for_shared_prefill(&req.prompt_tokens, 256, 2048, 6144)
     }
 
     fn step(&mut self) -> Result<GlimmerStepOutput> {
@@ -110,6 +119,16 @@ impl Rig {
         step_ms: u64,
         model: impl Fn(&[i32], usize) -> i32 + Send + 'static,
     ) -> Self {
+        Self::with(tokenizer, slots, step_ms, model, false)
+    }
+
+    fn with(
+        tokenizer: &Arc<GlimmerTokenizer>,
+        slots: usize,
+        step_ms: u64,
+        model: impl Fn(&[i32], usize) -> i32 + Send + 'static,
+        share_prefill: bool,
+    ) -> Self {
         let fail_next_step = Arc::new(AtomicBool::new(false));
         let exec = FakeExecutor {
             pool: GlimmerSlotPool::new(slots, CTX),
@@ -117,6 +136,7 @@ impl Rig {
             model: Box::new(model),
             step_time: Duration::from_millis(step_ms),
             fail_next_step: Arc::clone(&fail_next_step),
+            share_prefill,
         };
         let counters = Arc::new(GlimmerLiveCounters::default());
         let (job_tx, job_rx) = std::sync::mpsc::channel();
@@ -372,6 +392,49 @@ async fn more_requests_than_slots_all_get_their_own_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn turns_that_start_alike_read_the_shared_part_once() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let shared = "the quick brown fox jumps over the lazy dog ".repeat(120);
+    let shared_tokens = tok.encode(&shared, true).len() as u64;
+    assert!(shared_tokens > 600, "{shared_tokens}");
+    let question = |i: usize| chat(&format!("{shared}question {i}"), i % 2 == 0);
+    let alone = Rig::new(&tok, 1, 0, babbles(&tok, 12));
+    for share in [false, true] {
+        let rig = Arc::new(Rig::with(&tok, 4, 2, babbles(&tok, 12), share));
+        let asks: Vec<_> = (0..4)
+            .map(|i| {
+                let (rig, body) = (Arc::clone(&rig), question(i));
+                tokio::spawn(async move { (rig.ask(&body).await, i) })
+            })
+            .collect();
+        let mut cached = Vec::new();
+        for ask in asks {
+            let (got, i) = ask.await.unwrap();
+            let want = alone.ask(&question(i)).await;
+            assert_eq!((got.content, got.finish), (want.content, "stop".to_string()));
+            cached.push(got.cached_tokens);
+        }
+        let copied = cached.iter().filter(|&&c| c + 16 >= shared_tokens).count();
+        if share {
+            assert_eq!(copied, 3, "all but the first copy the shared part: {cached:?}");
+        }
+        assert_eq!(rig.sessions().completed_turns, 4);
+    }
+}
+
+#[test]
+fn the_share_prefill_setting_reads_off_on_and_a_number() {
+    let parse = parse_shared_prefill_min_gain;
+    for off in [None, Some(""), Some("0"), Some("off"), Some("nonsense")] {
+        assert_eq!(parse(off), None, "{off:?}");
+    }
+    assert_eq!(parse(Some("1")), Some(GLIMMER_SHARED_PREFILL_MIN_GAIN));
+    assert_eq!(parse(Some(" 4096 ")), Some(4096));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_step_is_reported_and_frees_its_slots() {
     let Some(tok) = test_tokenizer() else {
         return;
@@ -405,6 +468,7 @@ fn turns_back_from_a_tool_call_go_first_and_the_queue_is_bounded() {
         model: Box::new(|_, _| 0),
         step_time: Duration::ZERO,
         fail_next_step: Arc::default(),
+        share_prefill: false,
     };
     let counters = GlimmerLiveCounters::default();
     let mut waiting = VecDeque::new();
