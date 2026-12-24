@@ -1594,6 +1594,59 @@ impl GlimmerSlotPool {
         self.find_prefix_match_bounded(prompt, exclude_slot, min_len, 0, usize::MAX)
     }
 
+    /// True when a turn should wait a moment instead of starting now: another slot is still
+    /// reading a prompt that starts with the same tokens, and once that slot has read them
+    /// this turn can copy them instead of computing them again.
+    ///
+    /// The shared part must be `min_gain` tokens longer than what a finished slot offers
+    /// right now. Only a slot whose ring will still hold the window before the shared part
+    /// counts, so the wait ends in a prefix that [`find_prefix_match_bounded`] accepts. A slot
+    /// stops counting the moment it leaves `Prefill`, so no turn waits on a prompt that
+    /// nobody is reading. Slots with images or a LoRA overlay are left out.
+    pub fn should_wait_for_shared_prefill(
+        &self,
+        prompt: &[i32],
+        min_gain: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+    ) -> bool {
+        // The last prompt token is always computed, as in `find_prefix_match`.
+        let limit = prompt.len().saturating_sub(1);
+        let mut best = 0usize;
+        for s in &self.slots {
+            if s.state != GlimmerSlotState::Prefill
+                || s.overlay_id != 0
+                || s.vision_embeddings.is_some()
+            {
+                continue;
+            }
+            let shared = common_prefix_len(&s.prompt, prompt).min(limit);
+            if shared < min_gain.max(1) || shared <= best {
+                continue;
+            }
+            // `ring_start` as it will be once the slot has read its whole prompt.
+            let written = s.prompt.len() + DF2_MAX_DRAFT_K;
+            let ring_start = s.window_from.max(written.saturating_sub(swa_cap));
+            if swa_cap > 0 && ring_start > shared.saturating_sub(sliding_window) {
+                continue;
+            }
+            best = shared;
+        }
+        if best == 0 {
+            return false;
+        }
+        let now = self
+            .find_prefix_match_bounded(
+                prompt,
+                None,
+                GLIMMER_MIN_PREFIX_REUSE,
+                sliding_window,
+                swa_cap,
+            )
+            .map_or(0, |m| m.matched_len);
+        best >= now.saturating_add(min_gain)
+    }
+
     /// Like [`find_prefix_match`], but also rejects a donor whose sliding-window
     /// ring no longer holds, or never held, the end of the matched prefix.
     ///
@@ -2399,6 +2452,19 @@ impl GlimmerExecutor {
             vision,
             req_overlay_id,
         )
+    }
+
+    /// Whether a text-only turn on the base model should wait for a slot that is still
+    /// reading the start of the same prompt. See
+    /// [`GlimmerSlotPool::should_wait_for_shared_prefill`].
+    pub fn should_wait_for_shared_prefill(&self, prompt: &[i32], min_gain: usize) -> bool {
+        self.config.reuse_prefix
+            && self.pool.should_wait_for_shared_prefill(
+                prompt,
+                min_gain,
+                self.weights.geometry.sliding_window,
+                self.kv_pool.swa_cap,
+            )
     }
 
     pub fn admit_with_vision_and_overlay(
