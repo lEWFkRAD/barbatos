@@ -344,6 +344,8 @@ __global__ void sample_gumbel_f32_kernel(
             s_best_i = oi;
         }
     }
+    // Every thread must have read row_max / the argmax before sm_v[0] / sm_i[0] are reused.
+    __syncthreads();
     if ((tid & 31) == 0) {
         sm_v[tid >> 5] = s_best_v;
         sm_i[tid >> 5] = s_best_i;
@@ -1254,6 +1256,8 @@ __global__ void sample_topkp_f32_kernel(
                 s_best_i = oi;
             }
         }
+        // Every thread must have read row_max / the argmax before sm_v[0] / sm_i[0] are reused.
+        __syncthreads();
         if ((tid & 31) == 0) {
             sm_v[tid >> 5] = s_best_v;
             sm_i[tid >> 5] = s_best_i;
@@ -1326,6 +1330,8 @@ __global__ void sample_topkp_f32_kernel(
     __syncthreads();
 
     int32_t n_cand = s_cnt;
+    // Thread 0 resets s_cnt below. A thread that read it late would skip the rescan.
+    __syncthreads();
     if (n_cand > 512) {
         if (tid == 0) {
             int acc = 0;

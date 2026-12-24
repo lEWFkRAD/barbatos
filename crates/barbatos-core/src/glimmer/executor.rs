@@ -416,6 +416,9 @@ pub enum GlimmerSlotState {
     Finished,
 }
 
+#[cfg(test)]
+mod reuse_tests;
+
 /// Per-slot conversational state.
 #[derive(Clone, Debug)]
 pub struct GlimmerSlotRuntime {
@@ -442,6 +445,9 @@ pub struct GlimmerSlotRuntime {
     pub vision_row_map: Vec<u32>,
     /// Token-repetition and cyclic loop detector (same bounds as Qwen4).
     pub loop_guard: RepetitionLoopGuard,
+    /// First position whose sliding-window KV the slot held when this turn began. Older rows
+    /// in its ring may belong to another text. See [`GlimmerSlotPool::window_from`].
+    pub window_from: usize,
 }
 
 fn new_glimmer_loop_guard() -> RepetitionLoopGuard {
@@ -470,6 +476,7 @@ impl GlimmerSlotRuntime {
             vision_embeddings: None,
             vision_row_map: Vec::new(),
             loop_guard: new_glimmer_loop_guard(),
+            window_from: 0,
         }
     }
 
@@ -487,6 +494,7 @@ impl GlimmerSlotRuntime {
         self.vision_embeddings = None;
         self.vision_row_map.clear();
         self.loop_guard = new_glimmer_loop_guard();
+        self.window_from = 0;
     }
 
     /// Vision embedding row index for prompt position `pos`, if any.
@@ -515,6 +523,13 @@ impl GlimmerSlotRuntime {
     /// Total logical sequence length (prompt + generated) currently in KV.
     pub fn kv_len(&self) -> usize {
         (self.pos.max(0) as usize).max(self.prompt_cursor)
+    }
+
+    /// First position whose sliding-window KV is still in this slot's ring.
+    pub fn ring_start(&self, swa_cap: usize) -> usize {
+        // Rejected draft tokens leave rows behind past `pos`.
+        let written = self.pos.max(0) as usize + DF2_MAX_DRAFT_K;
+        self.window_from.max(written.saturating_sub(swa_cap))
     }
 
     /// Tokens this slot can offer for prefix reuse: the `kv_len()` positions
@@ -1272,13 +1287,11 @@ impl GlimmerSlotPool {
     }
 
     /// Like [`find_prefix_match`], but also rejects a donor whose sliding-window
-    /// ring has wrapped past the matched prefix.
+    /// ring no longer holds, or never held, the end of the matched prefix.
     ///
-    /// A donor that has written positions `0..donor.pos` into a ring of
-    /// capacity `swa_cap` only retains positions `p >= donor.pos - swa_cap`.
     /// The target's SWA attention at `matched_len` needs positions
     /// `[matched_len - sliding_window, matched_len)`, so reuse is safe iff
-    /// `donor.pos - swa_cap <= matched_len - sliding_window`.
+    /// `donor.ring_start(swa_cap) <= matched_len - sliding_window`.
     pub fn find_prefix_match_bounded(
         &self,
         prompt: &[i32],
@@ -1381,15 +1394,10 @@ impl GlimmerSlotPool {
             if capped < min_len {
                 continue;
             }
-            // Donor SWA ring overwrite guard: the target's live window must
-            // still be intact in the donor's ring.
-            if swa_cap > 0 {
-                let donor_pos = s.pos.max(0) as usize;
-                if donor_pos.saturating_sub(swa_cap)
-                    > capped.saturating_sub(sliding_window)
-                {
-                    continue;
-                }
+            // Donor SWA ring guard: the target's live window must be intact in
+            // the donor's ring.
+            if swa_cap > 0 && s.ring_start(swa_cap) > capped.saturating_sub(sliding_window) {
+                continue;
             }
             let cand = GlimmerPrefixMatch {
                 slot: s.slot_id,
@@ -1427,6 +1435,25 @@ impl GlimmerSlotPool {
             }
             (Some(bs), None) => Some(bs),
             (None, None) => None,
+        }
+    }
+
+    /// The `window_from` of a turn in `slot` that continues the first `start_pos` tokens of
+    /// `donor`. Copying to another slot brings one window along. A turn that stays in its slot
+    /// keeps what the ring still holds.
+    pub fn window_from(
+        &self,
+        donor: usize,
+        slot: usize,
+        start_pos: usize,
+        sliding_window: usize,
+        swa_cap: usize,
+    ) -> usize {
+        let one_window = start_pos.saturating_sub(sliding_window);
+        if donor == slot {
+            one_window.min(self.slots[slot].ring_start(swa_cap))
+        } else {
+            one_window
         }
     }
 
@@ -1971,7 +1998,15 @@ impl GlimmerExecutor {
         // synced alongside (zero-copy for self-reuse) when intact, and the slot
         // is simply kept out of speculation when the ring wrapped.
         let mut df2_synced = self.dflash2.is_none();
+        let mut window_from = 0;
         if let Some(m) = decision.donor {
+            window_from = self.pool.window_from(
+                m.slot,
+                slot,
+                start_pos,
+                self.weights.geometry.sliding_window,
+                self.kv_pool.swa_cap,
+            );
             if !decision.zero_copy() {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
@@ -2014,6 +2049,7 @@ impl GlimmerExecutor {
             start_pos,
             vision,
         )?;
+        self.pool.slots[slot].window_from = window_from;
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = df2_synced;
         }
