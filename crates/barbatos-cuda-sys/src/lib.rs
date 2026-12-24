@@ -3,6 +3,8 @@
 
 pub mod ffi;
 pub mod ptx_compat;
+#[cfg(feature = "rust-kernels")]
+pub mod rk;
 pub mod wrappers;
 
 pub use wrappers::*;

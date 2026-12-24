@@ -3,6 +3,10 @@ name = "barbatos-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Rust GPU kernels, selected at run time with BARBATOS_RUST_KERNELS=1.
+rust-kernels = ["barbatos-cuda-sys/rust-kernels"]
+
 [dependencies]
 anyhow.workspace = true
 barbatos-cuda-sys = { path = "../barbatos-cuda-sys" }

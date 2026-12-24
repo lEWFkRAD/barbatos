@@ -1,0 +1,21 @@
+# Artifact driver: `cargo oxide build` here compiles device/ to a native cubin.
+# It is a separate workspace so the engine's stable toolchain never sees cuda-oxide.
+[package]
+name = "barbatos-rk-artifact"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[package.metadata.cuda-oxide.device-crates]]
+manifest-path = "device/Cargo.toml"
+artifact-dir = "artifacts"
+artifact-name = "barbatos_rk_device"
+artifact-kind = "cubin"
+source-identity = true
+bin = "barbatos-rk-device"
+
+[workspace]
+resolver = "2"
+
+[dependencies]

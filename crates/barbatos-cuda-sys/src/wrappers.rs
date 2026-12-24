@@ -238,6 +238,15 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
         name: [0; 128],
     };
     check(unsafe { ffi::barbatos_cuda_init(device_id, &mut raw) })?;
+    // Load the Rust kernels before any graph capture, and fail at startup if the cubin is bad.
+    #[cfg(feature = "rust-kernels")]
+    if crate::rk::switch::enabled() {
+        let n = crate::rk::preload().map_err(|(name, code)| CudaError::Runtime {
+            code,
+            message: format!("loading Rust kernel {name}"),
+        })?;
+        eprintln!("[rust-kernels] {n} Rust GPU kernels active");
+    }
     let name_bytes: [u8; 128] = raw.name.map(|c| c as u8);
     let name = match CStr::from_bytes_until_nul(&name_bytes) {
         Ok(cstr) => cstr.to_string_lossy().into_owned(),

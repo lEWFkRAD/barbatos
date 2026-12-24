@@ -8,6 +8,25 @@ links = "barbatos_cuda"
 default = ["inkling2"]
 inkling2 = []
 cpu-stub = []
+# Embed and expose the Rust GPU kernels from ../../rust-kernels (build them first).
+rust-kernels = []
 
 [dependencies]
 thiserror.workspace = true
+
+# These compare the Rust kernels with the C++ ones, so they need both.
+[[example]]
+name = "rk_glimmer_bench"
+required-features = ["rust-kernels"]
+
+[[example]]
+name = "rk_glimmer_cublaslt_bench"
+required-features = ["rust-kernels"]
+
+[[example]]
+name = "rk_glimmer_dflash2_bench"
+required-features = ["rust-kernels"]
+
+[[example]]
+name = "rk_glimmer_fa2_bench"
+required-features = ["rust-kernels"]

@@ -1,0 +1,21 @@
+# Barbatos GPU kernels in Rust (cuda-oxide SIMT). Built only through `cargo oxide`;
+# see ../README.md. This is deliberately its own workspace: it needs the pinned
+# cuda-oxide toolchain, while the engine workspace builds on stable.
+[package]
+name = "barbatos-rk-device"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "barbatos-rk-device"
+path = "src/main.rs"
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
