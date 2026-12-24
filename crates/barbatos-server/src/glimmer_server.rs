@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -891,6 +891,12 @@ pub struct GlimmerTelemetrySnapshot {
     pub active_overlay_tag: String,
     pub loaded_overlays: Vec<DenseOverlayInfo>,
     pub uptime_secs: u64,
+    /// Generated tokens per second over the last ten seconds or more. 0 while idle.
+    pub tok_s: f64,
+    /// Average tokens per second in each of the last 60 minutes, oldest first.
+    pub tok_s_history: Vec<f64>,
+    /// Median time to the first text over the last five minutes.
+    pub ttft_ms: Option<f64>,
 }
 
 impl GlimmerTelemetrySnapshot {
@@ -2959,30 +2965,33 @@ fn health_payload(
     worker_connected: bool,
     jepa_probe_loaded: bool,
 ) -> Value {
-    health_ok_json(
-        t.ok,
-        "muse_glimmer",
-        &t.model,
-        json!({
-            "build_git_sha": t.build_git_sha,
-            "ablation_rank": t.ablation_rank,
-            "ablation_recipe": t.ablation_recipe,
-            "ablation_enabled": t.ablation_enabled,
-            "max_slots": t.max_slots,
-            "max_ctx": t.max_ctx,
-            "active_turns": t.sessions.active_turns,
-            "decoding_turns": t.sessions.decoding_turns,
-            "prefilling_turns": t.sessions.prefilling_turns,
-            "waiting_turns": t.sessions.waiting_turns,
-            "kv_format": t.kv_format,
-            "dflash2_loaded": t.dflash2_loaded,
-            "graphs_enabled": t.graphs_enabled,
-            "tir_mode": t.tir_mode,
-            "tir_worker_connected": worker_connected,
-            "jepa_probe_loaded": jepa_probe_loaded,
-            "vision_enabled": t.vision_enabled,
-        }),
-    )
+    let tok_s_history: Vec<f64> = t.tok_s_history.iter().map(|v| round4(*v)).collect();
+    let mut extra = json!({
+        "build_git_sha": t.build_git_sha,
+        "ablation_rank": t.ablation_rank,
+        "ablation_recipe": t.ablation_recipe,
+        "ablation_enabled": t.ablation_enabled,
+        "max_slots": t.max_slots,
+        "max_ctx": t.max_ctx,
+        "active_turns": t.sessions.active_turns,
+        "decoding_turns": t.sessions.decoding_turns,
+        "prefilling_turns": t.sessions.prefilling_turns,
+        "waiting_turns": t.sessions.waiting_turns,
+        "kv_format": t.kv_format,
+        "dflash2_loaded": t.dflash2_loaded,
+        "graphs_enabled": t.graphs_enabled,
+        "tir_mode": t.tir_mode,
+        "tir_worker_connected": worker_connected,
+        "jepa_probe_loaded": jepa_probe_loaded,
+        "vision_enabled": t.vision_enabled,
+        "tok_s": round4(t.tok_s),
+        "tok_s_history": tok_s_history,
+    });
+    // Left out until a turn has produced text.
+    if let Some(ms) = t.ttft_ms {
+        extra["ttft_ms"] = json!(round4(ms));
+    }
+    health_ok_json(t.ok, "muse_glimmer", &t.model, extra)
 }
 
 async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
@@ -4320,6 +4329,15 @@ async fn handle_chat_completions(
 //
 // DFlash-2 drafter telemetry (`dflash2_*`) stays zero until the Lane-6 sidecar is bound.
 
+/// What `sample_rates` needs to remember between two calls.
+#[derive(Default)]
+struct RateState {
+    last_sample: Option<(Instant, u64)>,
+    last_tok_s: f64,
+    minute_start: Option<(Instant, u64)>,
+    history: VecDeque<f64>,
+}
+
 #[derive(Default)]
 struct GlimmerLiveCounters {
     active_turns: AtomicUsize,
@@ -4347,6 +4365,70 @@ struct GlimmerLiveCounters {
     shutdown: AtomicBool,
     fatal_cuda_code: AtomicI32,
     fatal_notify: Notify,
+    /// When each recent turn sent its first text, and how many ms after it was submitted.
+    ttft_samples: Mutex<VecDeque<(Instant, f64)>>,
+    rate: Mutex<RateState>,
+}
+
+/// How long a time to first text counts towards the median.
+const TTFT_WINDOW: Duration = Duration::from_secs(300);
+
+impl GlimmerLiveCounters {
+    fn record_ttft(&self, submitted_at: Instant) {
+        let now = Instant::now();
+        let ms = now.duration_since(submitted_at).as_secs_f64() * 1000.0;
+        let mut samples = self.ttft_samples.lock().unwrap();
+        samples.push_back((now, ms));
+        while samples.len() > 1024 {
+            samples.pop_front();
+        }
+    }
+
+    /// Speeds for `/health`: tokens per second now, the average of each past minute, and the
+    /// median time to the first text. Works from the time between calls, so it needs a client
+    /// that asks regularly.
+    fn sample_rates(&self, generated_total: u64, active: usize) -> (f64, Vec<f64>, Option<f64>) {
+        let now = Instant::now();
+        let ttft_ms = {
+            let mut samples = self.ttft_samples.lock().unwrap();
+            while samples
+                .front()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > TTFT_WINDOW)
+            {
+                samples.pop_front();
+            }
+            let mut ms: Vec<f64> = samples.iter().map(|(_, ms)| *ms).collect();
+            ms.sort_by(f64::total_cmp);
+            let mid = ms.len() / 2;
+            match ms.len() {
+                0 => None,
+                n if n % 2 == 0 => Some((ms[mid - 1] + ms[mid]) / 2.0),
+                _ => Some(ms[mid]),
+            }
+        };
+
+        // Tokens per second since `from`, once at least `secs` have passed.
+        let rate_since = |from: (Instant, u64), secs: f64| {
+            let elapsed = now.saturating_duration_since(from.0).as_secs_f64();
+            (elapsed >= secs).then(|| generated_total.saturating_sub(from.1) as f64 / elapsed)
+        };
+        let mut rate = self.rate.lock().unwrap();
+        let minute_start = *rate.minute_start.get_or_insert((now, generated_total));
+        if let Some(average) = rate_since(minute_start, 60.0) {
+            rate.history.push_back(average);
+            while rate.history.len() > 60 {
+                rate.history.pop_front();
+            }
+            rate.minute_start = Some((now, generated_total));
+        }
+        let last_sample = *rate.last_sample.get_or_insert((now, generated_total));
+        if let Some(tok_s) = rate_since(last_sample, 10.0) {
+            rate.last_tok_s = tok_s;
+            rate.last_sample = Some((now, generated_total));
+        }
+        let tok_s = if active == 0 { 0.0 } else { rate.last_tok_s };
+        (tok_s, rate.history.iter().copied().collect(), ttft_ms)
+    }
 }
 
 /// CUDA Runtime error codes that indicate a sticky / corrupted GPU context or lost device.
@@ -4428,6 +4510,7 @@ struct LiveTurnJob {
     req: GlimmerEngineRequest,
     extra_tokens: Option<Vec<i32>>,
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
+    submitted_at: Instant,
 }
 
 struct LiveProbeJob {
@@ -4512,16 +4595,25 @@ struct ActiveLiveTurn {
     cached_tokens: usize,
     generated: Vec<i32>,
     decoder: Utf8StreamDecoder,
+    submitted_at: Instant,
     first_token_at: Option<Instant>,
     end_turn: Arc<AtomicBool>,
 }
 
 impl ActiveLiveTurn {
+    /// Note that text goes out now. Only the first call counts.
+    fn mark_first_token(&mut self, counters: &GlimmerLiveCounters) {
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(Instant::now());
+            counters.record_ttft(self.submitted_at);
+        }
+    }
+
     /// Send the end of the turn to the client.
     fn finish(mut self, slot: usize, finish_reason: String, counters: &GlimmerLiveCounters) {
         let tail = self.decoder.finish();
         if !tail.is_empty() {
-            self.first_token_at.get_or_insert_with(Instant::now);
+            self.mark_first_token(counters);
             let _ = self.tx.send(GlimmerEngineEvent::Token(tail));
         }
         let elapsed = self
@@ -4829,6 +4921,7 @@ impl LiveGlimmerEngine {
                 req,
                 extra_tokens,
                 tx,
+                submitted_at: Instant::now(),
             }))
             .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
         Ok(rx)
@@ -4881,6 +4974,7 @@ fn admit_live_job<E: TurnExecutor>(
         mut req,
         extra_tokens,
         tx,
+        submitted_at,
     } = job;
     // Continuation: `req.prompt_tokens` already carries every accumulated prompt + generated
     // token up through the just-finished hop, so appending the extra tokens stays exact across
@@ -4915,6 +5009,7 @@ fn admit_live_job<E: TurnExecutor>(
                     cached_tokens: cached,
                     generated: Vec::new(),
                     decoder: Utf8StreamDecoder::default(),
+                    submitted_at,
                     first_token_at: None,
                     end_turn,
                 },
@@ -5073,7 +5168,7 @@ fn run_live_glimmer_worker<E: TurnExecutor>(
             // keeping at most 1..=3 incomplete trailing UTF-8 bytes for the next token.
             let delta = turn.decoder.push(tokenizer.token_bytes(o.token as u32));
             if !delta.is_empty() {
-                turn.first_token_at.get_or_insert_with(Instant::now);
+                turn.mark_first_token(&counters);
                 let _ = turn.tx.send(GlimmerEngineEvent::Token(delta));
             }
             if o.finished {
@@ -5119,6 +5214,7 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
         let last_tps = f64::from_bits(self.counters.last_decode_tps_bits.load(Ordering::Relaxed));
         let completed = self.counters.completed_turns.load(Ordering::Relaxed);
+        let (tok_s, tok_s_history, ttft_ms) = self.counters.sample_rates(generated_total, active);
         let snap = GlimmerTelemetrySnapshot {
             ok: !self.counters.shutdown.load(Ordering::Relaxed),
             model: self.model_id.clone(),
@@ -5198,6 +5294,9 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             },
             loaded_overlays: self.overlay_registry.list_overlays(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            tok_s,
+            tok_s_history,
+            ttft_ms,
         };
         snap.finalize()
     }
@@ -5542,6 +5641,9 @@ mod tests {
                     .to_string(),
                 loaded_overlays: self.overlay_registry.list_overlays(),
                 uptime_secs: 7,
+                tok_s: 0.0,
+                tok_s_history: Vec::new(),
+                ttft_ms: None,
             };
             snap.finalize()
         }
@@ -6478,6 +6580,10 @@ mod tests {
         assert_eq!(h["ablation_rank"], 1);
         assert_eq!(h["ablation_recipe"], "openuncensored_rmean28_s1.0");
         assert!(h["build_git_sha"].is_string());
+        // Speeds for the widget. No time to first text before the first turn.
+        assert_eq!(h["tok_s"], 0.0);
+        assert_eq!(h["tok_s_history"], json!([]));
+        assert!(h.get("ttft_ms").is_none());
 
         // /v1/models
         let raw = http_get_raw(addr, "/v1/models").await;
