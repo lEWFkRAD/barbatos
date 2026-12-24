@@ -1025,6 +1025,115 @@ pub struct GlimmerTirRuntime {
     pub max_hops: usize,
     /// Vision sidecar used for `view_image` results. `None` keeps in-loop vision off.
     pub vision_url: Option<String>,
+    /// Roots for read-only interception. Empty means the engine host default
+    /// (`BARBATOS_TIR_ALLOWED_ROOTS` or `$HOME`); a remote worker sets its own root.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// Header that selects a named remote tool worker for one request.
+const TIR_WORKER_HEADER: &str = "x-barbatos-tir-worker";
+/// A remote worker sits behind a forwarded socket, so its ping gets longer than the local one.
+const REMOTE_WORKER_PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One `--tir-remote-worker` entry: `NAME=SOCKET,root=DIR,token-file=FILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTirWorkerSpec {
+    pub name: String,
+    pub socket: PathBuf,
+    pub root: PathBuf,
+    pub token_file: PathBuf,
+}
+
+impl RemoteTirWorkerSpec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut parts = raw.split(',').map(str::trim);
+        let (name, socket) = parts
+            .next()
+            .and_then(|head| head.split_once('='))
+            .ok_or_else(|| anyhow!("--tir-remote-worker must start with NAME=SOCKET"))?;
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            anyhow::bail!("remote worker name must be 1-32 characters of a-z, 0-9, - or _");
+        }
+        let (mut root, mut token_file) = (None, None);
+        for part in parts {
+            match part.split_once('=') {
+                Some(("root", v)) if root.is_none() => root = Some(PathBuf::from(v.trim())),
+                Some(("token-file", v)) if token_file.is_none() => {
+                    token_file = Some(PathBuf::from(v.trim()))
+                }
+                _ => anyhow::bail!("remote worker '{name}': unknown or repeated field '{part}'"),
+            }
+        }
+        let socket = PathBuf::from(socket.trim());
+        let root = root.ok_or_else(|| anyhow!("remote worker '{name}' needs root=DIR"))?;
+        let token_file =
+            token_file.ok_or_else(|| anyhow!("remote worker '{name}' needs token-file=FILE"))?;
+        if !socket.is_absolute() {
+            anyhow::bail!("remote worker '{name}': socket must be an absolute path");
+        }
+        // The root names a directory on the other machine, so it is only ever compared as text.
+        let plain = root.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        });
+        if !root.is_absolute() || !plain || root.components().count() < 2 {
+            anyhow::bail!(
+                "remote worker '{name}': root must be an absolute directory below / without . or .."
+            );
+        }
+        Ok(Self {
+            name,
+            socket,
+            root,
+            token_file,
+        })
+    }
+}
+
+/// A tool worker on another machine, reached through a forwarded Unix socket. It has its own
+/// token: that token authorizes this worker and nothing else on the engine.
+pub struct RemoteTirWorker {
+    name: String,
+    root: PathBuf,
+    gate: TirSecurityGate,
+    client: Arc<TirWorkerClient>,
+    check: WorkerCheck,
+}
+
+impl RemoteTirWorker {
+    pub fn from_spec(spec: &RemoteTirWorkerSpec, host_gate: &TirSecurityGate) -> Result<Self> {
+        let gate = TirSecurityGate::from_token_file(&spec.token_file)?;
+        if host_gate.same_token_as(&gate) {
+            anyhow::bail!(
+                "remote worker '{}' must not reuse the host kernel token",
+                spec.name
+            );
+        }
+        Ok(Self::new(&spec.name, &spec.socket, &spec.root, gate))
+    }
+
+    fn new(name: &str, socket: &Path, root: &Path, gate: TirSecurityGate) -> Self {
+        let config = TirWorkerConfig::new(socket.to_path_buf());
+        Self {
+            name: name.to_string(),
+            root: root.to_path_buf(),
+            gate,
+            client: Arc::new(TirWorkerClient::new(config.clone())),
+            check: WorkerCheck {
+                client: Some(TirWorkerClient::new(config)),
+                timeout: REMOTE_WORKER_PING_TIMEOUT,
+                last: Default::default(),
+            },
+        }
+    }
 }
 
 impl GlimmerTirRuntime {
@@ -1040,6 +1149,7 @@ impl GlimmerTirRuntime {
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
             vision_url: None,
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -1067,6 +1177,7 @@ impl GlimmerTirRuntime {
                 .ok()
                 .filter(|raw| parse_env_bool(raw, false))
                 .and_then(|_| vision_url_from_env()),
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -1108,6 +1219,7 @@ fn build_tir_session_config(tir: &GlimmerTirRuntime, req: &GlimmerChatRequest) -
         mode: tir.mode,
         tier1_authorized: tir.tier1_authorized,
         cwd: tir.cwd.clone(),
+        allowed_roots: tir.allowed_roots.clone(),
         client_tool_names,
         kv_rollback_enabled: false,
         kv_fold_enabled: false,
@@ -2746,9 +2858,69 @@ fn extract_glimmer_auth_pairs(
 
 struct GlimmerRequestAuth {
     tier1_authorized: bool,
+    /// Kernel control (overlays, decision gate). A remote worker's token never grants it.
+    control_authorized: bool,
     tir_mode: TirMode,
     cwd: Option<String>,
     scope: String,
+    remote_worker: Option<Arc<RemoteTirWorker>>,
+}
+
+impl GlimmerRequestAuth {
+    fn guest() -> Self {
+        Self {
+            tier1_authorized: false,
+            control_authorized: false,
+            tir_mode: TirMode::Off,
+            cwd: None,
+            scope: "guest".to_string(),
+            remote_worker: None,
+        }
+    }
+}
+
+/// A request that names a remote worker is judged by that worker's token alone. Anything
+/// short of a full pass leaves TIR off for the request, so its tool calls go to the outer
+/// harness: a call meant for the other machine must never run on the engine host's worker.
+fn resolve_remote_worker_auth(
+    state: &GlimmerRouterState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> GlimmerRequestAuth {
+    let mut names = headers.get_all(TIR_WORKER_HEADER).iter();
+    let name = match (names.next().map(|v| v.to_str()), names.next()) {
+        (Some(Ok(n)), None) => n.trim().to_ascii_lowercase(),
+        _ => {
+            tracing::warn!(peer = ?peer, "refusing repeated or unreadable x-barbatos-tir-worker");
+            return GlimmerRequestAuth::guest();
+        }
+    };
+    let Some(worker) = state.remote_workers.iter().find(|w| w.name == name) else {
+        tracing::warn!(peer = ?peer, "refusing unknown x-barbatos-tir-worker name");
+        return GlimmerRequestAuth::guest();
+    };
+    let Ok(pairs) = extract_glimmer_auth_pairs(headers) else {
+        return GlimmerRequestAuth::guest();
+    };
+    match worker.gate.authorize(peer.map(|p| p.ip()), pairs) {
+        AuthDecision::Authorized {
+            requested_mode,
+            cwd,
+            scope,
+            ..
+        } => GlimmerRequestAuth {
+            tier1_authorized: true,
+            control_authorized: false,
+            tir_mode: requested_mode.unwrap_or(state.tir.mode),
+            cwd,
+            scope,
+            remote_worker: Some(Arc::clone(worker)),
+        },
+        AuthDecision::Denied { reason } => {
+            tracing::warn!(peer = ?peer, worker = %worker.name, reason = reason.as_str(), "remote worker request denied");
+            GlimmerRequestAuth::guest()
+        }
+    }
 }
 
 fn resolve_glimmer_request_auth(
@@ -2756,6 +2928,9 @@ fn resolve_glimmer_request_auth(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
 ) -> GlimmerRequestAuth {
+    if headers.contains_key(TIR_WORKER_HEADER) {
+        return resolve_remote_worker_auth(state, peer, headers);
+    }
     let header_mode = headers
         .get("x-basalt-tir")
         .and_then(|v| v.to_str().ok())
@@ -2803,9 +2978,11 @@ fn resolve_glimmer_request_auth(
     }
     GlimmerRequestAuth {
         tier1_authorized,
+        control_authorized: tier1_authorized,
         tir_mode,
         cwd,
         scope,
+        remote_worker: None,
     }
 }
 
@@ -2873,6 +3050,7 @@ const WORKER_PING_EVERY: Duration = Duration::from_secs(10);
 struct WorkerCheck {
     /// Not the client that runs tools: long calls can use up all of its connections.
     client: Option<TirWorkerClient>,
+    timeout: Duration,
     last: tokio::sync::Mutex<Option<(Instant, bool)>>,
 }
 
@@ -2881,6 +3059,7 @@ impl WorkerCheck {
         let config = tir.worker_client.as_ref().map(|c| c.config().clone());
         Self {
             client: config.map(TirWorkerClient::new),
+            timeout: WORKER_PING_TIMEOUT,
             last: Default::default(),
         }
     }
@@ -2893,7 +3072,7 @@ impl WorkerCheck {
         if let Some((_, up)) = last.filter(|(at, _)| at.elapsed() < WORKER_PING_EVERY) {
             return up;
         }
-        let ping = tokio::time::timeout(WORKER_PING_TIMEOUT, client.ping()).await;
+        let ping = tokio::time::timeout(self.timeout, client.ping()).await;
         let up = matches!(ping, Ok(Ok(_)));
         if !up && last.is_none_or(|(_, was_up)| was_up) {
             tracing::warn!("the TIR tool worker does not answer");
@@ -2909,6 +3088,7 @@ struct GlimmerRouterState {
     security_gate: Arc<TirSecurityGate>,
     worker_check: Arc<WorkerCheck>,
     tir: GlimmerTirRuntime,
+    remote_workers: Arc<Vec<Arc<RemoteTirWorker>>>,
 }
 
 /// Router with TIR interception disabled (GPU-free tests / plain OpenAI proxy).
@@ -2926,11 +3106,22 @@ pub fn build_glimmer_router_with_gate(
     security_gate: Arc<TirSecurityGate>,
     tir: GlimmerTirRuntime,
 ) -> Router {
+    build_glimmer_router_with_workers(engine, security_gate, tir, Vec::new())
+}
+
+/// Router that also knows the named remote tool workers a request may select.
+pub fn build_glimmer_router_with_workers(
+    engine: Arc<dyn GlimmerSessionEngine>,
+    security_gate: Arc<TirSecurityGate>,
+    tir: GlimmerTirRuntime,
+    remote_workers: Vec<Arc<RemoteTirWorker>>,
+) -> Router {
     let state = GlimmerRouterState {
         engine,
         security_gate,
         worker_check: Arc::new(WorkerCheck::new(&tir)),
         tir,
+        remote_workers: Arc::new(remote_workers),
     };
     let mut router = Router::new()
         .route("/health", get(handle_health))
@@ -3597,6 +3788,22 @@ async fn handle_chat_completions(
     request_tir.enabled = auth.tir_mode != TirMode::Off;
     request_tir.tier1_authorized = auth.tier1_authorized;
     request_tir.cwd = auth.cwd.clone();
+    if let Some(worker) = auth.remote_worker.as_ref() {
+        if request_tir.enabled && worker.check.connected().await {
+            // Tool calls for this request run on the other machine, inside its root.
+            request_tir.worker_client = Some(Arc::clone(&worker.client));
+            request_tir.allowed_roots = vec![worker.root.clone()];
+            if request_tir.cwd.is_none() {
+                request_tir.cwd = Some(worker.root.to_string_lossy().into_owned());
+            }
+        } else {
+            // Unreachable worker: no in-loop tools at all, so every call goes to the client.
+            request_tir.mode = TirMode::Off;
+            request_tir.enabled = false;
+            request_tir.tier1_authorized = false;
+            request_tir.worker_client = None;
+        }
+    }
     let _ = &auth.scope;
 
     // ---- Dense LoRA overlay routing (X-Barbatos-Overlay: <tag>) ----------------------
@@ -3607,7 +3814,7 @@ async fn handle_chat_completions(
         .filter(|s| !s.is_empty());
     if overlay_tag.is_some()
         && state.security_gate.is_configured()
-        && !auth.tier1_authorized
+        && !auth.control_authorized
         && std::env::var("BARBATOS_ALLOW_PUBLIC_OVERLAY").as_deref() != Ok("1")
     {
         tracing::warn!(peer = ?peer_addr, "denying unauthenticated x-barbatos-overlay");
@@ -3638,7 +3845,7 @@ async fn handle_chat_completions(
     if let Some(mode) = decision_gate_mode(&headers) {
         let allow_public_gate =
             std::env::var("BARBATOS_ALLOW_PUBLIC_DECISION_GATE").as_deref() == Ok("1");
-        if state.security_gate.is_configured() && !auth.tier1_authorized && !allow_public_gate {
+        if state.security_gate.is_configured() && !auth.control_authorized && !allow_public_gate {
             tracing::warn!(
                 peer = ?peer_addr,
                 mode = %mode,
@@ -5390,7 +5597,21 @@ pub async fn serve_glimmer_standalone(
     bind: &str,
     security_gate: Arc<TirSecurityGate>,
     worker_socket: Option<PathBuf>,
+    remote_worker_specs: Vec<RemoteTirWorkerSpec>,
 ) -> Result<()> {
+    let mut remote_workers: Vec<Arc<RemoteTirWorker>> = Vec::new();
+    for spec in &remote_worker_specs {
+        if remote_workers.iter().any(|w| w.name == spec.name) {
+            anyhow::bail!("remote worker '{}' is configured twice", spec.name);
+        }
+        remote_workers.push(Arc::new(RemoteTirWorker::from_spec(spec, &security_gate)?));
+        println!(
+            "Remote TIR worker '{}' at {} (root {})",
+            spec.name,
+            spec.socket.display(),
+            spec.root.display()
+        );
+    }
     let engine = Arc::new(LiveGlimmerEngine::load(model_path, &cfg)?);
     let t = engine.telemetry();
     println!(
@@ -5423,7 +5644,7 @@ pub async fn serve_glimmer_standalone(
     );
     let shutdown_counters = Arc::clone(&engine.counters);
     let exit_counters = Arc::clone(&engine.counters);
-    let app = build_glimmer_router_with_gate(engine, security_gate, tir);
+    let app = build_glimmer_router_with_workers(engine, security_gate, tir, remote_workers);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding Muse Glimmer server on {bind}"))?;
@@ -6722,6 +6943,7 @@ mod tests {
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
             vision_url: None,
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -7103,6 +7325,339 @@ mod tests {
             Some(&tir_ic),
         ));
         assert_eq!(ic_names, vec!["read_file".to_string(), "python_calc".to_string()]);
+    }
+
+    // ---- remote tool workers (`--tir-remote-worker`, `X-Barbatos-Tir-Worker`) ----
+
+    const HOST_TOKEN: &str = "host-kernel-token-for-tests";
+    const LAPTOP_TOKEN: &str = "laptop-worker-token-for-tests";
+    const LAPTOP_ROOT: &str = "/home/remote-user-that-does-not-exist-here";
+
+    /// Mock tool worker: answers every RPC with `output` and records the lines it received.
+    fn mock_text_worker(tag: &str, output: &str) -> (PathBuf, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = std::env::temp_dir().join(format!("grw-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen_w, output) = (Arc::clone(&seen), output.to_string());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen_w, output) = (Arc::clone(&seen_w), output.clone());
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(stream);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let is_ping = line.contains("\"ping\"");
+                        seen_w.lock().unwrap().push(line.clone());
+                        line.clear();
+                        let out = if is_ping { "pong" } else { output.as_str() };
+                        let resp = json!({ "ok": true, "output": out, "ms": 1.0 });
+                        let _ = r.get_mut().write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (sock, seen)
+    }
+
+    fn tool_rpcs(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| !l.contains("\"ping\""))
+            .cloned()
+            .collect()
+    }
+
+    struct RemoteWorkerRig {
+        addr: SocketAddr,
+        srv: tokio::task::JoinHandle<()>,
+        host_seen: Arc<std::sync::Mutex<Vec<String>>>,
+        laptop_seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Engine with a host worker and one remote worker named `laptop`. The model first asks
+    /// to read `path`, then (if the read ran in-loop) answers.
+    fn remote_worker_rig(tag: &str, path: &str, laptop_up: bool) -> Option<RemoteWorkerRig> {
+        let tok = test_tokenizer()?;
+        let first = atem_tool_turn(
+            "read_file",
+            &format!("<atem:parameter name=\"path\">{path}</atem:parameter>\n"),
+        );
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![first, atem_final_turn("done")],
+            tok,
+        ));
+        let (host_sock, host_seen) = mock_text_worker(&format!("{tag}-host"), "HOST FILE BODY");
+        let (laptop_sock, laptop_seen) =
+            mock_text_worker(&format!("{tag}-laptop"), "LAPTOP FILE BODY");
+        let laptop_sock = if laptop_up {
+            laptop_sock
+        } else {
+            std::env::temp_dir().join(format!("grw-{tag}-absent-{}.sock", std::process::id()))
+        };
+        let mut tir = tir_runtime(TirMode::Both, true);
+        tir.worker_client = Some(Arc::new(TirWorkerClient::new(TirWorkerConfig::new(
+            host_sock,
+        ))));
+        let laptop = RemoteTirWorker::new(
+            "laptop",
+            &laptop_sock,
+            Path::new(LAPTOP_ROOT),
+            TirSecurityGate::from_token(LAPTOP_TOKEN),
+        );
+        let app = build_glimmer_router_with_workers(
+            engine as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::from_token(HOST_TOKEN)),
+            tir,
+            vec![Arc::new(laptop)],
+        );
+        let (addr, srv) = spawn_server(app);
+        Some(RemoteWorkerRig {
+            addr,
+            srv,
+            host_seen,
+            laptop_seen,
+        })
+    }
+
+    async fn remote_worker_chat(rig: &RemoteWorkerRig, headers: &[(&str, &str)]) -> Value {
+        let body = json!({
+            "messages": [{ "role": "user", "content": "read it" }],
+            "tools": [{ "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } }]
+        })
+        .to_string();
+        let raw =
+            http_post_raw_with_headers(rig.addr, "/v1/chat/completions", &body, headers).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        serde_json::from_str(&payload).unwrap()
+    }
+
+    fn assert_went_to_outer(v: &Value, rig: &RemoteWorkerRig) {
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 0);
+        assert!(
+            tool_rpcs(&rig.host_seen).is_empty(),
+            "host worker must not run the call"
+        );
+        assert!(
+            tool_rpcs(&rig.laptop_seen).is_empty(),
+            "remote worker must not run the call"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_worker_runs_the_read_on_the_named_worker_only() {
+        let path = format!("{LAPTOP_ROOT}/notes/a.txt");
+        let Some(rig) = remote_worker_rig("ok", &path, true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+                ("X-Basalt-Cwd", LAPTOP_ROOT),
+            ],
+        )
+        .await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "done");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 1);
+        let laptop = tool_rpcs(&rig.laptop_seen);
+        assert_eq!(laptop.len(), 1, "{laptop:?}");
+        assert!(laptop[0].contains(&path), "{laptop:?}");
+        assert!(
+            tool_rpcs(&rig.host_seen).is_empty(),
+            "host worker must stay untouched"
+        );
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_defaults_cwd_to_its_root() {
+        let Some(rig) = remote_worker_rig("cwd", "notes/a.txt", true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 1, "{v}");
+        let laptop = tool_rpcs(&rig.laptop_seen);
+        assert!(laptop[0].contains(LAPTOP_ROOT), "{laptop:?}");
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn host_token_cannot_use_a_remote_worker() {
+        let path = format!("{LAPTOP_ROOT}/a.txt");
+        let Some(rig) = remote_worker_rig("hosttok", &path, true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", HOST_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_went_to_outer(&v, &rig);
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_token_cannot_use_the_host_worker_or_control_headers() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let Some(rig) = remote_worker_rig("laptoptok", &format!("{home}/a.txt"), true) else {
+            return;
+        };
+        // No worker header: the request is judged by the host gate, which rejects this token.
+        let v = remote_worker_chat(&rig, &[("X-Basalt-Kernel-Token", LAPTOP_TOKEN)]).await;
+        assert_went_to_outer(&v, &rig);
+        // With the worker header the token is valid, but it does not grant kernel control.
+        let body = json!({ "messages": [{ "role": "user", "content": "hi" }] }).to_string();
+        let raw = http_post_raw_with_headers(
+            rig.addr,
+            "/v1/chat/completions",
+            &body,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+                ("X-Barbatos-Overlay", "some-overlay"),
+            ],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 403, "{payload}");
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_remote_worker_name_never_falls_back_to_the_host_worker() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        for (i, token) in [HOST_TOKEN, LAPTOP_TOKEN].iter().enumerate() {
+            let tag = format!("unknown{i}");
+            let Some(rig) = remote_worker_rig(&tag, &format!("{home}/a.txt"), true) else {
+                return;
+            };
+            let v = remote_worker_chat(
+                &rig,
+                &[
+                    ("X-Basalt-Kernel-Token", token),
+                    ("X-Barbatos-Tir-Worker", "desktop"),
+                ],
+            )
+            .await;
+            assert_went_to_outer(&v, &rig);
+            rig.srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_remote_worker_turns_tir_off_for_the_request() {
+        let path = format!("{LAPTOP_ROOT}/a.txt");
+        let Some(rig) = remote_worker_rig("down", &path, false) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_went_to_outer(&v, &rig);
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_read_outside_its_root_goes_to_outer() {
+        // The engine host's own home is outside the remote root, so it must not be intercepted.
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        for (i, path) in [
+            format!("{home}/a.txt"),
+            format!("{LAPTOP_ROOT}/../other/a.txt"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let Some(rig) = remote_worker_rig(&format!("outside{i}"), path, true) else {
+                return;
+            };
+            let v = remote_worker_chat(
+                &rig,
+                &[
+                    ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                    ("X-Barbatos-Tir-Worker", "laptop"),
+                ],
+            )
+            .await;
+            assert_went_to_outer(&v, &rig);
+            rig.srv.abort();
+        }
+    }
+
+    #[test]
+    fn remote_worker_spec_parses_and_rejects_bad_input() {
+        let spec = RemoteTirWorkerSpec::parse(
+            "Laptop=/run/user/1000/barbatos/remote/laptop.sock, root=/home/u, token-file=/etc/t",
+        )
+        .unwrap();
+        assert_eq!(spec.name, "laptop");
+        assert_eq!(
+            spec.socket,
+            PathBuf::from("/run/user/1000/barbatos/remote/laptop.sock")
+        );
+        assert_eq!(spec.root, PathBuf::from("/home/u"));
+        assert_eq!(spec.token_file, PathBuf::from("/etc/t"));
+        for bad in [
+            "laptop",
+            "=/s.sock,root=/home/u,token-file=/t",
+            "lap top=/s.sock,root=/home/u,token-file=/t",
+            "laptop=s.sock,root=/home/u,token-file=/t",
+            "laptop=/s.sock,token-file=/t",
+            "laptop=/s.sock,root=/home/u",
+            "laptop=/s.sock,root=/,token-file=/t",
+            "laptop=/s.sock,root=home/u,token-file=/t",
+            "laptop=/s.sock,root=/home/u/../v,token-file=/t",
+            "laptop=/s.sock,root=/home/u,token-file=/t,extra=1",
+            "laptop=/s.sock,root=/home/u,root=/home/v,token-file=/t",
+        ] {
+            assert!(
+                RemoteTirWorkerSpec::parse(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_worker_must_not_reuse_the_host_token() {
+        let dir = std::env::temp_dir().join(format!("grw-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("token");
+        std::fs::write(&token_file, format!("{HOST_TOKEN}\n")).unwrap();
+        let spec = RemoteTirWorkerSpec {
+            name: "laptop".to_string(),
+            socket: dir.join("w.sock"),
+            root: PathBuf::from("/home/u"),
+            token_file: token_file.clone(),
+        };
+        let host = TirSecurityGate::from_token(HOST_TOKEN);
+        assert!(RemoteTirWorker::from_spec(&spec, &host).is_err());
+        std::fs::write(&token_file, format!("{LAPTOP_TOKEN}\n")).unwrap();
+        assert!(RemoteTirWorker::from_spec(&spec, &host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
