@@ -123,6 +123,7 @@ impl TurnExecutor for FakeExecutor {
             .prefilling_turns
             .store(st.prefill, Ordering::Relaxed);
         counters.decoding_turns.store(st.decode, Ordering::Relaxed);
+        counters.kv_paged.store(true, Ordering::Relaxed);
     }
 
     fn shutdown(&mut self) {}
@@ -620,6 +621,25 @@ async fn health_reports_the_time_to_the_first_text() {
     // A step takes 5 ms.
     let ms = ttft_ms().await.unwrap();
     assert!((5.0..5_000.0).contains(&ms), "{ms}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_reports_paged_memory_before_the_first_request() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let rig = Rig::new(&tok, 1, 0, babbles(&tok, 1));
+    let start = Instant::now();
+    loop {
+        let raw = http_get_raw(rig.addr, "/health").await;
+        let (_, payload) = strip_http_headers_and_unchunk(&raw);
+        let health: Value = serde_json::from_str(&payload).unwrap();
+        if health["kv_mapped_mib"] == 0 {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "{health}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 #[test]
