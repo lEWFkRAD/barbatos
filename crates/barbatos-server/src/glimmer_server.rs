@@ -4858,6 +4858,7 @@ impl LiveGlimmerEngine {
             ..Default::default()
         });
 
+        let kv_paging = if exec_cfg.paged_kv { " paged" } else { "" };
         let overlay_registry = Arc::new(DenseOverlayRegistry::new());
         let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
@@ -4902,12 +4903,13 @@ impl LiveGlimmerEngine {
         };
 
         println!(
-            "Barbatos Muse-Glimmer ready: {} ({} slots x {} ctx, prefill_chunk={}, kv={}, ablation={}, cuda_graphs={}, dflash2={})",
+            "Barbatos Muse-Glimmer ready: {} ({} slots x {} ctx, prefill_chunk={}, kv={}{}, ablation={}, cuda_graphs={}, dflash2={})",
             model_id,
             max_slots,
             max_ctx,
             prefill_chunk,
             cfg.kv_format_str(),
+            kv_paging,
             if ablation_enabled {
                 format!("on(rank={},{})", geom.ablation_rank, geom.ablation_recipe)
             } else {
@@ -5166,6 +5168,8 @@ fn run_live_glimmer_worker<E: TurnExecutor>(
 ) {
     let mut active: HashMap<usize, ActiveLiveTurn> = HashMap::new();
     let mut waiting: VecDeque<LiveTurnJob> = VecDeque::new();
+    // So that `/health` is right before the first request too.
+    exec.publish(&counters);
 
     while !counters.shutdown.load(Ordering::Acquire) {
         // 1. Collect queued jobs; block while idle so the thread sleeps at zero cost.
