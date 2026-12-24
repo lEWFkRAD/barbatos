@@ -754,6 +754,51 @@ mod tests {
         assert!(b.fail_at(t1));
     }
 
+    /// On the GPU, what the engine does when a capture fails: the capture is dropped unfinished,
+    /// the stream goes on working, capture pauses, and the next capture after the pause works.
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn a_capture_dropped_on_the_gpu_is_followed_by_one_that_works() -> anyhow::Result<()> {
+        use barbatos_cuda_sys::{CudaStream, DeviceBuf, StreamCaptureGuard};
+        use std::time::{Duration, Instant};
+        let stream = CudaStream::new()?;
+        let mut buf = DeviceBuf::alloc(4096)?;
+        let read = |buf: &DeviceBuf| -> anyhow::Result<Vec<u8>> {
+            let mut out = vec![1u8; 4096];
+            buf.copy_to_host_async(&mut out, &stream)?;
+            stream.sync()?;
+            Ok(out)
+        };
+        let sevens = vec![7u8; 4096];
+        let mut backoff = CaptureBackoff::default();
+        let t0 = Instant::now();
+
+        // A capture that fails part way, as when the body returns an error.
+        {
+            let _guard = StreamCaptureGuard::begin(&stream)?;
+            buf.zero_async(&stream)?;
+        }
+        assert!(backoff.fail_at(t0));
+        assert!(backoff.paused_at(t0 + Duration::from_secs(29)));
+
+        // The stream is out of capture: work launched now really runs.
+        buf.copy_from_host_async(&sevens, &stream)?;
+        stream.sync()?;
+        assert_eq!(read(&buf)?, sevens, "the dropped capture ran nothing");
+
+        // After the pause the next capture works, and its graph replays.
+        assert!(!backoff.paused_at(t0 + Duration::from_secs(30)));
+        let guard = StreamCaptureGuard::begin(&stream)?;
+        buf.zero_async(&stream)?;
+        let exec = guard.finish()?;
+        backoff.succeed();
+        assert!(!backoff.paused_at(t0));
+        assert_eq!(read(&buf)?, sevens, "capturing only records the work");
+        exec.launch(&stream)?;
+        assert_eq!(read(&buf)?, vec![0u8; 4096]);
+        Ok(())
+    }
+
     #[test]
     fn capture_failure_disables_once_and_counts_fallbacks() {
         let mut cache: GlimmerGraphCache<u32> = GlimmerGraphCache::new(4);
@@ -763,7 +808,10 @@ mod tests {
         assert!(cache.capture_disabled());
         assert_eq!(cache.fallbacks, 2);
         cache.record_captures(1);
-        assert!(!cache.capture_disabled(), "a capture that works ends the pause");
+        assert!(
+            !cache.capture_disabled(),
+            "a working capture ends the pause"
+        );
         cache.record_replays(5);
         assert_eq!(cache.captures, 1);
         assert_eq!(cache.replays, 5);
