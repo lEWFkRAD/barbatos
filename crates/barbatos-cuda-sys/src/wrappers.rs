@@ -1412,8 +1412,15 @@ impl VmmBuf {
 
     /// Unmap and release physical chunks `start_chunk..num_chunks`, reclaiming physical VRAM.
     pub fn unmap_from_chunk(&mut self, start_chunk: usize) -> usize {
+        self.unmap_chunks(start_chunk, self.mapped.len())
+    }
+
+    /// Unmap and release physical chunks `start_chunk..end_chunk`. Returns the bytes freed.
+    ///
+    /// Caller MUST ensure no in-flight GPU work uses them (`stream.sync()`) before calling.
+    pub fn unmap_chunks(&mut self, start_chunk: usize, end_chunk: usize) -> usize {
         let mut freed = 0usize;
-        for ci in start_chunk..self.mapped.len() {
+        for ci in start_chunk..end_chunk.min(self.mapped.len()) {
             if self.mapped[ci].is_some() {
                 let offset = ci * self.chunk_bytes;
                 let _ = unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) };

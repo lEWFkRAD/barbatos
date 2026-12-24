@@ -56,7 +56,9 @@ use super::forward::{
 };
 pub use super::forward::GlimmerHiddenProbeSummary;
 use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
-use super::kv_pool::{GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu};
+use super::kv_pool::{
+    paged_kv_from_env, GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu,
+};
 use super::scratch::{
     prefill_chunk_from_env, read_pinned_i32, GlimmerSampleParamsGpu, GlimmerScratch,
     GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_PENALTY_CAP,
@@ -503,7 +505,9 @@ pub enum GlimmerSlotState {
 }
 
 mod checkpoint;
+mod paging;
 pub use checkpoint::prompt_checkpoint_counts;
+pub use paging::GLIMMER_KV_MIN_FREE_ENV;
 #[cfg(test)]
 mod reuse_tests;
 
@@ -2107,6 +2111,8 @@ pub struct GlimmerExecutorConfig {
     pub dflash2_path: Option<PathBuf>,
     /// Maximum speculative draft length (`1..=15`, default 8).
     pub dflash2_max_k: usize,
+    /// Map global KV memory as chats grow (`BARBATOS_GLIMMER_PAGED_KV`).
+    pub paged_kv: bool,
 }
 
 impl Default for GlimmerExecutorConfig {
@@ -2125,6 +2131,7 @@ impl Default for GlimmerExecutorConfig {
             max_new_tokens_default: GLIMMER_DEFAULT_MAX_NEW_TOKENS,
             dflash2_path: None,
             dflash2_max_k: dflash2_max_k_from_env(),
+            paged_kv: paged_kv_from_env(),
         }
     }
 }
@@ -2194,6 +2201,8 @@ pub struct GlimmerStepOutput {
     pub sampled_ids: Vec<i32>,
     /// Per-slot outputs for the sampled rows.
     pub outputs: Vec<GlimmerSlotOutput>,
+    /// Slots whose turn ended before this step, because no GPU memory was left for more tokens.
+    pub starved: Vec<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2241,10 @@ pub struct GlimmerExecutor {
     /// Live `BARBRSI3` dense LoRA overlay registry (`overlay_id = 0` is base).
     pub overlay_registry: Arc<DenseOverlayRegistry>,
     checkpoints: checkpoint::Store,
+    /// Bytes that starting another chat must leave free (`BARBATOS_GLIMMER_KV_MIN_FREE_MIB`).
+    kv_min_free: u64,
+    /// Finished chats whose cache was given up to free GPU memory.
+    kv_reclaimed_chats: u64,
 }
 
 impl GlimmerExecutor {
@@ -2284,7 +2297,11 @@ impl GlimmerExecutor {
             GlimmerKvPoolConfig::new(config.max_slots, config.max_ctx, max_rows)
                 .with_format(config.kv_format);
         let layout = GlimmerKvLayout::compute(&geom, &kv_cfg)?;
-        let kv_pool = GlimmerKvPoolGpu::new(layout, &stream)?;
+        let kv_pool = if config.paged_kv {
+            GlimmerKvPoolGpu::new_paged(layout, &stream)?
+        } else {
+            GlimmerKvPoolGpu::new(layout, &stream)?
+        };
         // Verification rows are all sampled, so a DFlash-2 server needs logits
         // for up to 128 sample rows even when it has only 32 sessions.
         let max_sample_rows = if resolved_dflash2_path.is_some() {
@@ -2339,6 +2356,8 @@ impl GlimmerExecutor {
             slot_df2_synced,
             overlay_registry,
             checkpoints: checkpoint::Store::new(),
+            kv_min_free: paging::min_free_from_env(),
+            kv_reclaimed_chats: 0,
         })
     }
 
@@ -2505,24 +2524,42 @@ impl GlimmerExecutor {
         }
         // Validate the prompt/embeddings pairing before touching any slot/KV.
         validate_vision_prompt(prompt, vision.as_ref())?;
+        if prompt.len() > self.config.max_ctx {
+            bail!(
+                "glimmer admit: prompt length {} exceeds max_ctx {}",
+                prompt.len(),
+                self.config.max_ctx
+            );
+        }
         let dflash2_ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots());
-        let df2_state = self
-            .dflash2
-            .as_ref()
-            .map(|d| (d.slot_committed_slice(), d.ring_cap(), d.sliding_window()));
         let _ = has_vision;
-        let decision = plan_prefix_admit_vision_df2_overlay(
-            &self.pool,
-            prompt,
-            vision.as_ref(),
-            self.config.reuse_prefix,
-            dflash2_ring_slots,
-            df2_state,
-            self.weights.geometry.sliding_window,
-            self.kv_pool.swa_cap,
-            GLIMMER_MIN_PREFIX_REUSE,
-            overlay_id,
-        )?;
+        let decision = loop {
+            let df2_state = self
+                .dflash2
+                .as_ref()
+                .map(|d| (d.slot_committed_slice(), d.ring_cap(), d.sliding_window()));
+            let plan = plan_prefix_admit_vision_df2_overlay(
+                &self.pool,
+                prompt,
+                vision.as_ref(),
+                self.config.reuse_prefix,
+                dflash2_ring_slots,
+                df2_state,
+                self.weights.geometry.sliding_window,
+                self.kv_pool.swa_cap,
+                GLIMMER_MIN_PREFIX_REUSE,
+                overlay_id,
+            )?;
+            let donor = plan.donor.map_or(plan.slot, |m| m.slot);
+            if self.reserve_prompt(plan.slot, prompt.len(), donor)? {
+                break plan;
+            }
+            // The last idle chat may be the one to copy from. Then read the prompt again instead.
+            if donor == plan.slot || self.pool.slots[donor].is_active() {
+                bail!("not enough free GPU memory for a prompt of {} tokens", prompt.len());
+            }
+            self.drop_idle_chat(donor)?;
+        };
         let slot = decision.slot;
         let mut start_pos = decision.start_pos;
         let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
@@ -2626,6 +2663,11 @@ impl GlimmerExecutor {
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = df2_synced;
         }
+        // A longer chat may have used this slot before. The turn has started, so a failure here
+        // must not end it.
+        if let Err(e) = self.kv_pool.trim_slot(slot, prompt.len(), &self.stream) {
+            tracing::warn!(slot, error = %e, "could not give back unused KV pages");
+        }
         Ok(slot)
     }
 
@@ -2664,6 +2706,13 @@ impl GlimmerExecutor {
     /// runs the regular continuous-batching step and commits any captured taps
     /// so the drafter ring stays exactly at each slot's `pos`.
     pub fn step(&mut self) -> Result<GlimmerStepOutput> {
+        let starved = self.grow_running_chats()?;
+        let out = self.step_mapped()?;
+        Ok(GlimmerStepOutput { starved, ..out })
+    }
+
+    /// [`step`](Self::step), once every running chat has memory for it.
+    fn step_mapped(&mut self) -> Result<GlimmerStepOutput> {
         if self.dflash2.is_some() {
             let committed_lens: Vec<usize> = (0..self.config.max_slots)
                 .map(|s| {
@@ -2737,6 +2786,7 @@ impl GlimmerExecutor {
         let sample_rows = batch.sample_rows();
         let n_sample = sample_rows.len();
         batch.validate(max_rows, self.config.max_ctx)?;
+        self.check_mapped(batch.rows.iter().map(|r| (r.slot, r.pos)))?;
         self.scratch.validate_batch(rows, n_sample)?;
 
         // DFlash-2 tap policy: only low-batch steps (<= dflash2_max_b active
@@ -3093,6 +3143,7 @@ impl GlimmerExecutor {
             n_sample,
             sampled_ids: sampled,
             outputs,
+            starved: Vec::new(),
         })
     }
 
@@ -3222,6 +3273,8 @@ impl GlimmerExecutor {
         let row_stride = k + 1;
         let n_slots = plan.slots.len();
         let total_rows = plan.rows;
+        let last_rows = plan.slots.iter().zip(&plan.positions);
+        self.check_mapped(last_rows.map(|(&slot, &pos)| (slot, pos + k as i32)))?;
 
         // 1. Draft `k` tokens per slot from the DFlash-2 block forward.
         let proposals = {
@@ -3573,6 +3626,7 @@ impl GlimmerExecutor {
             n_sample: total_rows,
             sampled_ids: verify_argmax,
             outputs,
+            starved: Vec::new(),
         })
     }
 
@@ -3603,14 +3657,22 @@ impl GlimmerExecutor {
             .find(|s| s.state == GlimmerSlotState::Free)
             .map(|s| s.slot_id)
             .ok_or_else(|| anyhow!("glimmer probe: no free slot available"))?;
-        let start_pos = if self.config.reuse_prefix && tokens.len() > GLIMMER_MIN_PREFIX_REUSE + 1 {
-            if let Some(m) = self.pool.find_prefix_match_bounded(
+        let donor = if self.config.reuse_prefix && tokens.len() > GLIMMER_MIN_PREFIX_REUSE + 1 {
+            self.pool.find_prefix_match_bounded(
                 tokens,
                 Some(slot),
                 GLIMMER_MIN_PREFIX_REUSE,
                 self.weights.geometry.sliding_window,
                 self.kv_pool.swa_cap,
-            ) {
+            )
+        } else {
+            None
+        };
+        if !self.reserve_prompt(slot, tokens.len(), donor.map_or(slot, |m| m.slot))? {
+            bail!("glimmer probe: not enough free GPU memory for {} tokens", tokens.len());
+        }
+        let start_pos = if let Some(m) = donor {
+            {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
                 if checkpoint::needs_restore(&self.pool.slots[m.slot], m.matched_len,
@@ -3618,8 +3680,6 @@ impl GlimmerExecutor {
                     self.checkpoints.restore(&self.kv_pool, m.slot, slot, m.matched_len, &self.stream)?;
                 }
                 m.matched_len
-            } else {
-                0
             }
         } else {
             0

@@ -43,13 +43,20 @@
 //! by slot id, so pre-building a `[n_layers][max_slots]` device table lets a
 //! captured CUDA Graph replay with zero pointer updates and zero per-step
 //! uploads.
+//!
+//! ## Paged global KV
+//!
+//! [`GlimmerKvPoolGpu::new_paged`] reserves the same address ranges, but puts memory behind them
+//! only as chats grow ([`GlimmerKvPoolGpu::map_slot`]). The addresses never change, so the pointer
+//! tables, the kernels and captured graphs work the same. Reading or writing an address without
+//! memory is a fatal GPU error, so callers must map before they launch.
 
 #![allow(dead_code)]
 
 use std::ffi::c_void;
 
 use anyhow::{anyhow, bail, Context, Result};
-use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf, VmmBuf};
 
 use super::weights::GlimmerGeometry;
 
@@ -71,6 +78,16 @@ pub const GLIMMER_KV_BF16_ENV: &str = "BARBATOS_GLIMMER_KV_BF16";
 /// The executor clamps each slot's prefill chunk to `swa_cap - sliding_window`
 /// so the ring invariant is unbreakable at any accepted capacity.
 pub const GLIMMER_SWA_CAP_ENV: &str = "BARBATOS_GLIMMER_SWA_CAP";
+
+/// Env switch: map global KV memory as chats grow (`1`) instead of all of it at the start.
+pub const GLIMMER_PAGED_KV_ENV: &str = "BARBATOS_GLIMMER_PAGED_KV";
+
+pub fn paged_kv_from_env() -> bool {
+    std::env::var(GLIMMER_PAGED_KV_ENV).is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
 
 /// Global-layer KV storage format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +412,34 @@ impl GlimmerKvLayout {
         })
     }
 
+    /// The same layout with each slot's range in a global layer rounded up to whole pages, so
+    /// that no page belongs to two slots. This only adds addresses, not memory.
+    pub fn page_aligned(mut self, page_bytes: usize) -> Result<Self> {
+        let page = page_bytes as u64;
+        if page == 0 {
+            bail!("KV layout: page size must be > 0");
+        }
+        let (slots, globals) = (self.max_slots as u64, self.n_global as u64);
+        let slot_layer = mul_u64(
+            self.global_slot_layer_bytes.div_ceil(page),
+            page,
+            "global slot layer pages",
+        )?;
+        let layer = mul_u64(slot_layer, slots, "global layer pages")?;
+        let side = mul_u64(layer, globals, "global side pages")?;
+        let grown = mul_u64(side - self.global_side_bytes, 2, "global K+V pages")?;
+        self.per_slot_bytes = add_u64(
+            self.per_slot_bytes,
+            (slot_layer - self.global_slot_layer_bytes) * globals * 2,
+            "per-slot bytes",
+        )?;
+        self.total_bytes = add_u64(self.total_bytes, grown, "KV total bytes")?;
+        self.global_slot_layer_bytes = slot_layer;
+        self.global_layer_bytes = layer;
+        self.global_side_bytes = side;
+        Ok(self)
+    }
+
     /// Index of `layer` inside the SWA layer block, or `None` for global layers.
     pub fn swa_index(&self, layer: usize) -> Option<usize> {
         if layer >= self.n_layers || !self.swa_pattern[layer] {
@@ -600,6 +645,82 @@ pub fn build_kv_pointer_tables(
     })
 }
 
+/// One side (K or V) of the global KV.
+pub enum GlobalKvBuf {
+    /// All of it in memory from the start.
+    Fixed(DeviceBuf),
+    /// Memory only where [`GlobalPages`] says so.
+    Paged(VmmBuf),
+}
+
+impl GlobalKvBuf {
+    pub fn device_addr(&self) -> u64 {
+        match self {
+            Self::Fixed(b) => b.device_addr(),
+            Self::Paged(b) => b.as_ptr() as u64,
+        }
+    }
+
+    /// Size of the address range.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Fixed(b) => b.bytes(),
+            Self::Paged(b) => b.bytes(),
+        }
+    }
+}
+
+/// How many pages back each slot. A slot's pages always start at its first token, have no gaps,
+/// and are the same in K and V of every global layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalPages {
+    page_bytes: usize,
+    tok_bytes: usize,
+    /// Pages of one slot in one side of one layer, when it is full.
+    max_pages: usize,
+    /// Sides times global layers: how often each page count applies.
+    ranges: usize,
+    mapped: Vec<usize>,
+}
+
+impl GlobalPages {
+    fn new(layout: &GlimmerKvLayout, page_bytes: usize) -> Self {
+        Self {
+            page_bytes,
+            tok_bytes: layout.global_tok_bytes as usize,
+            max_pages: layout.global_slot_layer_bytes as usize / page_bytes,
+            ranges: 2 * layout.n_global,
+            mapped: vec![0; layout.max_slots],
+        }
+    }
+
+    fn pages_for(&self, tokens: usize) -> usize {
+        let bytes = tokens.saturating_mul(self.tok_bytes);
+        bytes.div_ceil(self.page_bytes).min(self.max_pages)
+    }
+
+    /// Memory behind the first `tokens` tokens of a slot.
+    pub fn bytes_for(&self, tokens: usize) -> u64 {
+        (self.pages_for(tokens) * self.ranges * self.page_bytes) as u64
+    }
+
+    /// Whether tokens `0..end` of `slot` have memory.
+    pub fn covers(&self, slot: usize, end: usize) -> bool {
+        let need = end.saturating_mul(self.tok_bytes);
+        self.mapped
+            .get(slot)
+            .is_some_and(|&pages| need <= pages * self.page_bytes)
+    }
+
+    pub fn slot_bytes(&self, slot: usize) -> u64 {
+        (self.mapped[slot] * self.ranges * self.page_bytes) as u64
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        (0..self.mapped.len()).map(|s| self.slot_bytes(s)).sum()
+    }
+}
+
 /// Multi-session hybrid KV pool resident in VRAM.
 pub struct GlimmerKvPoolGpu {
     pub layout: GlimmerKvLayout,
@@ -613,9 +734,11 @@ pub struct GlimmerKvPoolGpu {
     /// `[n_swa][max_slots][swa_cap][n_head_kv][head_dim]` BF16 V rings.
     pub swa_v: DeviceBuf,
     /// `[n_global][max_slots][max_ctx][side bytes]` global K.
-    pub global_k: DeviceBuf,
+    pub global_k: GlobalKvBuf,
     /// `[n_global][max_slots][max_ctx][side bytes]` global V.
-    pub global_v: DeviceBuf,
+    pub global_v: GlobalKvBuf,
+    /// Which part of the global KV has memory. `None` when all of it does.
+    pub pages: Option<GlobalPages>,
     /// `[n_layers][max_slots]` u64 K pointer table.
     pub slot_k_ptrs: DeviceBuf,
     /// `[n_layers][max_slots]` u64 V pointer table.
@@ -653,6 +776,35 @@ fn upload_u64_table(values: &[u64], stream: &CudaStream, what: &str) -> Result<D
 impl GlimmerKvPoolGpu {
     /// Allocate and zero the full KV pool + pointer tables.
     pub fn new(layout: GlimmerKvLayout, stream: &CudaStream) -> Result<Self> {
+        let side = |what| {
+            alloc_zeroed_device(layout.global_side_bytes, stream, what).map(GlobalKvBuf::Fixed)
+        };
+        let (k, v) = (side("glimmer KV global_k")?, side("glimmer KV global_v")?);
+        Self::with_global(layout, k, v, None, stream)
+    }
+
+    /// Like [`new`](Self::new), but the global KV has no memory until [`map_slot`](Self::map_slot).
+    pub fn new_paged(layout: GlimmerKvLayout, stream: &CudaStream) -> Result<Self> {
+        let page = VmmBuf::granularity(barbatos_cuda_sys::active_device_id())
+            .context("glimmer paged KV: page size")?;
+        let layout = layout.page_aligned(page)?;
+        let side = |what: &'static str| {
+            VmmBuf::reserve(layout.global_side_bytes as usize)
+                .with_context(|| format!("reserving addresses for {what}"))
+                .map(GlobalKvBuf::Paged)
+        };
+        let (k, v) = (side("glimmer KV global_k")?, side("glimmer KV global_v")?);
+        let pages = GlobalPages::new(&layout, page);
+        Self::with_global(layout, k, v, Some(pages), stream)
+    }
+
+    fn with_global(
+        layout: GlimmerKvLayout,
+        global_k: GlobalKvBuf,
+        global_v: GlobalKvBuf,
+        pages: Option<GlobalPages>,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         if layout.swa_pattern.len() != layout.n_layers {
             bail!("KV pool: swa_pattern length mismatch");
         }
@@ -666,10 +818,6 @@ impl GlimmerKvPoolGpu {
 
         let swa_k = alloc_zeroed_device(layout.swa_side_bytes, stream, "glimmer KV swa_k")?;
         let swa_v = alloc_zeroed_device(layout.swa_side_bytes, stream, "glimmer KV swa_v")?;
-        let global_k =
-            alloc_zeroed_device(layout.global_side_bytes, stream, "glimmer KV global_k")?;
-        let global_v =
-            alloc_zeroed_device(layout.global_side_bytes, stream, "glimmer KV global_v")?;
 
         let bases = GlimmerKvBaseAddrs {
             swa_k: swa_k.device_addr(),
@@ -691,6 +839,7 @@ impl GlimmerKvPoolGpu {
             swa_v,
             global_k,
             global_v,
+            pages,
             slot_k_ptrs,
             slot_v_ptrs,
             slot_k_ptrs_host: tables.slot_k_ptrs,
@@ -797,6 +946,81 @@ impl GlimmerKvPoolGpu {
         i32::from(self.layout.swa_index(layer).is_some())
     }
 
+    /// Whether the global KV of tokens `0..end` of `slot` has memory.
+    pub fn covers(&self, slot: usize, end: usize) -> bool {
+        self.pages.as_ref().is_none_or(|p| p.covers(slot, end))
+    }
+
+    /// Put memory behind tokens `0..end` of `slot`. After an error the slot has what it had.
+    pub fn map_slot(&mut self, slot: usize, end: usize, stream: &CudaStream) -> Result<()> {
+        let Some(pages) = self.pages.as_ref() else {
+            return Ok(());
+        };
+        if slot >= self.layout.max_slots || end > self.layout.max_ctx {
+            bail!("glimmer paged KV: slot {slot} token {end} out of range");
+        }
+        let (have, want) = (pages.mapped[slot], pages.pages_for(end));
+        if want <= have {
+            return Ok(());
+        }
+        let page = pages.page_bytes;
+        let mapped = self.each_range(slot, |buf, base| {
+            buf.ensure_writable_range(base + have * page, base + want * page, false, stream)?;
+            Ok(())
+        });
+        if let Err(e) = mapped {
+            // The new pages are still being zeroed.
+            stream.sync()?;
+            self.each_range(slot, |buf, base| {
+                buf.unmap_chunks(base / page + have, base / page + want);
+                Ok(())
+            })?;
+            return Err(e.context(format!("mapping KV pages for slot {slot} up to token {end}")));
+        }
+        self.pages.as_mut().expect("paged").mapped[slot] = want;
+        Ok(())
+    }
+
+    /// Give back the memory of `slot` that tokens `0..keep` don't need. Returns the bytes freed.
+    pub fn trim_slot(&mut self, slot: usize, keep: usize, stream: &CudaStream) -> Result<u64> {
+        let Some(pages) = self.pages.as_ref() else {
+            return Ok(0);
+        };
+        let (have, want) = (pages.mapped[slot], pages.pages_for(keep));
+        if want >= have {
+            return Ok(0);
+        }
+        let page = pages.page_bytes;
+        // Work already queued may still use these pages.
+        stream.sync()?;
+        self.pages.as_mut().expect("paged").mapped[slot] = want;
+        let mut freed = 0;
+        self.each_range(slot, |buf, base| {
+            freed += buf.unmap_chunks(base / page + want, base / page + have) as u64;
+            Ok(())
+        })?;
+        Ok(freed)
+    }
+
+    /// Call `f` with each paged buffer and the byte offset of `slot`, once per global layer.
+    fn each_range(
+        &mut self,
+        slot: usize,
+        mut f: impl FnMut(&mut VmmBuf, usize) -> Result<()>,
+    ) -> Result<()> {
+        let l = &self.layout;
+        for side in [&mut self.global_k, &mut self.global_v] {
+            let GlobalKvBuf::Paged(buf) = side else {
+                bail!("glimmer paged KV: the global KV is not paged");
+            };
+            for g in 0..l.n_global as u64 {
+                let base = g * l.global_layer_bytes + slot as u64 * l.global_slot_layer_bytes;
+                f(buf, base as usize)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reuse `prefix_len` tokens of KV from `src_slot` into `dst_slot`
     /// (multi-turn prefix cache). Both slots must be fenced by the caller.
     pub fn copy_prefix_from_slot(
@@ -823,11 +1047,19 @@ impl GlimmerKvPoolGpu {
         let plan = self
             .layout
             .prefix_copy_plan_from(src_slot, dst_slot, prefix_len, swa_from)?;
-        let bufs = [&self.swa_k, &self.swa_v, &self.global_k, &self.global_v];
+        if !self.covers(src_slot, prefix_len) || !self.covers(dst_slot, prefix_len) {
+            bail!("KV prefix copy {src_slot} -> {dst_slot}: no memory behind {prefix_len} tokens");
+        }
+        let bufs = [
+            (self.swa_k.device_addr(), self.swa_k.bytes()),
+            (self.swa_v.device_addr(), self.swa_v.bytes()),
+            (self.global_k.device_addr(), self.global_k.bytes()),
+            (self.global_v.device_addr(), self.global_v.bytes()),
+        ];
         for (i, from, to, n) in &plan {
-            let base = bufs[*i as usize].device_addr();
+            let (base, bytes) = bufs[*i as usize];
             let end = from.max(to).checked_add(*n).unwrap_or(u64::MAX);
-            if end > bufs[*i as usize].bytes() as u64 {
+            if end > bytes as u64 {
                 bail!("KV prefix copy: range {end} exceeds buffer {i} bytes");
             }
             check(unsafe {
@@ -1195,5 +1427,149 @@ mod tests {
         assert_eq!(GLIMMER_KV_BF16_ENV, "BARBATOS_GLIMMER_KV_BF16");
         assert_eq!(GLIMMER_KV_NVFP4_BYTES_PER_HEAD, 72);
         assert_eq!(GLIMMER_KV_BF16_BYTES_PER_HEAD, 256);
+    }
+
+    const PAGE: usize = 2 << 20;
+
+    #[test]
+    fn page_aligned_slots_never_share_a_page() {
+        // A full slot of the live layout is 18 pages exactly, so nothing changes.
+        let live = layout(32, 262_144, 2048, GlimmerKvFormat::Nvfp4);
+        assert_eq!(live.clone().page_aligned(PAGE).unwrap(), live);
+
+        for fmt in [GlimmerKvFormat::Nvfp4, GlimmerKvFormat::Bf16] {
+            let small = layout(4, 10_000, 64, fmt);
+            let l = small.clone().page_aligned(PAGE).unwrap();
+            let slot = l.global_slot_layer_bytes;
+            assert_eq!(slot % PAGE as u64, 0);
+            assert!((small.global_slot_layer_bytes..small.global_slot_layer_bytes + PAGE as u64)
+                .contains(&slot));
+            assert_eq!(l.global_layer_bytes, slot * 4);
+            assert_eq!(l.global_side_bytes, slot * 4 * l.n_global as u64);
+            let sides = l.swa_side_bytes + l.global_side_bytes + l.ptr_table_bytes;
+            assert_eq!(l.total_bytes, 2 * sides);
+            assert_eq!(l.per_slot_bytes * 4, l.total_bytes);
+            assert_eq!(l.swa_side_bytes, small.swa_side_bytes);
+        }
+        assert!(live.page_aligned(0).is_err());
+    }
+
+    #[test]
+    fn pages_cover_exactly_the_tokens_they_hold() {
+        let l = layout(3, 262_144, 2048, GlimmerKvFormat::Nvfp4)
+            .page_aligned(PAGE)
+            .unwrap();
+        let mut p = GlobalPages::new(&l, PAGE);
+        // 2 MiB / 144 bytes = 14,563 whole tokens.
+        for (tokens, pages) in [
+            (0, 0),
+            (1, 1),
+            (14_563, 1),
+            (14_564, 2),
+            (262_143, 18),
+            (262_144, 18),
+            (usize::MAX, 18),
+        ] {
+            assert_eq!(p.pages_for(tokens), pages, "{tokens} tokens");
+        }
+        // One page more is 13 layers x K and V.
+        assert_eq!(p.bytes_for(1), 26 * PAGE as u64);
+
+        assert!(p.covers(1, 0) && !p.covers(1, 1));
+        p.mapped = vec![0, 1, 18];
+        assert!(p.covers(1, 14_563) && !p.covers(1, 14_564));
+        assert!(p.covers(2, 262_144) && !p.covers(2, usize::MAX));
+        assert!(!p.covers(3, 0), "no such slot");
+        assert_eq!(p.slot_bytes(2), l.global_slot_layer_bytes * 26);
+        assert_eq!(p.total_bytes(), 19 * 26 * PAGE as u64);
+    }
+
+    /// Host copy of tokens `0..tokens` of one slot in every global layer, K then V.
+    fn read_global(kv: &GlimmerKvPoolGpu, slot: usize, tokens: usize, s: &CudaStream) -> Vec<u8> {
+        let l = &kv.layout;
+        let n = tokens * l.global_tok_bytes as usize;
+        let mut all = Vec::new();
+        for side in [&kv.global_k, &kv.global_v] {
+            for g in 0..l.n_global as u64 {
+                let off = g * l.global_layer_bytes + slot as u64 * l.global_slot_layer_bytes;
+                let mut part = vec![0u8; n];
+                let (dst, src) = (part.as_mut_ptr().cast(), side.device_addr() + off);
+                // SAFETY: `part` outlives the sync below, and the caller mapped the tokens.
+                check(unsafe { ffi::barbatos_cuda_memcpy_d2h_async(dst, src as _, n, s.raw()) })
+                    .unwrap();
+                s.sync().unwrap();
+                all.extend(part);
+            }
+        }
+        all
+    }
+
+    #[test]
+    #[ignore = "requires idle CUDA GPU"]
+    fn paged_slots_grow_copy_and_shrink() -> Result<()> {
+        let stream = CudaStream::new()?;
+        let l = layout(2, 32_768, 64, GlimmerKvFormat::Nvfp4);
+        let mut kv = GlimmerKvPoolGpu::new_paged(l, &stream)?;
+        let step = 26 * PAGE as u64;
+        let mapped = |kv: &GlimmerKvPoolGpu| kv.pages.as_ref().unwrap().total_bytes();
+        let free = || barbatos_cuda_sys::mem_info(barbatos_cuda_sys::active_device_id()).unwrap().0;
+        let before = free();
+        assert_eq!(mapped(&kv), 0);
+
+        kv.map_slot(0, 14_563, &stream)?;
+        assert_eq!(mapped(&kv), step);
+        kv.map_slot(0, 14_000, &stream)?;
+        assert_eq!(mapped(&kv), step, "already there");
+        assert!(kv.map_slot(0, 32_769, &stream).is_err(), "past the context");
+        assert!(kv.map_slot(2, 1, &stream).is_err(), "no such slot");
+
+        // Fill the first page, then grow. What was there must stay.
+        let l = kv.layout.clone();
+        let n = 14_563 * l.global_tok_bytes as usize;
+        let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8 + 1).collect();
+        for (i, side) in [&kv.global_k, &kv.global_v].into_iter().enumerate() {
+            for g in 0..l.n_global as u64 {
+                let mut part = data.clone();
+                part[0] = (i as u64 * 100 + g) as u8;
+                let dst = side.device_addr() + g * l.global_layer_bytes;
+                // SAFETY: `part` outlives the sync, and slot 0 has memory for these tokens.
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_h2d_async(
+                        dst as _, part.as_ptr().cast(), n, stream.raw())
+                })?;
+                stream.sync()?;
+            }
+        }
+        let first = read_global(&kv, 0, 14_563, &stream);
+        kv.map_slot(0, 20_000, &stream)?;
+        assert_eq!(mapped(&kv), 2 * step);
+        assert!(read_global(&kv, 0, 14_563, &stream) == first, "growing changed the KV");
+        let grown = read_global(&kv, 0, 20_000, &stream);
+
+        // A copy needs memory on both sides and is exact across the page edge.
+        assert!(kv.copy_prefix_from_slot(0, 1, 20_000, &stream).is_err());
+        kv.map_slot(1, 14_563, &stream)?;
+        assert!(kv.copy_prefix_from_slot(0, 1, 20_000, &stream).is_err());
+        kv.map_slot(1, 20_000, &stream)?;
+        kv.copy_prefix_from_slot(0, 1, 20_000, &stream)?;
+        stream.sync()?;
+        assert!(read_global(&kv, 1, 20_000, &stream) == grown, "the copy differs");
+
+        // Shrinking keeps the start and gives the memory back to the GPU.
+        assert_eq!(kv.trim_slot(0, 14_563, &stream)?, step);
+        assert_eq!(kv.trim_slot(0, 14_563, &stream)?, 0);
+        assert!(read_global(&kv, 0, 14_563, &stream) == first, "shrinking changed the KV");
+        assert_eq!(kv.trim_slot(0, 0, &stream)?, step);
+        assert!(read_global(&kv, 1, 20_000, &stream) == grown, "the other slot changed");
+        assert_eq!(mapped(&kv), 2 * step);
+        let held = before.saturating_sub(free());
+        assert_eq!(kv.trim_slot(1, 0, &stream)?, 2 * step);
+        println!("GPU memory held with 2 steps mapped: {} MiB, after: {} MiB",
+            held >> 20, before.saturating_sub(free()) >> 20);
+
+        // The same addresses work again after memory was given back.
+        kv.map_slot(0, 32_768, &stream)?;
+        assert_eq!(read_global(&kv, 0, 32_768, &stream).len(), 32_768 * 144 * 26);
+        Ok(())
     }
 }
