@@ -1720,11 +1720,59 @@ fn build_sight_read_region_params(arguments: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// The folder a leading `~` stands for in a model-supplied path or working folder.
+///
+/// The worker expands `~` to its own home. That is `$HOME` whenever the worker runs on this
+/// machine, which is the case if `$HOME` and the allowed roots overlap. When they do not, the
+/// roots describe another machine (a remote worker), and its first root is taken as its home;
+/// if that guess is wrong the worker's own path jail still refuses the call.
+fn tilde_home(allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    let env_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| resolve_path_best_effort(Path::new(&h), None));
+    if let Some(home) = &env_home {
+        if allowed_roots
+            .iter()
+            .any(|root| home.starts_with(root) || root.starts_with(home))
+        {
+            return env_home;
+        }
+    }
+    allowed_roots.first().cloned().or(env_home)
+}
+
+/// Expand a leading `~` or `~/`. `None` for `~name` (another user's home), which is never
+/// inside the allowed roots, and for `~` when no home is known.
+fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if !raw.starts_with('~') {
+        return Some(PathBuf::from(raw));
+    }
+    let home = home?;
+    if raw == "~" {
+        return Some(home.to_path_buf());
+    }
+    let rest = raw.strip_prefix("~/")?;
+    Some(home.join(rest.trim_start_matches('/')))
+}
+
 fn path_within_allowed_roots(raw: &str, cwd: Option<&str>, allowed_roots: &[PathBuf]) -> bool {
     if allowed_roots.is_empty() {
         return false;
     }
-    let candidate = resolve_path_best_effort(Path::new(raw), cwd);
+    // Without this a `~/dir` working folder (`cd ~/dir && ls`) was resolved as a relative
+    // path named "~", fell outside every root, and sent the whole call to the outer harness.
+    let home = tilde_home(allowed_roots);
+    let Some(path) = expand_tilde(raw.trim(), home.as_deref()) else {
+        return false;
+    };
+    let cwd_expanded = match cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => match expand_tilde(c, home.as_deref()) {
+            Some(p) => Some(p.to_string_lossy().into_owned()),
+            None => return false,
+        },
+        None => None,
+    };
+    let candidate = resolve_path_best_effort(&path, cwd_expanded.as_deref());
     allowed_roots
         .iter()
         .any(|root| candidate == *root || candidate.starts_with(root))
@@ -3136,6 +3184,116 @@ mod readonly_policy_tests {
                 assert!(tombstone_block.contains("sys_probe"));
             }
             other => panic!("expected KvAction::Rollback, got {other:?}"),
+        }
+    }
+
+    fn tilde_test_fsm(root: PathBuf, cwd: Option<&str>) -> TirSessionFsm {
+        TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            cwd: cwd.map(String::from),
+            allowed_roots: vec![root],
+            ..TirSessionConfig::default()
+        })
+    }
+
+    fn tilde_decide(fsm: &TirSessionFsm, name: &str, arguments: Value) -> TirDispatchDecision {
+        fsm.decide(&ToolCall {
+            name: name.into(),
+            arguments,
+            raw_payload: String::new(),
+        })
+    }
+
+    #[test]
+    fn tilde_working_folder_is_inside_the_home_root() {
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME is set for tests"));
+        for cwd in [None, Some(home.to_str().unwrap())] {
+            let fsm = tilde_test_fsm(home.clone(), cwd);
+            for command in [
+                "cd ~/some-project && ls",
+                "cd ~/some-project && git status --short",
+                "cd ~ && ls",
+                "cd ~/some-project && sed -n '1,5p' README.md",
+                "ls ~/some-project",
+            ] {
+                let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+                assert!(
+                    matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                    "{command:?} with cwd {cwd:?} must be taken in-loop, got {dec:?}"
+                );
+            }
+            let dec = tilde_decide(&fsm, "read_file", json!({ "path": "~/some-project/a.txt" }));
+            assert!(
+                matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                "{dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_cannot_be_used_to_leave_the_roots() {
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME is set for tests"));
+        let fsm = tilde_test_fsm(home.clone(), Some(home.to_str().unwrap()));
+        for command in [
+            "cd ~/.. && ls",
+            "cd ~/../.. && cat etc/hostname",
+            "cat ~/../../etc/hostname",
+            "cat ~root/notes.txt",
+            "cd ~/project && cat ../../../etc/hostname",
+        ] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+                "{command:?} must go to the outer harness, got {dec:?}"
+            );
+        }
+        let dec = tilde_decide(&fsm, "read_file", json!({ "path": "~root/notes.txt" }));
+        assert!(
+            matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+            "{dec:?}"
+        );
+        // A sub-folder root: `~` itself is above it.
+        let fsm = tilde_test_fsm(home.join("only-this"), None);
+        let dec = tilde_decide(&fsm, "terminal", json!({ "command": "cd ~/other && ls" }));
+        assert!(
+            matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+            "{dec:?}"
+        );
+        let dec = tilde_decide(
+            &fsm,
+            "terminal",
+            json!({ "command": "cd ~/only-this/a && ls" }),
+        );
+        assert!(
+            matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+            "{dec:?}"
+        );
+    }
+
+    #[test]
+    fn tilde_means_the_first_root_when_the_roots_are_another_machine() {
+        // A root that does not overlap this machine's $HOME: the worker lives elsewhere.
+        let root = PathBuf::from("/srv/tir-tilde-test/remote-home");
+        let fsm = tilde_test_fsm(root.clone(), Some("/srv/tir-tilde-test/remote-home"));
+        for command in ["cd ~/proj && ls", "ls ~/proj", "cd ~ && git status"] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                "{command:?} must be taken in-loop, got {dec:?}"
+            );
+        }
+        let home = std::env::var("HOME").expect("HOME is set for tests");
+        for command in [
+            format!("cd {home} && ls"),
+            "cd ~/../other-home && ls".to_string(),
+            "cat ~/../../../etc/hostname".to_string(),
+        ] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+                "{command:?} must go to the outer harness, got {dec:?}"
+            );
         }
     }
 }
