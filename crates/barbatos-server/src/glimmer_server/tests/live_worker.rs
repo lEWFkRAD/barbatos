@@ -413,12 +413,18 @@ async fn turns_that_start_alike_read_the_shared_part_once() {
         for ask in asks {
             let (got, i) = ask.await.unwrap();
             let want = alone.ask(&question(i)).await;
-            assert_eq!((got.content, got.finish), (want.content, "stop".to_string()));
+            assert_eq!(
+                (got.content, got.finish),
+                (want.content, "stop".to_string())
+            );
             cached.push(got.cached_tokens);
         }
         let copied = cached.iter().filter(|&&c| c + 16 >= shared_tokens).count();
         if share {
-            assert_eq!(copied, 3, "all but the first copy the shared part: {cached:?}");
+            assert_eq!(
+                copied, 3,
+                "all but the first copy the shared part: {cached:?}"
+            );
         }
         assert_eq!(rig.sessions().completed_turns, 4);
     }
