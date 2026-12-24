@@ -880,6 +880,12 @@ pub struct GlimmerTelemetrySnapshot {
     pub graph_replays: u64,
     pub graph_eager_fallbacks: u64,
     pub graph_hit_rate: f64,
+    /// Global KV memory is mapped as chats grow, not all at the start.
+    pub kv_paged: bool,
+    /// Global KV memory in use, when paged.
+    pub kv_mapped_mib: u64,
+    /// Cached chats given up to free GPU memory, when paged.
+    pub kv_reclaimed_chats: u64,
     pub tir_enabled: bool,
     pub tir_mode: String,
     pub tir_worker_connected: bool,
@@ -2987,6 +2993,10 @@ fn health_payload(
         "tok_s": round4(t.tok_s),
         "tok_s_history": tok_s_history,
     });
+    if t.kv_paged {
+        extra["kv_mapped_mib"] = json!(t.kv_mapped_mib);
+        extra["kv_reclaimed_chats"] = json!(t.kv_reclaimed_chats);
+    }
     // Left out until a turn has produced text.
     if let Some(ms) = t.ttft_ms {
         extra["ttft_ms"] = json!(round4(ms));
@@ -4354,6 +4364,9 @@ struct GlimmerLiveCounters {
     graph_captures: AtomicU64,
     graph_replays: AtomicU64,
     graph_eager_fallbacks: AtomicU64,
+    kv_paged: AtomicBool,
+    kv_mapped_bytes: AtomicU64,
+    kv_reclaimed_chats: AtomicU64,
     dflash2_loaded: AtomicBool,
     dflash2_steps: AtomicU64,
     interleaved_spec_steps: AtomicU64,
@@ -4643,6 +4656,10 @@ impl ActiveLiveTurn {
 trait TurnExecutor {
     /// Whether `admit` can find a slot: a free one, or a finished one to recycle.
     fn has_slot(&self) -> bool;
+    /// Whether there is GPU memory to start a prompt of this length beside the running turns.
+    fn has_room(&self, _prompt_tokens: usize) -> bool {
+        true
+    }
     /// Start a turn. Returns its slot and how many prompt tokens were already cached.
     fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)>;
     /// Whether the turn should stay in the queue for now, because a running turn is still
@@ -4665,6 +4682,10 @@ trait TurnExecutor {
 impl TurnExecutor for GlimmerExecutor {
     fn has_slot(&self) -> bool {
         self.pool.free_slot().is_some()
+    }
+
+    fn has_room(&self, prompt_tokens: usize) -> bool {
+        GlimmerExecutor::has_room(self, prompt_tokens)
     }
 
     fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)> {
@@ -4758,6 +4779,13 @@ impl TurnExecutor for GlimmerExecutor {
             .store(self.interleaved_prefill_steps, Ordering::Relaxed);
         counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
         counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
+        if let Some((mapped, reclaimed)) = self.kv_page_stats() {
+            counters.kv_paged.store(true, Ordering::Relaxed);
+            counters.kv_mapped_bytes.store(mapped, Ordering::Relaxed);
+            counters
+                .kv_reclaimed_chats
+                .store(reclaimed, Ordering::Relaxed);
+        }
     }
 
     fn shutdown(&mut self) {
@@ -5158,7 +5186,12 @@ fn run_live_glimmer_worker<E: TurnExecutor>(
         // queue, in its place, until that turn can lend what they share.
         let mut held: Vec<LiveTurnJob> = Vec::new();
         while !counters.shutdown.load(Ordering::Acquire) && (exec.has_slot() || active.is_empty()) {
-            let Some(job) = waiting.pop_front() else {
+            // Beside other turns, a prompt that needs more memory than there is waits for them.
+            let fits = |job: &mut LiveTurnJob| {
+                let extra = job.extra_tokens.as_ref().map_or(0, Vec::len);
+                active.is_empty() || exec.has_room(job.req.prompt_tokens.len() + extra)
+            };
+            let Some(job) = waiting.pop_front_if(fits) else {
                 break;
             };
             if !active.is_empty() && job.extra_tokens.is_none() && exec.should_wait(&job.req) {
@@ -5203,6 +5236,13 @@ fn run_live_glimmer_worker<E: TurnExecutor>(
             }
         };
 
+        for slot in out.starved {
+            if let Some(turn) = active.remove(&slot) {
+                let _ = turn.tx.send(GlimmerEngineEvent::Error(
+                    "out of GPU memory: no room left for this chat to grow".into(),
+                ));
+            }
+        }
         for o in out.outputs {
             let Some(turn) = active.get_mut(&o.slot) else {
                 continue;
@@ -5324,6 +5364,9 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             graph_replays: self.counters.graph_replays.load(Ordering::Relaxed),
             graph_eager_fallbacks: self.counters.graph_eager_fallbacks.load(Ordering::Relaxed),
             graph_hit_rate: 0.0,
+            kv_paged: self.counters.kv_paged.load(Ordering::Relaxed),
+            kv_mapped_mib: self.counters.kv_mapped_bytes.load(Ordering::Relaxed) >> 20,
+            kv_reclaimed_chats: self.counters.kv_reclaimed_chats.load(Ordering::Relaxed),
             tir_enabled: false,
             tir_mode: "off".to_string(),
             tir_worker_connected: false,
@@ -5673,6 +5716,9 @@ mod tests {
                 graph_replays: self.graphs.1,
                 graph_eager_fallbacks: self.graphs.2,
                 graph_hit_rate: 0.0,
+                kv_paged: false,
+                kv_mapped_mib: 0,
+                kv_reclaimed_chats: 0,
                 tir_enabled: false,
                 tir_mode: "off".to_string(),
                 tir_worker_connected: false,
