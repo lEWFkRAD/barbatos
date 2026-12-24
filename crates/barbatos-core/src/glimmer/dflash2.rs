@@ -1083,7 +1083,8 @@ struct Dflash2Rings {
 pub struct GlimmerDflash2Runtime {
     // Declared first so graphs are destroyed before device buffers on drop.
     graphs: HashMap<(usize, usize), CudaGraphExec>,
-    graphs_enabled: bool,
+    /// Pause for new graph captures after one failed. Cached graphs still replay.
+    graph_backoff: super::graphs::CaptureBackoff,
     weights: GlimmerDflash2Weights,
     rings: Vec<Dflash2Rings>,
     workspace: DeviceBuf,
@@ -1307,7 +1308,7 @@ impl GlimmerDflash2Runtime {
 
         Ok(Self {
             graphs: HashMap::new(),
-            graphs_enabled: true,
+            graph_backoff: Default::default(),
             weights,
             rings,
             workspace,
@@ -1767,12 +1768,12 @@ impl GlimmerDflash2Runtime {
                 bail!("glimmer dflash2 warmup forward failed rc={rc}");
             }
             self.warmed_up = true;
-            if !self.graphs_enabled {
+            if self.graph_backoff.paused() && !self.graphs.contains_key(&key) {
                 launched = true;
             }
         }
-        if self.graphs_enabled {
-            if !self.graphs.contains_key(&key) {
+        if !launched {
+            if !self.graph_backoff.paused() && !self.graphs.contains_key(&key) {
                 // Every cublasLt bucket executed inside capture must be
                 // prewarmed BEFORE StreamCaptureGuard::begin (host-side plan
                 // build / heuristic query only outside capture).
@@ -1783,15 +1784,17 @@ impl GlimmerDflash2Runtime {
                 match Self::capture_graph(&self.descriptor, b, draft_k, stream) {
                     Ok(exec) => {
                         self.graphs.insert(key, exec);
+                        self.graph_backoff.succeed();
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            b,
-                            draft_k,
-                            "glimmer dflash2 CUDA graph capture failed; falling back to eager launch"
-                        );
-                        self.graphs_enabled = false;
+                        if self.graph_backoff.fail() {
+                            tracing::warn!(
+                                error = %e,
+                                b,
+                                draft_k,
+                                "glimmer dflash2 CUDA graph capture failed; falling back to eager launch"
+                            );
+                        }
                     }
                 }
             }
