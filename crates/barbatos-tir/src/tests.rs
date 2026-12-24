@@ -357,11 +357,10 @@ fn terminal_classifier_intercepts_strictly_readonly_commands_and_safe_pipes() {
     assert_eq!(pf4[2]["n"], 10);
 
     // 5-stage pipe must pass through
-    assert!(classify_readonly_terminal(
-        "ls crates | sort | uniq | grep -v foo | head -n 5",
-        cwd
-    )
-    .is_none());
+    assert!(
+        classify_readonly_terminal("ls crates | sort | uniq | grep -v foo | head -n 5", cwd)
+            .is_none()
+    );
 
     // Quoted Rust/HTML metacharacters (`<`, `>`, `&`, `;`, `||`) + `--type rust` + `-not -path`
     let rpc = classify_readonly_terminal(
@@ -406,8 +405,7 @@ fn terminal_classifier_intercepts_strictly_readonly_commands_and_safe_pipes() {
     // Any mutating or unsafe segment inside a chain MUST reject the entire chain!
     assert!(classify_readonly_terminal_chain("ls crates; rm -rf /tmp/foo", cwd).is_none());
     assert!(
-        classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd)
-            .is_none()
+        classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd).is_none()
     );
     assert!(
         classify_readonly_terminal_chain("ls crates; echo $(whoami); ls crates", cwd).is_none()
@@ -966,9 +964,8 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             assert_eq!(tool_name, "python_calc");
             assert_eq!(rollback_index, 1);
             assert!(tombstone_block.contains("<|message_tool|>python_calc<|content_text|>"));
-            assert!(telemetry_marker.contains(
-                "[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"
-            ));
+            assert!(telemetry_marker
+                .contains("[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"));
         }
         other => panic!("expected KvAction::Rollback, got {other:?}"),
     }
@@ -1908,28 +1905,26 @@ fn cua_inspect_allowlist_and_param_parsing() {
             "max_chars": CUA_INSPECT_DEFAULT_MAX_CHARS
         })
     );
-    let params =
-        build_cua_inspect_params(&json!({"tool": "list_windows", "args": null})).unwrap();
+    let params = build_cua_inspect_params(&json!({"tool": "list_windows", "args": null})).unwrap();
     assert_eq!(params["args"], json!({}));
 
     // max_chars is clamped into 1..=CUA_INSPECT_MAX_CHARS_LIMIT.
     let zero = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 0})).unwrap();
     assert_eq!(zero["max_chars"], json!(CUA_INSPECT_DEFAULT_MAX_CHARS));
-    let huge = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999}))
-        .unwrap();
+    let huge =
+        build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999})).unwrap();
     assert_eq!(huge["max_chars"], json!(CUA_INSPECT_MAX_CHARS_LIMIT));
 
     // Empty / non-allowlisted tool and non-object args are hard errors.
     assert!(build_cua_inspect_params(&json!({})).is_err());
     assert!(build_cua_inspect_params(&json!({"tool": "  "})).is_err());
-    let err =
-        build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}})).unwrap_err();
+    let err = build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}})).unwrap_err();
     assert!(
         err.contains("not an allowlisted read-only CUA tool"),
         "{err}"
     );
-    let err = build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]}))
-        .unwrap_err();
+    let err =
+        build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]})).unwrap_err();
     assert!(err.contains("must be a JSON object"), "{err}");
 }
 
@@ -2075,7 +2070,156 @@ fn wave2_security_regressions_triple_quote_proc_symlink_and_redaction() {
                   auth=Basic dXNlcjpwYXNzMTIzNDU2 \
                   -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenBodyTruncated";
     let scrubbed = redact_secrets(sample);
-    assert!(!scrubbed.contains("supersecret99"), "DSN password leaked: {scrubbed}");
-    assert!(!scrubbed.contains("dXNlcjpwYXNzMTIzNDU2"), "Basic auth leaked: {scrubbed}");
-    assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"), "truncated PEM leaked: {scrubbed}");
+    assert!(
+        !scrubbed.contains("supersecret99"),
+        "DSN password leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("dXNlcjpwYXNzMTIzNDU2"),
+        "Basic auth leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("MIIEpAIBAAKCAQEA"),
+        "truncated PEM leaked: {scrubbed}"
+    );
+}
+
+// --- read-only grep forms: several paths, -l, -c, -o, -A/-B/-C ---
+
+fn grep_rpc(cmd: &str) -> Option<ReadOnlyRpc> {
+    classify_readonly_terminal(cmd, Some("/home/u/proj"))
+}
+
+#[test]
+fn grep_plain_form_params_are_unchanged() {
+    let rpc = grep_rpc("grep -rn foo src").expect("plain grep");
+    assert_eq!(
+        rpc.params,
+        json!({
+            "op": "rg", "path": "src", "pattern": "foo", "ignore_case": false,
+            "fixed_strings": false, "glob": null, "cwd": "/home/u/proj"
+        })
+    );
+}
+
+#[test]
+fn grep_multiple_paths_are_all_forwarded() {
+    let rpc = grep_rpc("grep -n foo a.rs b.rs src/c.rs | head -20").expect("multi-path grep");
+    assert_eq!(rpc.params["path"], "a.rs");
+    assert_eq!(rpc.params["paths"], json!(["a.rs", "b.rs", "src/c.rs"]));
+    assert_eq!(rpc.params["pipe_filter"]["op"], "head");
+    let rpc = grep_rpc("rg -e foo a.rs b.rs").expect("-e with two paths");
+    assert_eq!(rpc.params["paths"], json!(["a.rs", "b.rs"]));
+}
+
+#[test]
+fn grep_multiple_paths_refused_when_any_is_sensitive_or_too_many() {
+    assert!(grep_rpc("grep -n foo a.rs ~/.ssh/id_rsa").is_none());
+    assert!(grep_rpc("grep -n foo a.rs .env").is_none());
+    assert!(grep_rpc("grep -n foo 1 2 3 4 5 6 7 8").is_some());
+    assert!(grep_rpc("grep -n foo 1 2 3 4 5 6 7 8 9").is_none());
+}
+
+#[test]
+fn grep_files_only_count_and_only_matching() {
+    let rpc = grep_rpc("grep -rl foo src").expect("-rl");
+    assert_eq!(rpc.params["files_only"], true);
+    assert!(rpc.params.get("count").is_none());
+    let rpc = grep_rpc("rg --files-with-matches foo").expect("long -l");
+    assert_eq!(rpc.params["files_only"], true);
+    let rpc = grep_rpc("grep -c foo a.rs").expect("-c");
+    assert_eq!(rpc.params["count"], true);
+    let rpc = grep_rpc("grep -oE \"v[0-9]+\" a.rs").expect("-o");
+    assert_eq!(rpc.params["only_matching"], true);
+}
+
+#[test]
+fn grep_context_flags() {
+    let rpc = grep_rpc("grep -n -A 3 foo a.rs").expect("-A 3");
+    assert_eq!(rpc.params["context_after"], 3);
+    assert_eq!(rpc.params["context_before"], 0);
+    assert_eq!(rpc.params["pattern"], "foo");
+    let rpc = grep_rpc("grep -B2 foo a.rs").expect("-B2");
+    assert_eq!(rpc.params["context_before"], 2);
+    assert_eq!(rpc.params["context_after"], 0);
+    let rpc = grep_rpc("rg -C 1 foo").expect("-C 1");
+    assert_eq!(rpc.params["context_before"], 1);
+    assert_eq!(rpc.params["context_after"], 1);
+    let rpc = grep_rpc("grep --context=4 foo a.rs").expect("--context=4");
+    assert_eq!(rpc.params["context_after"], 4);
+    // Oversized or malformed context is passed to the outer harness, never clamped.
+    let rpc = grep_rpc("grep -n -A 40 foo a.rs").expect("-A 40 is the limit");
+    assert_eq!(rpc.params["context_after"], 40);
+    assert!(grep_rpc("grep -A 41 foo a.rs").is_none());
+    assert!(grep_rpc("grep -A x foo a.rs").is_none());
+    assert!(grep_rpc("grep -A").is_none());
+}
+
+#[test]
+fn grep_combined_output_forms_go_outer() {
+    assert!(grep_rpc("grep -lc foo src").is_none());
+    assert!(grep_rpc("grep -o -A 2 foo a.rs").is_none());
+    assert!(grep_rpc("grep -l -C1 foo src").is_none());
+}
+
+#[test]
+fn grep_forbidden_and_unknown_flags_still_refused() {
+    assert!(grep_rpc("grep -l -f pats.txt src").is_none());
+    assert!(grep_rpc("rg --pre=sh -l foo src").is_none());
+    assert!(grep_rpc("grep -lz foo src").is_none());
+    assert!(grep_rpc("grep -q foo a.rs").is_none());
+}
+
+#[test]
+fn multi_path_grep_outside_roots_is_not_intercepted() {
+    let mut cfg = TirSessionConfig {
+        mode: TirMode::KernelMerge,
+        tier1_authorized: true,
+        cwd: Some("/home/u/proj".to_string()),
+        ..Default::default()
+    };
+    cfg.allowed_roots = vec![std::path::PathBuf::from("/home/u")];
+    let fsm = TirSessionFsm::new(cfg);
+    let call = |cmd: &str| ToolCall {
+        name: "terminal".to_string(),
+        arguments: json!({ "command": cmd }),
+        raw_payload: String::new(),
+    };
+    let inside = fsm.decide_many(&call("grep -n foo a.rs /home/u/other/b.rs"));
+    assert!(matches!(
+        inside[0],
+        TirDispatchDecision::InterceptTier1 { .. }
+    ));
+    let outside = fsm.decide_many(&call("grep -n foo a.rs /etc/hosts"));
+    assert!(matches!(
+        outside[0],
+        TirDispatchDecision::PassThroughToOuter { .. }
+    ));
+}
+
+#[test]
+fn direct_fs_inspect_with_sensitive_paths_entry_is_refused() {
+    let fsm = TirSessionFsm::new(TirSessionConfig {
+        mode: TirMode::KernelMerge,
+        tier1_authorized: true,
+        cwd: Some("/home/u/proj".to_string()),
+        ..Default::default()
+    });
+    let call = |paths: Value| ToolCall {
+        name: "fs_inspect".to_string(),
+        arguments: json!({ "op": "rg", "pattern": "x", "path": "a.rs", "paths": paths }),
+        raw_payload: String::new(),
+    };
+    assert!(matches!(
+        fsm.decide(&call(json!(["a.rs", "~/.ssh/id_rsa"]))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
+    assert!(matches!(
+        fsm.decide(&call(json!("a.rs"))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
+    assert!(!matches!(
+        fsm.decide(&call(json!(["a.rs", "b.rs"]))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
 }

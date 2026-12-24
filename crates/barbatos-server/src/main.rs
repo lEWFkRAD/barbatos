@@ -244,6 +244,10 @@ enum Cmd {
         tir_worker_socket: Option<PathBuf>,
         #[arg(long)]
         tir_kernel_token_file: Option<PathBuf>,
+        /// A tool worker on another machine, reached through a forwarded Unix socket:
+        /// `NAME=SOCKET,root=DIR,token-file=FILE`. Repeatable. Muse Glimmer only.
+        #[arg(long = "tir-remote-worker")]
+        tir_remote_worker: Vec<String>,
         #[arg(long)]
         nvme_slab_path: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
@@ -1031,6 +1035,7 @@ async fn main() -> Result<()> {
             max_ctx,
             tir_worker_socket,
             tir_kernel_token_file,
+            tir_remote_worker,
             nvme_slab_path,
             load_dflash2,
             spec,
@@ -1109,12 +1114,17 @@ async fn main() -> Result<()> {
                     std::sync::Arc::new(barbatos_tir::TirSecurityGate::disabled())
                 };
                 let cfg = glimmer_server::GlimmerServeConfig::from_env_and_cli(max_ctx, None);
+                let remote_workers = tir_remote_worker
+                    .iter()
+                    .map(|raw| glimmer_server::RemoteTirWorkerSpec::parse(raw))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 let serve_res = glimmer_server::serve_glimmer_standalone(
                     &model,
                     cfg,
                     &bind,
                     security_gate,
                     resolved_worker_socket.clone(),
+                    remote_workers,
                 )
                 .await;
                 if let Some(mut sup) = worker_supervisor.take() {
@@ -1122,6 +1132,9 @@ async fn main() -> Result<()> {
                 }
                 serve_res?;
                 return Ok(());
+            }
+            if !tir_remote_worker.is_empty() {
+                anyhow::bail!("--tir-remote-worker is only supported for Muse Glimmer packs");
             }
             if primary_arch == ModelArch::DeepSeek41 {
                 let model_name = primary_pack
@@ -1349,6 +1362,7 @@ mod tests {
                 max_ctx,
                 tir_worker_socket,
                 tir_kernel_token_file,
+                tir_remote_worker,
                 nvme_slab_path,
                 load_dflash2,
                 spec,
@@ -1372,6 +1386,7 @@ mod tests {
                 assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
                 assert_eq!(bind, "127.0.0.1:8012");
                 assert_eq!(max_ctx, 32768);
+                assert!(tir_remote_worker.is_empty());
                 assert_eq!(tir_worker_socket, None);
                 assert_eq!(
                     tir_kernel_token_file,
