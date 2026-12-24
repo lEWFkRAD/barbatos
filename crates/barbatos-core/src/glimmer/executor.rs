@@ -2525,8 +2525,18 @@ impl GlimmerExecutor {
             if restore {
                 self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
             } else if !decision.zero_copy() && start_pos > 0 {
-                self.kv_pool
-                    .copy_prefix_from_slot(m.slot, slot, start_pos, &self.stream)?;
+                // Bring every row the donor ring holds for the prefix, not only the newest
+                // window. With one window, a turn that copied from a chat still writing gave
+                // bad answers about one time in six once the target slot had held an older
+                // chat; with all rows it did not.
+                window_from = window_from.min(donor_ring_start);
+                self.kv_pool.copy_prefix_from_slot_from(
+                    m.slot,
+                    slot,
+                    start_pos,
+                    window_from,
+                    &self.stream,
+                )?;
                 self.stream.sync()?;
             }
         } else if let Some(df2) = self.dflash2.as_mut() {
