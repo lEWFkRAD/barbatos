@@ -429,6 +429,7 @@ fn turns_back_from_a_tool_call_go_first_and_the_queue_is_bounded() {
             req,
             extra_tokens,
             tx,
+            submitted_at: Instant::now(),
         };
         take_live_worker_job(&mut exec, waiting, LiveWorkerJob::Turn(job), &counters);
         replies.last_mut().unwrap().try_recv().is_ok()
@@ -444,4 +445,56 @@ fn turns_back_from_a_tool_call_go_first_and_the_queue_is_bounded() {
         .count();
     assert_eq!((waiting.len(), refused), (MAX_WAITING_TURNS, 10));
     assert!(!add(0, Some(Vec::new()), &mut waiting), "already under way");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_reports_the_time_to_the_first_text() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let rig = Rig::new(&tok, 1, 5, babbles(&tok, 8));
+    let ttft_ms = || async {
+        let raw = http_get_raw(rig.addr, "/health").await;
+        let (_, payload) = strip_http_headers_and_unchunk(&raw);
+        serde_json::from_str::<Value>(&payload).unwrap()["ttft_ms"].as_f64()
+    };
+    assert_eq!(ttft_ms().await, None);
+    for stream in [true, false] {
+        assert!(!rig.ask(&chat("hi", stream)).await.error);
+    }
+    // A step takes 5 ms.
+    let ms = ttft_ms().await.unwrap();
+    assert!((5.0..5_000.0).contains(&ms), "{ms}");
+}
+
+#[test]
+fn speeds_come_from_the_right_stretch_of_time() {
+    let counters = GlimmerLiveCounters::default();
+    let ago = |secs| Instant::now() - Duration::from_secs(secs);
+    assert_eq!(counters.sample_rates(100, 1), (0.0, vec![], None));
+    assert_eq!(counters.sample_rates(900, 1).0, 0.0, "too soon to tell");
+
+    counters.rate.lock().unwrap().last_sample = Some((ago(20), 100));
+    let tok_s = counters.sample_rates(1_100, 1).0;
+    assert!((49.0..=50.0).contains(&tok_s), "{tok_s}");
+    assert_eq!(counters.sample_rates(1_500, 1).0, tok_s, "next one in 10 s");
+    assert_eq!(counters.sample_rates(1_500, 0).0, 0.0, "idle");
+
+    for _ in 0..61 {
+        counters.rate.lock().unwrap().minute_start = Some((ago(60), 500));
+        counters.sample_rates(1_100, 1);
+    }
+    let history = counters.sample_rates(1_100, 1).1;
+    assert_eq!(history.len(), 60);
+    assert!(
+        history.iter().all(|v| (9.9..=10.0).contains(v)),
+        "{history:?}"
+    );
+
+    for (sent, ms) in [(400, 9_000.0), (200, 80.0), (100, 20.0), (1, 60.0)] {
+        let sample = (ago(sent), ms);
+        counters.ttft_samples.lock().unwrap().push_back(sample);
+    }
+    let ttft_ms = counters.sample_rates(0, 0).2;
+    assert_eq!(ttft_ms, Some(60.0), "without the one from 400 s ago");
 }
