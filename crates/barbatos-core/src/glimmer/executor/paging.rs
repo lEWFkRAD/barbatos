@@ -16,6 +16,21 @@ use barbatos_cuda_sys::CudaError;
 pub const GLIMMER_KV_MIN_FREE_ENV: &str = "BARBATOS_GLIMMER_KV_MIN_FREE_MIB";
 const DEFAULT_MIN_FREE_MIB: u64 = 4096;
 
+/// GPU memory that no chat may take, not even a running one that grows. Kernel launches and graph
+/// captures need some themselves; with none left the whole step fails and every running chat is
+/// lost, not only the one that could not grow.
+const LAUNCH_RESERVE: u64 = 256 << 20;
+
+/// What a reservation must leave free: the reserve for running chats when `hold_floor`, and
+/// always the memory the kernels need.
+pub(super) fn floor_for(hold_floor: bool, min_free: u64) -> u64 {
+    if hold_floor {
+        min_free.max(LAUNCH_RESERVE)
+    } else {
+        LAUNCH_RESERVE
+    }
+}
+
 /// Most tokens one step writes per running chat: the next token and the drafts after it.
 const STEP_TOKENS: usize = 1 + DF2_MAX_DRAFT_K;
 
@@ -116,12 +131,14 @@ impl GlimmerExecutor {
         let mut idle =
             reclaim_order(&self.pool.slots, |s| pages.slot_bytes(s), &[slot, keep]).into_iter();
         loop {
-            if !fits(free_vram(), 0, need, self.kv_min_free) {
+            let free = free_vram();
+            // Idle chats go before anything is taken from the reserve.
+            if !fits(free, 0, need, floor_for(true, self.kv_min_free)) {
                 if let Some(victim) = idle.next() {
                     self.drop_idle_chat(victim)?;
                     continue;
                 }
-                if hold_floor {
+                if !fits(free, 0, need, floor_for(hold_floor, self.kv_min_free)) {
                     return Ok(false);
                 }
             }
@@ -213,6 +230,20 @@ mod tests {
         assert!(fits(10, 1, 7, 4));
         assert!(fits(u64::MAX, 5, 7, 4));
         assert!(!fits(10, 0, u64::MAX, 4));
+    }
+
+    #[test]
+    fn a_growing_chat_leaves_the_kernels_their_memory() {
+        let mib = |n: u64| n << 20;
+        // A new chat keeps the whole reserve free, or the kernels' share if that is larger.
+        assert_eq!(floor_for(true, mib(4096)), mib(4096));
+        assert_eq!(floor_for(true, 0), LAUNCH_RESERVE);
+        // A running chat may grow into the reserve, but not into the kernels' share.
+        assert_eq!(floor_for(false, mib(4096)), LAUNCH_RESERVE);
+        let need = mib(52);
+        let floor = floor_for(false, 0);
+        assert!(fits(LAUNCH_RESERVE + need, 0, need, floor));
+        assert!(!fits(LAUNCH_RESERVE + need - 1, 0, need, floor));
     }
 
     #[test]
