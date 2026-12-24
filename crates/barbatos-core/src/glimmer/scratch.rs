@@ -986,11 +986,12 @@ mod tests {
         let nv = estimated_vram_bytes(&g, 64, 4096, GlimmerKvFormat::Nvfp4);
         let bf = estimated_vram_bytes(&g, 64, 4096, GlimmerKvFormat::Bf16);
         assert!(bf > nv);
-        // NVFP4 global KV advantage at 4K x 64 slots: 3.49 - 0.98 GB
-        assert_eq!(bf - nv, (64 * 4096 * (512u64 - 144) * 13 * 2) as u64);
+        // NVFP4 against BF16 at 4K x 64 slots: 13 global layers of 4096 rows and 39 SWA layers
+        // of 2560 ring rows, K and V.
+        assert_eq!(bf - nv, 64 * (512u64 - 144) * 2 * (13 * 4096 + 39 * 2560));
         let gib = nv as f64 / GIB;
-        // 14.56 GiB weights + compact 2560-ring SWA KV (~6.0 GiB effective) + scratch
-        assert!(gib > 20.0 && gib < 25.5, "estimated {gib:.2} GiB");
+        // 14.56 GiB weights + compact 2560-ring SWA KV (~1.7 GiB) + global KV + scratch
+        assert!(gib > 17.0 && gib < 21.0, "estimated {gib:.2} GiB");
         // More context / more slots => strictly more VRAM
         let bigger = estimated_vram_bytes(&g, 64, 8192, GlimmerKvFormat::Nvfp4);
         assert!(bigger > nv);

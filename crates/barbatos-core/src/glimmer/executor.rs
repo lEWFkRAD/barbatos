@@ -2629,9 +2629,10 @@ impl GlimmerExecutor {
                 self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
             } else if !decision.zero_copy() && start_pos > 0 {
                 // Bring every row the donor ring holds for the prefix, not only the newest
-                // window. With one window, a turn that copied from a chat still writing gave
-                // bad answers about one time in six once the target slot had held an older
-                // chat; with all rows it did not.
+                // window, so this slot can serve later turns that share less of the prompt.
+                // (Copies once went wrong here for another reason: the layout sized SWA rows
+                // as BF16 while the kernels wrote NVFP4, so a one-window copy took the wrong
+                // bytes. Copying from row 0 hid that. See `swa_tok_bytes`.)
                 window_from = window_from.min(donor_ring_start);
                 self.kv_pool.copy_prefix_from_slot_from(
                     m.slot,

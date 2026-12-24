@@ -3,7 +3,8 @@
 //! Muse Glimmer is a Gemma2-derived hybrid decoder with two KV classes:
 //!
 //! * **39 SWA layers** (`swa_pattern[l] == true`): sliding-window attention
-//!   with `sliding_window = 2048`, NEOX RoPE (`theta = 500000`), BF16 KV.
+//!   with `sliding_window = 2048`, NEOX RoPE (`theta = 500000`). Its rows are stored in
+//!   the same format as the global layers: the kernels take one `kv_nvfp4` flag for all.
 //!   Each slot owns a fixed ring buffer of [`swa_cap`](GlimmerKvLayout::swa_cap)
 //!   rows per layer, written/read at `pos % swa_cap`.
 //! * **13 Global layers** (`swa_pattern[l] == false`, NoPE `theta = 0`):
@@ -260,7 +261,8 @@ pub struct GlimmerKvLayout {
     pub sliding_window: usize,
     /// `true` for SWA layers (len `n_layers`).
     pub swa_pattern: Vec<bool>,
-    /// Per-slot per-layer per-token SWA bytes for one side (BF16, `n_head_kv*head_dim*2`).
+    /// Per-slot per-layer per-token SWA bytes for one side. The same as `global_tok_bytes`:
+    /// the kernels write and read every layer in the pool's one KV format.
     pub swa_tok_bytes: u64,
     /// Per-slot per-layer per-token global bytes for one side.
     pub global_tok_bytes: u64,
@@ -338,8 +340,10 @@ impl GlimmerKvLayout {
 
         let n_swa = geom.n_swa();
         let n_global = geom.n_global();
-        let swa_tok_bytes = (geom.n_head_kv * geom.head_dim * 2) as u64;
         let global_tok_bytes = config.format.global_tok_bytes(geom.n_head_kv, geom.head_dim)?;
+        // The kernels size a row by the `kv_nvfp4` flag alone, for SWA layers too. A larger
+        // value here makes every prefix copy and checkpoint take the wrong bytes.
+        let swa_tok_bytes = global_tok_bytes;
 
         let slots = max_slots as u64;
         let ctx = max_ctx as u64;
@@ -1207,28 +1211,50 @@ mod tests {
     }
 
     #[test]
+    fn prefix_copy_takes_the_bytes_the_kernels_wrote() {
+        // The kernels put token `t` of an SWA layer at `(t % swa_cap) * n_head_kv * 72` in
+        // NVFP4 and at `(t % swa_cap) * n_head_kv * 256` in BF16.
+        for (fmt, head) in [(GlimmerKvFormat::Nvfp4, 72u64), (GlimmerKvFormat::Bf16, 256)] {
+            let l = layout(4, 16384, 512, fmt);
+            let row = l.n_head_kv as u64 * head;
+            assert_eq!(l.swa_tok_bytes, row);
+            let (prefix, window) = (5000usize, l.sliding_window);
+            let plan = l.prefix_copy_plan(1, 3, prefix).unwrap();
+            let swa: Vec<_> = plan.iter().filter(|p| p.0 == 0).collect();
+            assert_eq!(swa.len(), l.n_swa);
+            for (i, &&(_, src, dst, bytes)) in swa.iter().enumerate() {
+                let layer = i as u64 * l.swa_layer_bytes;
+                let first = ((prefix - window) % l.swa_cap) as u64 * row;
+                assert_eq!(src, layer + l.swa_slot_layer_bytes + first);
+                assert_eq!(dst, layer + 3 * l.swa_slot_layer_bytes + first);
+                assert_eq!(bytes, window as u64 * row);
+            }
+        }
+    }
+
+    #[test]
     fn layout_sizes_match_theory_md() {
-        // 4K ctx, 1 slot: 39*4096*512*2 (SWA K+V) + 13*4096*144*2 (NVFP4 global K+V)
+        // 4K ctx, 1 slot: 39*2560*144*2 (SWA K+V) + 13*4096*144*2 (global K+V), all NVFP4
         let l1 = layout(1, 4096, 2048, GlimmerKvFormat::Nvfp4);
-        assert_eq!(l1.swa_tok_bytes, 512);
+        assert_eq!(l1.swa_tok_bytes, 144);
         assert_eq!(l1.global_tok_bytes, 144);
         assert_eq!(l1.n_swa, 39);
         assert_eq!(l1.n_global, 13);
         assert_eq!(l1.swa_cap, 2560);
-        assert_eq!(l1.swa_slot_layer_bytes, 2560 * 512);
-        assert_eq!(l1.swa_layer_bytes, 2560 * 512);
-        assert_eq!(l1.swa_side_bytes, 39 * 2560 * 512);
+        assert_eq!(l1.swa_slot_layer_bytes, 2560 * 144);
+        assert_eq!(l1.swa_layer_bytes, 2560 * 144);
+        assert_eq!(l1.swa_side_bytes, 39 * 2560 * 144);
         assert_eq!(l1.global_slot_layer_bytes, 4096 * 144);
         assert_eq!(l1.global_side_bytes, 13 * 4096 * 144);
         assert_eq!(
             l1.total_bytes,
             2 * l1.swa_side_bytes + 2 * l1.global_side_bytes + 2 * 52 * 8
         );
-        // 64 slots @ 4K, NVFP4 global, compact 2560 ring: SWA 6.54 GB, global 0.98 GB
+        // 64 slots @ 4K, NVFP4, compact 2560 ring: SWA 1.84 GB, global 0.98 GB
         let l64 = layout(64, 4096, 2048, GlimmerKvFormat::Nvfp4);
         let swa_gb = (2 * l64.swa_side_bytes) as f64 / 1e9;
         let glob_gb = (2 * l64.global_side_bytes) as f64 / 1e9;
-        assert!((swa_gb - 6.543).abs() < 0.01, "SWA {swa_gb}");
+        assert!((swa_gb - 1.840).abs() < 0.01, "SWA {swa_gb}");
         assert!((glob_gb - 0.980).abs() < 0.01, "global {glob_gb}");
         assert!(l64.total_bytes < 12_900_000_000);
         // BF16 global KV is 512 B/tok/side -> 3.49 GB for 64 slots
@@ -1369,7 +1395,7 @@ mod tests {
         let sops: Vec<_> = plan.iter().filter(|p| p.0 < 2).collect();
         assert_eq!(sops.len(), 39 * 2);
         for op in &sops {
-            assert_eq!(op.3, 100 * 512);
+            assert_eq!(op.3, 100 * 144);
         }
         // A prefix longer than the window copies only the newest `window` rows.
         let l2 = layout(2, 8192, 64, GlimmerKvFormat::Nvfp4);
@@ -1379,7 +1405,7 @@ mod tests {
         // 2952 % 2112 = 840, so 840..2112 and 0..840: 2 ranges per layer/side.
         assert_eq!(swa_ops.len(), 39 * 2 * 2);
         let swa_bytes: u64 = swa_ops.iter().map(|p| p.3).sum();
-        assert_eq!(swa_bytes, 39 * 2 * 2048 * 512);
+        assert_eq!(swa_bytes, 39 * 2 * 2048 * 144);
     }
 
     #[test]
@@ -1389,7 +1415,7 @@ mod tests {
             let p = l.prefix_copy_plan_from(0, 1, 5000, from).unwrap();
             p.iter().filter(|p| p.0 < 2).map(|p| p.3).sum()
         };
-        let per_row = 39 * 2 * 512;
+        let per_row = 39 * 2 * 144;
         // The plain plan is the newest window.
         let plain: u64 = l
             .prefix_copy_plan(0, 1, 5000)
