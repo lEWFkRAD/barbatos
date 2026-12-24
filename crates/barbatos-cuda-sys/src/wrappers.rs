@@ -350,12 +350,20 @@ unsafe impl Sync for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn begin_capture(stream: &CudaStream) -> Result<()> {
+        if crate::graph_rust::enabled() {
+            return unsafe { crate::graph_rust::begin_capture(stream.raw()) };
+        }
         check(unsafe { ffi::barbatos_graph_begin_capture(stream.raw()) })
     }
 
     pub fn end_capture(stream: &CudaStream) -> Result<Self> {
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
+        let raw = if crate::graph_rust::enabled() {
+            unsafe { crate::graph_rust::end_capture(stream.raw()) }?
+        } else {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
+            raw
+        };
         Ok(Self {
             raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
                 code: -1,
@@ -365,13 +373,20 @@ impl CudaGraphExec {
     }
 
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        if crate::graph_rust::enabled() {
+            return unsafe { crate::graph_rust::launch(self.raw.as_ptr(), stream.raw()) };
+        }
         check(unsafe { ffi::barbatos_graph_launch(self.raw.as_ptr(), stream.raw()) })
     }
 }
 
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
-        let _ = unsafe { ffi::barbatos_graph_destroy(self.raw.as_ptr()) };
+        if crate::graph_rust::enabled() {
+            let _ = unsafe { crate::graph_rust::destroy(self.raw.as_ptr()) };
+        } else {
+            let _ = unsafe { ffi::barbatos_graph_destroy(self.raw.as_ptr()) };
+        }
     }
 }
 
@@ -458,10 +473,16 @@ impl Drop for StreamCaptureGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let mut raw: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { ffi::barbatos_graph_end_capture(self.stream.raw(), &mut raw) };
-            if rc == 0 && !raw.is_null() {
-                let _ = unsafe { ffi::barbatos_graph_destroy(raw) };
+            if crate::graph_rust::enabled() {
+                if let Ok(raw) = unsafe { crate::graph_rust::end_capture(self.stream.raw()) } {
+                    let _ = unsafe { crate::graph_rust::destroy(raw) };
+                }
+            } else {
+                let mut raw: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { ffi::barbatos_graph_end_capture(self.stream.raw(), &mut raw) };
+                if rc == 0 && !raw.is_null() {
+                    let _ = unsafe { ffi::barbatos_graph_destroy(raw) };
+                }
             }
         }
     }
