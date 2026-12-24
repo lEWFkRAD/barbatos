@@ -3,7 +3,8 @@
 use super::*;
 use barbatos_core::glimmer::executor::plan_prefix_admit;
 use barbatos_core::glimmer::{
-    commit_step, GlimmerSlotPool, GlimmerStopConfig, GLIMMER_MIN_PREFIX_REUSE,
+    commit_step, GlimmerSlotPool, GlimmerSlotRuntime, GlimmerSlotState, GlimmerStopConfig,
+    GLIMMER_MIN_PREFIX_REUSE,
 };
 use tokio::net::TcpStream;
 
@@ -22,11 +23,25 @@ struct FakeExecutor {
     fail_next_step: Arc<AtomicBool>,
     /// Let a turn wait for a running one that reads the start of the same prompt.
     share_prefill: bool,
+    memory: Arc<FakeMemory>,
+}
+
+/// GPU memory for the KV cache, as far as the worker sees it.
+#[derive(Default)]
+struct FakeMemory {
+    /// No prompt can start beside a running turn.
+    full: AtomicBool,
+    /// The next step ends the last turn that is writing, for lack of memory.
+    starve: AtomicBool,
 }
 
 impl TurnExecutor for FakeExecutor {
     fn has_slot(&self) -> bool {
         self.pool.free_slot().is_some()
+    }
+
+    fn has_room(&self, _prompt_tokens: usize) -> bool {
+        !self.memory.full.load(Ordering::Relaxed)
     }
 
     fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)> {
@@ -54,6 +69,12 @@ impl TurnExecutor for FakeExecutor {
         if self.fail_next_step.swap(false, Ordering::Relaxed) {
             bail!("made-up failure");
         }
+        let mut starved = Vec::new();
+        if self.memory.starve.swap(false, Ordering::Relaxed) {
+            let writing = |s: &&GlimmerSlotRuntime| s.state == GlimmerSlotState::Decode;
+            starved.extend(self.pool.slots.iter().rfind(writing).map(|s| s.slot_id));
+            starved.iter().for_each(|&slot| self.cancel(slot));
+        }
         let batch = self.pool.plan_with_max_chunk(256, 64, 64);
         let mut sampled = Vec::new();
         for row in &batch.rows {
@@ -73,6 +94,7 @@ impl TurnExecutor for FakeExecutor {
         let outputs = commit_step(&mut self.pool.slots, &batch, &sampled, &stop, CTX)?;
         Ok(GlimmerStepOutput {
             outputs,
+            starved,
             ..Default::default()
         })
     }
@@ -101,6 +123,7 @@ impl TurnExecutor for FakeExecutor {
             .prefilling_turns
             .store(st.prefill, Ordering::Relaxed);
         counters.decoding_turns.store(st.decode, Ordering::Relaxed);
+        counters.kv_paged.store(true, Ordering::Relaxed);
     }
 
     fn shutdown(&mut self) {}
@@ -110,6 +133,7 @@ struct Rig {
     engine: Arc<LiveGlimmerEngine>,
     addr: SocketAddr,
     fail_next_step: Arc<AtomicBool>,
+    memory: Arc<FakeMemory>,
 }
 
 impl Rig {
@@ -130,6 +154,7 @@ impl Rig {
         share_prefill: bool,
     ) -> Self {
         let fail_next_step = Arc::new(AtomicBool::new(false));
+        let memory = Arc::new(FakeMemory::default());
         let exec = FakeExecutor {
             pool: GlimmerSlotPool::new(slots, CTX),
             cache: vec![Vec::new(); slots],
@@ -137,6 +162,7 @@ impl Rig {
             step_time: Duration::from_millis(step_ms),
             fail_next_step: Arc::clone(&fail_next_step),
             share_prefill,
+            memory: Arc::clone(&memory),
         };
         let counters = Arc::new(GlimmerLiveCounters::default());
         let (job_tx, job_rx) = std::sync::mpsc::channel();
@@ -164,6 +190,7 @@ impl Rig {
             engine,
             addr,
             fail_next_step,
+            memory,
         }
     }
 
@@ -466,6 +493,111 @@ async fn a_failed_step_is_reported_and_frees_its_slots() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_without_room_waits_but_never_forever() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let rig = Rig::new(&tok, 3, 1, babbles(&tok, ENDLESS));
+    rig.memory.full.store(true, Ordering::Relaxed);
+    // Alone, a prompt starts anyway: nothing would ever make more room for it.
+    let first = rig.open(&chat("a", true)).await;
+    rig.wait_until("writing", |s| s.decoding_turns == 1).await;
+    let second = rig.open(&chat("b", true)).await;
+    rig.wait_until("queued", |s| s.waiting_turns == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let s = rig.sessions();
+    assert_eq!((s.active_turns, s.waiting_turns), (1, 1), "a slot was free");
+
+    // It starts when the running turn ends, or when there is room beside it.
+    drop(first);
+    rig.wait_until("started", |s| s.waiting_turns == 0 && s.decoding_turns == 1)
+        .await;
+    let third = rig.open(&chat("c", true)).await;
+    rig.wait_until("queued", |s| s.waiting_turns == 1).await;
+    rig.memory.full.store(false, Ordering::Relaxed);
+    rig.wait_until("both writing", |s| s.decoding_turns == 2)
+        .await;
+    drop((second, third));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_that_start_alike_can_wait_for_memory_too() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let shared = "the quick brown fox jumps over the lazy dog ".repeat(120);
+    let shared_tokens = tok.encode(&shared, true).len() as u64;
+    let question = |i: usize| {
+        let mut body = chat(&format!("{shared}question {i}"), i % 2 == 0);
+        body["max_tokens"] = json!(12);
+        body
+    };
+    let alone = Rig::new(&tok, 1, 0, babbles(&tok, ENDLESS));
+    for room_comes_back in [false, true] {
+        let rig = Arc::new(Rig::with(&tok, 4, 2, babbles(&tok, ENDLESS), true));
+        rig.memory.full.store(true, Ordering::Relaxed);
+        let mut running = Some(rig.open(&chat("something else", true)).await);
+        rig.wait_until("writing", |s| s.decoding_turns == 1).await;
+        let asks = [0, 1, 2].map(|i| {
+            let (rig, body) = (Arc::clone(&rig), question(i));
+            tokio::spawn(async move { rig.ask(&body).await })
+        });
+        rig.wait_until("queued", |s| s.waiting_turns == 3).await;
+        if room_comes_back {
+            // One reads the shared part while the others wait for it.
+            rig.memory.full.store(false, Ordering::Relaxed);
+        } else {
+            // One after the other.
+            running = None;
+        }
+        let mut cached = Vec::new();
+        for (i, ask) in asks.into_iter().enumerate() {
+            let got = ask.await.unwrap();
+            let want = alone.ask(&question(i)).await;
+            assert_eq!(
+                (got.content, got.finish),
+                (want.content, "length".to_string())
+            );
+            cached.push(got.cached_tokens);
+        }
+        let copied = cached.iter().filter(|&&c| c + 16 >= shared_tokens).count();
+        assert_eq!(copied, 2, "all but the first copy: {cached:?}");
+        assert_eq!(rig.sessions().waiting_turns, 0);
+        drop(running);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_runs_out_of_memory_ends_alone() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    for stream in [true, false] {
+        let rig = Arc::new(Rig::new(&tok, 2, 1, babbles(&tok, ENDLESS)));
+        let other = rig.open(&chat("a", true)).await;
+        rig.wait_until("writing", |s| s.decoding_turns == 1).await;
+        let asking = Arc::clone(&rig);
+        let ask = tokio::spawn(async move { asking.ask(&chat("b", stream)).await });
+        rig.wait_until("both writing", |s| s.decoding_turns == 2)
+            .await;
+        rig.memory.starve.store(true, Ordering::Relaxed);
+        assert!(ask.await.unwrap().error, "stream={stream}");
+
+        let s = rig.sessions();
+        assert_eq!(
+            (s.decoding_turns, s.cancelled_turns),
+            (1, 0),
+            "the other one"
+        );
+        let mut short = chat("c", stream);
+        short["max_tokens"] = json!(5);
+        let a = rig.ask(&short).await;
+        assert_eq!((a.error, a.completion_tokens), (false, 5), "{a:?}");
+        drop(other);
+    }
+}
+
 #[test]
 fn turns_back_from_a_tool_call_go_first_and_the_queue_is_bounded() {
     let mut exec = FakeExecutor {
@@ -475,6 +607,7 @@ fn turns_back_from_a_tool_call_go_first_and_the_queue_is_bounded() {
         step_time: Duration::ZERO,
         fail_next_step: Arc::default(),
         share_prefill: false,
+        memory: Arc::default(),
     };
     let counters = GlimmerLiveCounters::default();
     let mut waiting = VecDeque::new();
@@ -535,6 +668,25 @@ async fn health_reports_the_time_to_the_first_text() {
     // A step takes 5 ms.
     let ms = ttft_ms().await.unwrap();
     assert!((5.0..5_000.0).contains(&ms), "{ms}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_reports_paged_memory_before_the_first_request() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let rig = Rig::new(&tok, 1, 0, babbles(&tok, 1));
+    let start = Instant::now();
+    loop {
+        let raw = http_get_raw(rig.addr, "/health").await;
+        let (_, payload) = strip_http_headers_and_unchunk(&raw);
+        let health: Value = serde_json::from_str(&payload).unwrap();
+        if health["kv_mapped_mib"] == 0 {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "{health}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 #[test]
