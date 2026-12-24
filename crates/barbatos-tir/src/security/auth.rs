@@ -212,6 +212,18 @@ impl TirSecurityGate {
         self.expected_token.is_some()
     }
 
+    /// Whether `other` holds the same token as this gate (constant-time). Used at start-up to
+    /// refuse a remote-worker token that is a copy of the host kernel token.
+    pub fn same_token_as(&self, other: &TirSecurityGate) -> bool {
+        match (
+            self.expected_token.as_deref(),
+            other.expected_token.as_deref(),
+        ) {
+            (Some(a), Some(b)) => self.constant_time_token_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Enforce all three Tier-1 locks:
     /// 1. Configured non-empty kernel token.
     /// 2. Strict loopback peer IP (`127.0.0.0/8`, `::1`, or `::ffff:127.x`) AND zero proxy/forwarding headers.

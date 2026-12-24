@@ -2,6 +2,7 @@
 //! (CUDA SM 8.6..12.0 & Apple Silicon Metal).
 
 pub mod ffi;
+pub mod graph_rust;
 pub mod ptx_compat;
 #[cfg(feature = "rust-kernels")]
 pub mod rk;
