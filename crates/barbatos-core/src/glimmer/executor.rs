@@ -189,34 +189,81 @@ pub fn df2_tail_recovery_start(
     Some(new_start)
 }
 
-/// Decide whether a normal forward batch should capture/commit DFlash-2 taps.
-///
-/// Tap commit (`commit_taps_tap_major`) and the 5-layer tap D2D memcpy are pure
-/// overhead on high-concurrency decode, while only batches of at most
-/// `dflash2_max_b` active slots can ever speculate. Returns `true` only when a
-/// drafter is loaded, at least one slot is active, and the active-slot count
-/// fits the speculative batch cap.
-#[inline]
-pub fn should_commit_dflash2_taps(has_df2: bool, n_active: usize, max_b: usize) -> bool {
-    has_df2 && n_active >= 1 && max_b >= 1 && n_active <= max_b
-}
-
 /// Decide whether a normal `step_normal` batch should commit DFlash-2 taps to
 /// the drafter ring. Requires base-model execution (`overlay_id == 0`) so
 /// LoRA-active steps never populate or commit stale taps onto ring slots.
+///
+/// The number of running chats does not matter. A chat that misses one commit
+/// cannot draft again before its turn ends, and it stops drafting for every
+/// chat beside it, so steps above the speculative batch cap commit as well.
 #[inline]
 pub fn should_commit_dflash2_taps_for_batch(
     has_df2: bool,
-    n_active: usize,
-    n_prefill: usize,
-    max_b: usize,
     any_ring_slot: bool,
     overlay_id: u64,
 ) -> bool {
-    should_commit_dflash2_taps(has_df2, n_active, max_b)
-        && n_prefill <= max_b
-        && any_ring_slot
-        && overlay_id == 0
+    has_df2 && any_ring_slot && overlay_id == 0
+}
+
+/// What one slot's rows in a normal step add to its drafter ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TapCommit {
+    slot: usize,
+    /// Position of the slot's first row, where its ring continues.
+    pos: usize,
+    /// Leading rows that later rows of the same prompt overwrite. They only count.
+    skip: usize,
+    /// Rows to write after those.
+    rows: usize,
+    /// Index of the slot's first row in the batch.
+    row0: usize,
+}
+
+/// Work out the ring commits of a normal step and mark the slots that cannot follow it.
+/// `committed` holds the length of each drafter ring, so slots past its end have none.
+fn plan_tap_commits(
+    batch: &GlimmerStepBatch,
+    slots: &[GlimmerSlotRuntime],
+    committed: &[usize],
+    ring_cap: usize,
+    synced: &mut [bool],
+) -> Vec<TapCommit> {
+    let mut commits = Vec::new();
+    let mut row0 = 0usize;
+    for seg in batch.rows.chunk_by(|a, b| a.slot == b.slot) {
+        let (slot, pos, n) = (seg[0].slot, seg[0].pos as usize, seg.len());
+        let first_row = row0;
+        row0 += n;
+        if !synced[slot] {
+            continue;
+        }
+        let Some(&committed) = committed.get(slot) else {
+            // Slots without a ring run normal target decode. Speculation must never pick them.
+            synced[slot] = false;
+            continue;
+        };
+        if committed < pos {
+            // Drafter lost this slot's context (e.g. failed commit); skip rather than
+            // poison the target step.
+            tracing::warn!(
+                slot,
+                committed,
+                pos_start = pos,
+                "glimmer dflash2 tap commit skipped: committed length behind slot position"
+            );
+            synced[slot] = false;
+            continue;
+        }
+        let s = &slots[slot];
+        let live_from = if s.state == GlimmerSlotState::Decode {
+            0
+        } else {
+            s.prompt.len().saturating_sub(ring_cap)
+        };
+        let skip = live_from.saturating_sub(pos).min(n);
+        commits.push(TapCommit { slot, pos, skip, rows: n - skip, row0: first_row });
+    }
+    commits
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +555,8 @@ mod checkpoint;
 mod paging;
 pub use checkpoint::prompt_checkpoint_counts;
 pub use paging::GLIMMER_KV_MIN_FREE_ENV;
+#[cfg(test)]
+mod drafter_tests;
 #[cfg(test)]
 mod reuse_tests;
 
@@ -2246,9 +2295,9 @@ pub struct GlimmerExecutor {
     pub interleaved_spec_steps: u64,
     pub interleaved_prefill_steps: u64,
     /// Per-slot flag: true when the drafter context ring exactly matches the
-    /// slot's `pos`. High-batch steps (`n_active > dflash2_max_b`) skip tap
-    /// capture/commit and clear this flag; `can_speculate_batch` then skips
-    /// the slot until it is re-admitted.
+    /// slot's `pos`. Slots without a ring, LoRA turns and rings that lost their
+    /// place clear this flag; `can_speculate_batch` then drafts for nobody
+    /// until that turn ends.
     pub slot_df2_synced: Vec<bool>,
     /// Live `BARBRSI3` dense LoRA overlay registry (`overlay_id = 0` is base).
     pub overlay_registry: Arc<DenseOverlayRegistry>,
@@ -2730,8 +2779,8 @@ impl GlimmerExecutor {
             let committed_lens: Vec<usize> = (0..self.config.max_slots)
                 .map(|s| {
                     if s < self.slot_df2_synced.len() && !self.slot_df2_synced[s] {
-                        // High-batch tap capture was skipped: the drafter ring
-                        // is behind the slot position, so never speculate it.
+                        // The drafter ring does not follow this slot's position,
+                        // so never speculate it.
                         usize::MAX
                     } else {
                         self.dflash2
@@ -2802,11 +2851,12 @@ impl GlimmerExecutor {
         self.check_mapped(batch.rows.iter().map(|r| (r.slot, r.pos)))?;
         self.scratch.validate_batch(rows, n_sample)?;
 
-        // DFlash-2 tap policy: only low-batch steps (<= dflash2_max_b active
-        // slots and prefill slots) capture and commit taps. High-batch steps
-        // skip the 5-layer tap memcpy and tap commit entirely, marking those
-        // slots unsynced so speculation skips them until re-admission.
-        let (n_active_slots, n_prefill_slots) = batch_slot_counts(&batch);
+        // DFlash-2 tap policy: every base-model step with a ring-backed slot
+        // captures and commits taps, also above the speculative cap, so that
+        // drafting resumes on the first step at or below it. Above the cap one
+        // commit covers all slots, because a commit per slot would read the
+        // drafter weights once per chat.
+        let one_commit = batch_slot_counts(&batch).0 > self.dflash2_max_b;
         let has_df2_taps = self.dflash2.is_some() && self.scratch.tap_out.is_some();
         let ring_slots = self
             .dflash2
@@ -2834,18 +2884,15 @@ impl GlimmerExecutor {
             let live_from = s.prompt.len().saturating_sub(ring_cap);
             s.state == GlimmerSlotState::Decode || (r.pos.max(0) as usize) >= live_from
         });
-        // The normal tap writer walks contiguous segments independently.
-        // Never invalidate synced rings just because the verify cap is exceeded.
-        let commit_taps = (interleaved && has_df2_taps)
-            || should_commit_dflash2_taps_for_batch(
-                has_df2_taps,
-                n_active_slots,
-                n_prefill_slots,
-                self.dflash2_max_b,
-                any_ring_slot,
-                batch.overlay_id,
-            );
+        let commit_taps =
+            should_commit_dflash2_taps_for_batch(has_df2_taps, any_ring_slot, batch.overlay_id);
         let suppress_taps = has_df2_taps && (!commit_taps || !any_live_tap_row);
+
+        if one_commit && commit_taps {
+            // The shared commit refills pinned host rows that the previous step's commit
+            // may still have to read.
+            self.stream.sync()?;
+        }
 
         let tokens = batch.tokens();
         let slot_ids = batch.slot_ids();
@@ -3090,10 +3137,10 @@ impl GlimmerExecutor {
         }
         fwd_result?;
 
-        // ---- Commit DFlash-2 taps (low batch, ring-backed slots only) ----
+        // ---- Commit DFlash-2 taps (ring-backed slots only) ----
         if has_df2_taps {
             if commit_taps {
-                self.commit_dflash2_taps_for_batch(&batch)?;
+                self.commit_dflash2_taps_for_batch(&batch, one_commit)?;
             } else {
                 for r in &batch.rows {
                     if r.slot < self.slot_df2_synced.len() {
@@ -3166,99 +3213,39 @@ impl GlimmerExecutor {
     /// Segment rows are contiguous in the flat batch with absolute positions
     /// `row0.pos + j`, so `commit_taps_tap_major(slot, pos_start, n, tap_out,
     /// scratch.max_rows, row0)` advances `df2.slot_committed_len(slot)` by `n`
-    /// to exactly `slot_rt.pos` after [`commit_step`].
-    fn commit_dflash2_taps_for_batch(&mut self, batch: &GlimmerStepBatch) -> Result<()> {
-        if self.dflash2.is_none() || self.scratch.tap_out.is_none() {
+    /// to exactly `slot_rt.pos` after [`commit_step`]. `one_commit` sends all segments in one
+    /// pass over the drafter weights instead of one pass each.
+    fn commit_dflash2_taps_for_batch(
+        &mut self,
+        batch: &GlimmerStepBatch,
+        one_commit: bool,
+    ) -> Result<()> {
+        let (Some(df2), Some(tap_out)) = (self.dflash2.as_mut(), self.scratch.tap_out.as_ref())
+        else {
             return Ok(());
-        }
+        };
         let tap_stride = self.scratch.max_rows;
-        let mut i = 0usize;
-        while i < batch.rows.len() {
-            let slot = batch.rows[i].slot;
-            let mut j = i + 1;
-            while j < batch.rows.len() && batch.rows[j].slot == slot {
-                j += 1;
+        let commits = plan_tap_commits(
+            batch,
+            &self.pool.slots,
+            df2.slot_committed_slice(),
+            df2.ring_cap(),
+            &mut self.slot_df2_synced,
+        );
+        let mut segments = Vec::with_capacity(commits.len());
+        for c in &commits {
+            // Drop stale extra rows from an abandoned speculative step.
+            df2.rollback_slot(c.slot, c.pos)?;
+            df2.advance_committed_only(c.slot, c.pos, c.skip)?;
+            if c.rows > 0 {
+                segments.push((c.slot, c.pos + c.skip, c.rows, c.row0 + c.skip));
             }
-            let n_tokens = j - i;
-            let pos_start = batch.rows[i].pos as usize;
-            if slot < self.slot_df2_synced.len() && !self.slot_df2_synced[slot] {
-                i = j;
-                continue;
-            }
-            if let Some(df2) = self.dflash2.as_mut() {
-                if slot >= df2.ring_slots() {
-                    // Out-of-ring slots run normal target decode with zero
-                    // drafter work; make sure speculation never picks them.
-                    if slot < self.slot_df2_synced.len() {
-                        self.slot_df2_synced[slot] = false;
-                    }
-                    i = j;
-                    continue;
-                }
-                let committed = df2.committed_len(slot);
-                let effective_pos = if committed == pos_start {
-                    Some(pos_start)
-                } else if committed > pos_start {
-                    // Stale extra rows from an abandoned speculative step:
-                    // roll back logically to the scheduler's position.
-                    df2.rollback_slot(slot, pos_start)?;
-                    Some(pos_start)
-                } else {
-                    // Drafter lost this slot's context (e.g. failed commit);
-                    // skip rather than poison the target step.
-                    tracing::warn!(
-                        slot,
-                        committed,
-                        pos_start,
-                        "glimmer dflash2 tap commit skipped: committed length behind slot position"
-                    );
-                    None
-                };
-                if let (Some(pos0), Some(tap_out)) = (effective_pos, self.scratch.tap_out.as_ref()) {
-                    let ring_cap = df2.ring_cap();
-                    let s = &self.pool.slots[slot];
-                    let live_from = if s.state == GlimmerSlotState::Decode {
-                        0
-                    } else {
-                        s.prompt.len().saturating_sub(ring_cap)
-                    };
-                    let seg_end = pos0 + n_tokens;
-                    if seg_end <= live_from {
-                        // Entire chunk is older than `prompt_len - ring_cap`: logically advance
-                        // without running wasted DFlash-2 projections (all entries will be overwritten).
-                        df2.advance_committed_only(slot, pos0, n_tokens)?;
-                    } else if pos0 < live_from {
-                        // Chunk straddles the live boundary: fast-forward dead head, commit live tail.
-                        let skip = live_from - pos0;
-                        df2.advance_committed_only(slot, pos0, skip)?;
-                        df2.commit_taps_tap_major(
-                            slot,
-                            live_from,
-                            n_tokens - skip,
-                            tap_out,
-                            tap_stride,
-                            i + skip,
-                            &self.stream,
-                        )?;
-                    } else {
-                        df2.commit_taps_tap_major(
-                            slot,
-                            pos0,
-                            n_tokens,
-                            tap_out,
-                            tap_stride,
-                            i,
-                            &self.stream,
-                        )?;
-                    }
-                    if slot < self.slot_df2_synced.len() {
-                        self.slot_df2_synced[slot] = true;
-                    }
-                } else if slot < self.slot_df2_synced.len() {
-                    self.slot_df2_synced[slot] = false;
-                }
-            }
-            i = j;
+        }
+        if one_commit {
+            return df2.commit_taps_tap_major_batch(&segments, tap_out, tap_stride, &self.stream);
+        }
+        for (slot, pos, rows, row0) in segments {
+            df2.commit_taps_tap_major(slot, pos, rows, tap_out, tap_stride, row0, &self.stream)?;
         }
         Ok(())
     }
@@ -4620,23 +4607,6 @@ mod tests {
     }
 
     #[test]
-    fn should_commit_dflash2_taps_only_for_low_batches() {
-        assert!(!should_commit_dflash2_taps(false, 1, 16));
-        assert!(!should_commit_dflash2_taps(true, 0, 16));
-        assert!(!should_commit_dflash2_taps(true, 1, 0));
-        for n in 1..=16usize {
-            assert!(
-                should_commit_dflash2_taps(true, n, 16),
-                "n={n} <= max_b=16 must commit"
-            );
-        }
-        assert_eq!(should_commit_dflash2_taps(true, 16, 16), true);
-        assert_eq!(should_commit_dflash2_taps(true, 17, 16), false);
-        assert_eq!(should_commit_dflash2_taps(true, 64, 16), false);
-        assert_eq!(should_commit_dflash2_taps(true, 512, 16), false);
-    }
-
-    #[test]
     fn planner_clamps_prefill_chunk_to_compact_swa_ring_headroom() {
         use super::super::kv_pool::{swa_cap_compact, validate_swa_ring_invariant};
         let window = 2048usize;
@@ -5564,17 +5534,15 @@ mod tests {
 
     #[test]
     fn dflash2_commit_taps_requires_base_overlay_id() {
-        // Low-batch step touching a ring slot commits taps only when overlay_id == 0.
-        assert!(should_commit_dflash2_taps_for_batch(true, 1, 1, 4, true, 0));
-        assert!(should_commit_dflash2_taps_for_batch(true, 4, 2, 4, true, 0));
+        // A step that touches a ring slot commits taps only when overlay_id == 0.
+        assert!(should_commit_dflash2_taps_for_batch(true, true, 0));
 
         // Any LoRA overlay step must NOT commit stale taps onto ring slots.
-        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 0, 4, true, 1));
-        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 1, 4, true, 1));
-        assert!(!should_commit_dflash2_taps_for_batch(true, 2, 1, 4, true, 42));
+        assert!(!should_commit_dflash2_taps_for_batch(true, true, 1));
+        assert!(!should_commit_dflash2_taps_for_batch(true, true, 42));
 
-        // Non-ring or over-budget steps still stay false even on base.
-        assert!(!should_commit_dflash2_taps_for_batch(true, 1, 1, 4, false, 0));
-        assert!(!should_commit_dflash2_taps_for_batch(true, 5, 1, 4, true, 0));
+        // Without a drafter or a ring slot there is nothing to commit.
+        assert!(!should_commit_dflash2_taps_for_batch(false, true, 0));
+        assert!(!should_commit_dflash2_taps_for_batch(true, false, 0));
     }
 }
