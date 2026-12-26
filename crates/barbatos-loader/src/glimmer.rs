@@ -158,7 +158,10 @@ impl GlimmerModelGeometry {
             }
         }
         if !(self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.0) {
-            bail!("rms_norm_eps = {} must be finite and > 0", self.rms_norm_eps);
+            bail!(
+                "rms_norm_eps = {} must be finite and > 0",
+                self.rms_norm_eps
+            );
         }
         if !(self.post_norm_eps.is_finite() && self.post_norm_eps > 0.0) {
             bail!(
@@ -191,10 +194,7 @@ impl GlimmerModelGeometry {
             ("pad_token_id", self.pad_token_id),
         ] {
             if id < 0 || id as usize >= self.n_vocab {
-                bail!(
-                    "{name} = {id} is out of vocab range 0..{}",
-                    self.n_vocab
-                );
+                bail!("{name} = {id} is out of vocab range 0..{}", self.n_vocab);
             }
         }
         if self.bos_token_id == self.eos_token_id
@@ -312,16 +312,18 @@ fn req_usize(g: &Value, meta: &Value, keys: &[&str], label: &str) -> Result<usiz
 
 fn opt_usize(g: &Value, meta: &Value, keys: &[&str], default: usize) -> Result<usize> {
     match first_value(g, meta, keys) {
-        Some(v) => as_usize(v)
-            .ok_or_else(|| anyhow!("invalid Muse-Glimmer geometry key '{keys:?}'")),
+        Some(v) => {
+            as_usize(v).ok_or_else(|| anyhow!("invalid Muse-Glimmer geometry key '{keys:?}'"))
+        }
         None => Ok(default),
     }
 }
 
 fn opt_f32(g: &Value, meta: &Value, keys: &[&str], default: f32) -> Result<f32> {
     match first_value(g, meta, keys) {
-        Some(v) => as_f32(v)
-            .ok_or_else(|| anyhow!("invalid Muse-Glimmer geometry float key '{keys:?}'")),
+        Some(v) => {
+            as_f32(v).ok_or_else(|| anyhow!("invalid Muse-Glimmer geometry float key '{keys:?}'"))
+        }
         None => Ok(default),
     }
 }
@@ -338,8 +340,8 @@ fn parse_scale_map(v: Option<&Value>, label: &str) -> Result<BTreeMap<String, f3
         .as_object()
         .ok_or_else(|| anyhow!("{label} must be a JSON object mapping tensor name -> f32"))?;
     for (name, val) in obj {
-        let scale = as_f32(val)
-            .ok_or_else(|| anyhow!("{label}['{name}'] is not a numeric scale"))?;
+        let scale =
+            as_f32(val).ok_or_else(|| anyhow!("{label}['{name}'] is not a numeric scale"))?;
         out.insert(name.clone(), scale);
     }
     Ok(out)
@@ -379,11 +381,7 @@ pub fn parse_glimmer_geometry(meta: &Value) -> Result<GlimmerModelGeometry> {
     let n_head = req_usize(
         g,
         meta,
-        &[
-            "n_head",
-            "num_attention_heads",
-            "attention.head_count",
-        ],
+        &["n_head", "num_attention_heads", "attention.head_count"],
         "n_head",
     )?;
     let n_head_kv = req_usize(
@@ -396,12 +394,7 @@ pub fn parse_glimmer_geometry(meta: &Value) -> Result<GlimmerModelGeometry> {
         ],
         "n_head_kv",
     )?;
-    let head_dim = req_usize(
-        g,
-        meta,
-        &["head_dim", "attention.key_length"],
-        "head_dim",
-    )?;
+    let head_dim = req_usize(g, meta, &["head_dim", "attention.key_length"], "head_dim")?;
     let sliding_window = opt_usize(
         g,
         meta,
@@ -445,9 +438,8 @@ pub fn parse_glimmer_geometry(meta: &Value) -> Result<GlimmerModelGeometry> {
             .ok_or_else(|| anyhow!("layer_rope_theta must be a numeric array"))?;
         let mut out = Vec::with_capacity(arr.len());
         for (i, v) in arr.iter().enumerate() {
-            let x = as_f32(v).ok_or_else(|| {
-                anyhow!("layer_rope_theta[{i}] is not a numeric value")
-            })?;
+            let x =
+                as_f32(v).ok_or_else(|| anyhow!("layer_rope_theta[{i}] is not a numeric value"))?;
             out.push(x);
         }
         out
@@ -475,8 +467,7 @@ pub fn parse_glimmer_geometry(meta: &Value) -> Result<GlimmerModelGeometry> {
     let post_norm_eps = opt_f32(g, meta, &["post_norm_eps"], 1e-8)?;
     let qk_scale_factor = opt_f32(g, meta, &["qk_scale_factor"], 3.87)?;
     let output_multiplier = opt_f32(g, meta, &["output_multiplier"], 0.19611613513818404)?;
-    let final_logit_softcapping =
-        opt_f32(g, meta, &["final_logit_softcapping"], 20.0)?;
+    let final_logit_softcapping = opt_f32(g, meta, &["final_logit_softcapping"], 20.0)?;
 
     let tok = |key: &str, default: i32| -> i32 {
         first_value(g, meta, &[key])

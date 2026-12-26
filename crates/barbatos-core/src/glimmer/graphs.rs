@@ -525,10 +525,7 @@ mod tests {
                 ablation: true,
                 ..base
             },
-            GlimmerGraphFlags {
-                taps: true,
-                ..base
-            },
+            GlimmerGraphFlags { taps: true, ..base },
             GlimmerGraphFlags {
                 fused_qkvg: true,
                 ..base
@@ -565,12 +562,18 @@ mod tests {
 
     #[test]
     fn detect_uniform_fa2_run_len_handles_decode_verify_and_irregular() {
-        assert_eq!(detect_uniform_fa2_run_len(&[0, 1, 2], &[10, 200, 90000]), Some(1));
+        assert_eq!(
+            detect_uniform_fa2_run_len(&[0, 1, 2], &[10, 200, 90000]),
+            Some(1)
+        );
         let s13 = vec![2i32; 13];
         let p13: Vec<i32> = (90000..90013).collect();
         assert_eq!(detect_uniform_fa2_run_len(&s13, &p13), Some(13));
         assert_eq!(
-            detect_uniform_fa2_run_len(&[0, 0, 0, 0, 5, 5, 5, 5], &[10, 11, 12, 13, 80, 81, 82, 83]),
+            detect_uniform_fa2_run_len(
+                &[0, 0, 0, 0, 5, 5, 5, 5],
+                &[10, 11, 12, 13, 80, 81, 82, 83]
+            ),
             Some(4)
         );
         assert_eq!(

@@ -83,7 +83,11 @@ pub fn nearest_neighbors(query: &[f32], candidates: &[Vec<f32>], k: usize) -> Ve
         .enumerate()
         .map(|(i, c)| (i, cosine_similarity(query, c)))
         .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     scored.into_iter().take(k).map(|(i, _)| i).collect()
 }
 
@@ -246,7 +250,12 @@ pub const NATIVE_MODEL_ID: &str = "qwen3-embedding-4b";
 impl EmbeddingsConfig {
     pub fn from_env() -> Self {
         let enabled = std::env::var("BARBATOS_EMBEDDINGS_ENABLED")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
             .unwrap_or(true);
         let model_path = std::env::var("BARBATOS_EMBEDDINGS_MODEL_PATH")
             .ok()
@@ -267,7 +276,12 @@ impl EmbeddingsConfig {
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_INPUTS);
-        Self { enabled, model_id, max_inputs, model_path }
+        Self {
+            enabled,
+            model_id,
+            max_inputs,
+            model_path,
+        }
     }
 
     pub fn dims_from_env() -> usize {
@@ -548,10 +562,7 @@ pub fn build_response(
     let mut vectors = lane.encode(&refs);
     let dims = if let Some(d) = requested_dimensions {
         if d == 0 || d > lane.dims() {
-            return Err(format!(
-                "dimensions must be between 1 and {}",
-                lane.dims()
-            ));
+            return Err(format!("dimensions must be between 1 and {}", lane.dims()));
         }
         d
     } else {
@@ -648,8 +659,7 @@ mod tests {
             batch.inputs().unwrap(),
             vec!["a".to_string(), "b c".to_string()]
         );
-        let bad: EmbeddingsRequest =
-            serde_json::from_value(json_like(r#"{"input":[1]}"#)).unwrap();
+        let bad: EmbeddingsRequest = serde_json::from_value(json_like(r#"{"input":[1]}"#)).unwrap();
         assert!(bad.inputs().is_err());
         let empty: EmbeddingsRequest =
             serde_json::from_value(json_like(r#"{"input":"  "}"#)).unwrap();
@@ -666,7 +676,12 @@ mod tests {
         let inputs = vec!["hello world".to_string()];
         let resp = build_response(&l, &inputs, Some(16)).unwrap();
         assert_eq!(resp.data[0].embedding.len(), 16);
-        let norm: f32 = resp.data[0].embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm: f32 = resp.data[0]
+            .embedding
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            .sqrt();
         assert!((norm - 1.0).abs() < 1e-4);
         assert!(build_response(&l, &inputs, Some(65)).is_err());
         assert!(build_response(&l, &inputs, Some(0)).is_err());

@@ -20,10 +20,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use barbatos_core::dsv41::{
     default_max_slots_for_context, fp8_kv_bytes_per_session, parse_prefill_chunk, plan_expert_tier,
-    Dsv41Executor, Dsv41ExecutorConfig, Dsv41DsparkTelemetry, Dsv41KvFormat, Dsv41SamplingParams, Dsv41StopReason,
-    Dsv41Weights, Dsv41WeightsConfig, ExpertProfile, ExpertQuant, Priority, SlotPool,
-    SlotPoolConfig, TierBudget, ZipfParams,
-    DSV41_DEFAULT_PREFILL_CHUNK, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
+    Dsv41DsparkTelemetry, Dsv41Executor, Dsv41ExecutorConfig, Dsv41KvFormat, Dsv41SamplingParams,
+    Dsv41StopReason, Dsv41Weights, Dsv41WeightsConfig, ExpertProfile, ExpertQuant, Priority,
+    SlotPool, SlotPoolConfig, TierBudget, ZipfParams, DSV41_DEFAULT_PREFILL_CHUNK, DSV41_MAX_ROWS,
+    DSV41_MAX_SLOTS,
 };
 use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::{
@@ -151,9 +151,7 @@ impl Dsv41ServeConfig {
                 }
                 "1" | "true" | "on" | "yes" | "auto" => {
                     cfg.enable_dspark = true;
-                    cfg.dspark_path = Some(PathBuf::from(
-                        "/data/packs/dspark32-nvfp4.basalt",
-                    ));
+                    cfg.dspark_path = Some(PathBuf::from("/data/packs/dspark32-nvfp4.basalt"));
                 }
                 _ => {
                     cfg.enable_dspark = true;
@@ -172,9 +170,7 @@ impl Dsv41ServeConfig {
                 match normalize_moe_mode(trimmed) {
                     Some(mode) => cfg.moe_mode = mode.to_string(),
                     None => {
-                        tracing::warn!(
-                            "unknown BARBATOS_DSV41_MOE_MODE={trimmed:?}; using staged"
-                        );
+                        tracing::warn!("unknown BARBATOS_DSV41_MOE_MODE={trimmed:?}; using staged");
                         cfg.moe_mode = "staged".to_string();
                     }
                 }
@@ -275,9 +271,15 @@ pub fn inspect_dsv41_pack(pack: &BasaltContainer) -> Result<Dsv41PackReport> {
             }
             for e in 0..geom.n_expert {
                 if let Some(desc) = pack.expert_descriptor(l, e) {
-                    *hist.entry(quant_label(desc.gate_type).to_string()).or_insert(0) += 1;
-                    *hist.entry(quant_label(desc.up_type).to_string()).or_insert(0) += 1;
-                    *hist.entry(quant_label(desc.down_type).to_string()).or_insert(0) += 1;
+                    *hist
+                        .entry(quant_label(desc.gate_type).to_string())
+                        .or_insert(0) += 1;
+                    *hist
+                        .entry(quant_label(desc.up_type).to_string())
+                        .or_insert(0) += 1;
+                    *hist
+                        .entry(quant_label(desc.down_type).to_string())
+                        .or_insert(0) += 1;
                     total_exp_bytes += desc.blob_bytes;
                 }
             }
@@ -562,7 +564,10 @@ impl LiveDsv41Engine {
                     Some(prof)
                 }
                 Err(e) => {
-                    tracing::warn!("ignoring invalid DeepSeek-V4.1 profile {}: {e}", p.display());
+                    tracing::warn!(
+                        "ignoring invalid DeepSeek-V4.1 profile {}: {e}",
+                        p.display()
+                    );
                     None
                 }
             },
@@ -629,8 +634,8 @@ impl LiveDsv41Engine {
                 let (pack, wcfg, max_ctx, max_slots, chunk, eos_id, profile_path, total_experts) =
                     load_stream_cfg;
                 let init_res: Result<(Dsv41Executor, usize, usize)> = (|| {
-                    let _gpu = barbatos_cuda_sys::init_device(0)
-                        .context("initializing CUDA device 0")?;
+                    let _gpu =
+                        barbatos_cuda_sys::init_device(0).context("initializing CUDA device 0")?;
                     let load_stream = CudaStream::new()?;
                     let weights = Dsv41Weights::load(pack, wcfg, &load_stream)?;
                     let hot_vram = weights.tier_manager.plan.hot_experts_total;
@@ -740,7 +745,9 @@ impl Dsv41SessionEngine for LiveDsv41Engine {
             dspark_loaded: self.counters.dspark_loaded.load(Ordering::Relaxed),
             dspark_draft_rounds: self.counters.dspark_draft_rounds.load(Ordering::Relaxed),
             dspark_mean_accept: f64::from_bits(
-                self.counters.dspark_mean_accept_bits.load(Ordering::Relaxed),
+                self.counters
+                    .dspark_mean_accept_bits
+                    .load(Ordering::Relaxed),
             ),
             dspark_auto_off_steps: self.counters.dspark_auto_off_steps.load(Ordering::Relaxed),
             dspark_v2: full.v2,
@@ -796,7 +803,10 @@ fn run_live_dsv41_worker(
 
     while !counters.shutdown.load(Ordering::Relaxed) {
         // 0. Honor a requested DSpark phase-counter reset from the router.
-        if counters.dspark_reset_requested.swap(false, Ordering::Relaxed) {
+        if counters
+            .dspark_reset_requested
+            .swap(false, Ordering::Relaxed)
+        {
             exec.dspark_reset_phase();
             let full = exec.dspark_telemetry_full();
             refresh_dspark_counters(&counters, &full);
@@ -837,12 +847,16 @@ fn run_live_dsv41_worker(
                     );
                 }
                 Err(e) => {
-                    let _ = job.tx.send(Dsv41EngineEvent::Error(format!("admit failed: {e}")));
+                    let _ = job
+                        .tx
+                        .send(Dsv41EngineEvent::Error(format!("admit failed: {e}")));
                 }
             }
         }
         pending = still_pending;
-        counters.active_sessions.store(active.len(), Ordering::Relaxed);
+        counters
+            .active_sessions
+            .store(active.len(), Ordering::Relaxed);
 
         if active.is_empty() {
             continue;
@@ -880,7 +894,9 @@ fn run_live_dsv41_worker(
                 .store(es.l1_cache_hits, Ordering::Relaxed);
         }
         let pcie_deduped_miss_pairs: u64 = if exec.weights.config.zero_copy_grouped {
-            exec.scratch.grouped_ws.read_cold_expert_reads(&exec.stream_a)
+            exec.scratch
+                .grouped_ws
+                .read_cold_expert_reads(&exec.stream_a)
         } else {
             exec.weights
                 .staging_rings()
@@ -918,9 +934,7 @@ fn run_live_dsv41_worker(
                 if !piece.is_empty() {
                     let (emit, matched_stop) =
                         filter_dsv41_stop_piece(&mut sess.stop_pending, &piece, &sess.stop);
-                    if !emit.is_empty()
-                        && sess.tx.send(Dsv41EngineEvent::Token(emit)).is_err()
-                    {
+                    if !emit.is_empty() && sess.tx.send(Dsv41EngineEvent::Token(emit)).is_err() {
                         client_disconnected = true;
                         hit_stop = true;
                         break;
@@ -976,7 +990,9 @@ fn run_live_dsv41_worker(
                 counters.completed_turns.fetch_add(1, Ordering::Relaxed);
             }
         }
-        counters.active_sessions.store(active.len(), Ordering::Relaxed);
+        counters
+            .active_sessions
+            .store(active.len(), Ordering::Relaxed);
     }
 
     exec.shutdown();
@@ -1164,7 +1180,13 @@ fn emit_parse_event_chunks(
             obj.insert("role".to_string(), json!("assistant"));
             *emitted_role = true;
         }
-        out.push(sse_chunk_json(req_id, created, model, Value::Object(obj), None));
+        out.push(sse_chunk_json(
+            req_id,
+            created,
+            model,
+            Value::Object(obj),
+            None,
+        ));
     };
 
     match ev {
@@ -1217,11 +1239,7 @@ fn emit_parse_event_chunks(
 
 /// Buffer decoded text against configured `stop` sequences so no stop sequence (or
 /// partial prefix that turns into a stop sequence) is ever emitted to clients.
-fn filter_dsv41_stop_piece(
-    pending: &mut String,
-    piece: &str,
-    stops: &[String],
-) -> (String, bool) {
+fn filter_dsv41_stop_piece(pending: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
     let has_stop = stops.iter().any(|s| !s.is_empty());
     if !has_stop {
         return (piece.to_string(), false);
@@ -1352,22 +1370,19 @@ async fn handle_chat_completions(
     State(state): State<Dsv41RouterState>,
     Json(req): Json<Dsv41ChatRequest>,
 ) -> Response {
-    let (engine_req, _opts) = match translate_chat_request(
-        &req,
-        state.engine.tokenizer(),
-        state.engine.max_ctx(),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_request_error",
-                e.to_string(),
-            )
-            .into_response();
-        }
-    };
+    let (engine_req, _opts) =
+        match translate_chat_request(&req, state.engine.tokenizer(), state.engine.max_ctx()) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_request_error",
+                    e.to_string(),
+                )
+                .into_response();
+            }
+        };
 
     let thinking_hint = engine_req.thinking;
     let is_stream = req.stream.unwrap_or(false);
@@ -1508,11 +1523,11 @@ async fn handle_chat_completions(
         const THINK_OPEN: &str = "<think>";
 
         let ensure_and_feed = |piece: &str,
-                                   parser: &mut Option<Dsv41StreamParser>,
-                                   lead_buf: &mut String,
-                                   emitted_role: &mut bool,
-                                   saw_tool_call: &mut bool,
-                                   chunk_buf: &mut Vec<String>| {
+                               parser: &mut Option<Dsv41StreamParser>,
+                               lead_buf: &mut String,
+                               emitted_role: &mut bool,
+                               saw_tool_call: &mut bool,
+                               chunk_buf: &mut Vec<String>| {
             if let Some(p) = parser.as_mut() {
                 for ev in p.feed(piece) {
                     emit_parse_event_chunks(
@@ -1840,9 +1855,13 @@ mod tests {
             self.active.fetch_add(1, Ordering::Relaxed);
             let prompt_len = req.prompt_tokens.len();
             // Decode prompt to extract caller marker (`S0`..`S7`) so test proves zero cross-session bleed.
-            let decoded = self
-                .tokenizer
-                .decode(&req.prompt_tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(), false);
+            let decoded = self.tokenizer.decode(
+                &req.prompt_tokens
+                    .iter()
+                    .map(|&t| t as u32)
+                    .collect::<Vec<_>>(),
+                false,
+            );
             let tag = (0..16)
                 .find_map(|i| {
                     let needle = format!("SESS{i:02}");
@@ -1908,7 +1927,10 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
             let mut out = String::new();
             let mut rest = body;
             while let Some((sz_line, after)) = rest.split_once("\r\n") {
@@ -1972,7 +1994,8 @@ mod tests {
         assert_eq!(tcs.len(), 2);
         assert_eq!(tcs[0]["function"]["name"], "read_file");
         assert_eq!(tcs[1]["function"]["name"], "calc");
-        let a0: Value = serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let a0: Value =
+            serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(a0["path"], "/tmp/SESS07.txt");
 
         srv.abort();
@@ -2053,8 +2076,16 @@ mod tests {
                 assert!(saw_done, "{tag} missing [DONE]");
                 assert!(saw_usage, "{tag} missing usage chunk");
                 assert_eq!(finish_reason, "tool_calls", "{tag} finish_reason");
-                assert_eq!(reasoning, format!("plan for {tag}"), "{tag} reasoning bleed");
-                assert_eq!(content, format!("Running tools for {tag}."), "{tag} content bleed");
+                assert_eq!(
+                    reasoning,
+                    format!("plan for {tag}"),
+                    "{tag} reasoning bleed"
+                );
+                assert_eq!(
+                    content,
+                    format!("Running tools for {tag}."),
+                    "{tag} content bleed"
+                );
                 assert_eq!(tc_names.len(), 2, "{tag} expected 2 parallel tool calls");
                 assert_eq!(tc_names.get(&0).map(String::as_str), Some("read_file"));
                 assert_eq!(tc_names.get(&1).map(String::as_str), Some("calc"));
@@ -2163,7 +2194,9 @@ mod tests {
     #[tokio::test]
     async fn telemetry_exposes_moe_mode_and_prompt_skip_steps_with_control_auth() {
         let engine = Arc::new(MockMultiSessionEngine::new());
-        let gate = Arc::new(TirSecurityGate::from_token("test-dsv41-control-secret-32b!!"));
+        let gate = Arc::new(TirSecurityGate::from_token(
+            "test-dsv41-control-secret-32b!!",
+        ));
         let app = build_dsv41_router_with_gate(engine, gate);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

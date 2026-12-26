@@ -169,8 +169,7 @@ impl DirectRowFile {
         let file_bytes = meta.len();
 
         let direct_file = Self::open_direct(path, sector_bytes);
-        let plain_file = File::open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let plain_file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -312,12 +311,7 @@ impl DirectRowFile {
 
     /// Copy `out.len()` bytes starting at `offset` into `out` via the aligned
     /// direct-read path (buffered fallback when `O_DIRECT` is unavailable).
-    pub fn read_into(
-        &self,
-        offset: u64,
-        scratch: &mut AlignedIoBuf,
-        out: &mut [u8],
-    ) -> Result<()> {
+    pub fn read_into(&self, offset: u64, scratch: &mut AlignedIoBuf, out: &mut [u8]) -> Result<()> {
         if out.is_empty() {
             return Ok(());
         }
@@ -437,7 +431,10 @@ impl NvmeRowCache {
 
     /// Total row slots across all shards (0 when disabled).
     pub fn capacity_rows(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().map(|g| g.mask + 1).unwrap_or(0)).sum()
+        self.shards
+            .iter()
+            .map(|s| s.lock().map(|g| g.mask + 1).unwrap_or(0))
+            .sum()
     }
 
     pub fn hits(&self) -> u64 {
@@ -510,7 +507,9 @@ mod tests {
     }
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
     }
 
     #[test]
@@ -533,7 +532,10 @@ mod tests {
             (4096, 300),
             (19_700, 300),
         ] {
-            let got = rf.read_bytes(off as u64, len, &mut scratch).unwrap().to_vec();
+            let got = rf
+                .read_bytes(off as u64, len, &mut scratch)
+                .unwrap()
+                .to_vec();
             assert_eq!(got, data[off..off + len], "offset {off} len {len}");
             let mut out = vec![0u8; len];
             rf.read_into(off as u64, &mut scratch, &mut out).unwrap();

@@ -488,8 +488,9 @@ impl Qwen4PeerRuntime {
         };
 
         let prompt_len = prepared.prompt_ids.len();
-        let stateless_vision =
-            prepared.vision.is_some() && prepared.slot.session_id.is_none() && prepared.slot.vmm_paged;
+        let stateless_vision = prepared.vision.is_some()
+            && prepared.slot.session_id.is_none()
+            && prepared.slot.vmm_paged;
         prepared.slot.stateless_vision = stateless_vision;
         let overlay_opt = prepared.use_overlay.then_some(&prepared.overlay_handle);
         let prefill_topk_k = prepared
@@ -518,54 +519,54 @@ impl Qwen4PeerRuntime {
             prefill_grammar.as_ref(),
             &is_cancelled,
         );
-        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match prefill_res
-        {
-            Err(e) => {
-                self.cleanup_turn_slot_on_exit(
-                    &mut prepared.slot,
-                    prepared.parent_slot_idx,
-                    stateless_vision,
-                    true,
-                );
-                return Err(e);
-            }
-            Ok(PrefillOutcome::Cancelled {
-                active_passes,
-                cached_prompt_tokens,
-                loop_mode,
-            }) => {
-                self.cleanup_turn_slot_on_exit(
-                    &mut prepared.slot,
-                    prepared.parent_slot_idx,
-                    stateless_vision,
-                    true,
-                );
-                return Ok((
-                    0,
-                    0.0,
+        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) =
+            match prefill_res {
+                Err(e) => {
+                    self.cleanup_turn_slot_on_exit(
+                        &mut prepared.slot,
+                        prepared.parent_slot_idx,
+                        stateless_vision,
+                        true,
+                    );
+                    return Err(e);
+                }
+                Ok(PrefillOutcome::Cancelled {
                     active_passes,
-                    prompt_len,
                     cached_prompt_tokens,
-                    0,
                     loop_mode,
-                    false,
-                    false,
-                ));
-            }
-            Ok(PrefillOutcome::Ready {
-                next_tok,
-                first_topk,
-                active_passes,
-                cached_prompt_tokens,
-                loop_mode,
-            }) => (
-                next_tok,
-                first_topk,
-                active_passes,
-                cached_prompt_tokens,
-                loop_mode,
-            ),
-        };
+                }) => {
+                    self.cleanup_turn_slot_on_exit(
+                        &mut prepared.slot,
+                        prepared.parent_slot_idx,
+                        stateless_vision,
+                        true,
+                    );
+                    return Ok((
+                        0,
+                        0.0,
+                        active_passes,
+                        prompt_len,
+                        cached_prompt_tokens,
+                        0,
+                        loop_mode,
+                        false,
+                        false,
+                    ));
+                }
+                Ok(PrefillOutcome::Ready {
+                    next_tok,
+                    first_topk,
+                    active_passes,
+                    cached_prompt_tokens,
+                    loop_mode,
+                }) => (
+                    next_tok,
+                    first_topk,
+                    active_passes,
+                    cached_prompt_tokens,
+                    loop_mode,
+                ),
+            };
         {
             use std::sync::atomic::Ordering::Relaxed;
             let eval_toks = prompt_len.saturating_sub(cached_prompt_tokens);

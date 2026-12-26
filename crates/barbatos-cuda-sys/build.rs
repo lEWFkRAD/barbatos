@@ -16,12 +16,20 @@ fn main() {
         build_metal();
     }
 
-    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), target_env = "msvc"))]
+    #[cfg(all(
+        not(feature = "cpu-stub"),
+        not(target_os = "macos"),
+        target_env = "msvc"
+    ))]
     {
         build_cuda_msvc();
     }
 
-    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), not(target_env = "msvc")))]
+    #[cfg(all(
+        not(feature = "cpu-stub"),
+        not(target_os = "macos"),
+        not(target_env = "msvc")
+    ))]
     {
         build_cuda_unix();
     }
@@ -177,11 +185,18 @@ fn build_cpu_stub() {
             ])
             .status()
             .expect("invoke c++ for barbatos-cuda-sys cpu-stub");
-        assert!(status.success(), "c++ failed compiling barbatos_cpu_stub.cpp");
+        assert!(
+            status.success(),
+            "c++ failed compiling barbatos_cpu_stub.cpp"
+        );
 
         let _ = std::fs::remove_file(&lib_path);
         let status = Command::new("ar")
-            .args(["crs", lib_path.to_str().unwrap(), stub_obj.to_str().unwrap()])
+            .args([
+                "crs",
+                lib_path.to_str().unwrap(),
+                stub_obj.to_str().unwrap(),
+            ])
             .status()
             .expect("invoke ar for barbatos-cuda-sys cpu-stub");
         assert!(status.success(), "ar failed archiving cpu-stub");

@@ -57,7 +57,10 @@ pub fn engram_l14_cache_mib_from_env() -> usize {
 /// Parse `BARBATOS_DSV41_ENGRAM_L1_CACHE_MIB` (default 512 MiB).
 pub fn engram_l1_cache_mib_from_env() -> usize {
     match std::env::var(ENGRAM_L1_CACHE_MIB_ENV) {
-        Ok(v) => v.trim().parse::<usize>().unwrap_or(DEFAULT_ENGRAM_L1_CACHE_MIB),
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_ENGRAM_L1_CACHE_MIB),
         Err(_) => DEFAULT_ENGRAM_L1_CACHE_MIB,
     }
 }
@@ -413,11 +416,7 @@ impl SlotEngramState {
         }
         let n = accepted.len();
         if n >= ENGRAM_PREV_LEN {
-            self.last = [
-                accepted[n - 3],
-                accepted[n - 2],
-                accepted[n - 1],
-            ];
+            self.last = [accepted[n - 3], accepted[n - 2], accepted[n - 1]];
         } else if n == 2 {
             self.last = [self.last[2], accepted[0], accepted[1]];
         } else {
@@ -433,7 +432,10 @@ impl SlotEngramState {
     /// Drop everything at or above `to_pos`, recomputing from the prompt.
     pub fn rollback(&mut self, to_pos: usize, prompt: &[i32]) -> Result<(), String> {
         if to_pos > self.next_pos {
-            return Err(format!("rollback to {} > next_pos {}", to_pos, self.next_pos));
+            return Err(format!(
+                "rollback to {} > next_pos {}",
+                to_pos, self.next_pos
+            ));
         }
         self.set_from_prefix(prompt, to_pos)
     }
@@ -1085,10 +1087,7 @@ pub struct EngramPrefetcher {
 }
 
 impl EngramPrefetcher {
-    pub fn open(
-        params: EngramHashParams,
-        config: EngramPrefetcherConfig,
-    ) -> Result<Self, String> {
+    pub fn open(params: EngramHashParams, config: EngramPrefetcherConfig) -> Result<Self, String> {
         params.validate()?;
         config.validate(params.n_layers())?;
         let row_bytes = params.row_bytes;
@@ -1134,45 +1133,39 @@ impl EngramPrefetcher {
                 let bounce_slots = config.bounce_slots;
                 let mut bounces = Vec::with_capacity(bounce_slots);
                 for _ in 0..bounce_slots {
-                    bounces.push(
-                        AlignedIoBuf::new(bounce_len).map_err(|e| e.to_string())?,
-                    );
+                    bounces.push(AlignedIoBuf::new(bounce_len).map_err(|e| e.to_string())?);
                 }
                 let name = format!("dsv41-engram-l{layer_slot}-w{worker_idx}");
                 let thread_name = name.clone();
                 let handle = std::thread::Builder::new()
                     .name(thread_name)
-                    .spawn(move || {
-                        loop {
-                            let job = {
-                                let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.recv()
-                            };
-                            let job = match job {
-                                Ok(j) => j,
-                                Err(_) => break,
-                            };
-                            stats.layer_jobs.fetch_add(1, Ordering::Relaxed);
-                            let res = read_rows_chunk(
-                                &file.file,
-                                direct,
-                                layer_offset,
-                                &job.rows,
-                                row_bytes,
-                                &mut bounces,
-                                &stats,
-                            );
-                            if res.is_err() {
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let _ = job
-                                .result_tx
-                                .send(res.map(|data| ChunkResult {
-                                    start_row: job.start_row,
-                                    data,
-                                    cache_insert: true,
-                                }));
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let job = match job {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        };
+                        stats.layer_jobs.fetch_add(1, Ordering::Relaxed);
+                        let res = read_rows_chunk(
+                            &file.file,
+                            direct,
+                            layer_offset,
+                            &job.rows,
+                            row_bytes,
+                            &mut bounces,
+                            &stats,
+                        );
+                        if res.is_err() {
+                            stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
+                        let _ = job.result_tx.send(res.map(|data| ChunkResult {
+                            start_row: job.start_row,
+                            data,
+                            cache_insert: true,
+                        }));
                     })
                     .map_err(|e| format!("spawn engram worker {name}: {e}"))?;
                 worker_handles.push(handle);
@@ -1257,10 +1250,7 @@ impl EngramPrefetcher {
         }
         for s in sessions {
             if s.tokens.is_empty() {
-                return Err(format!(
-                    "session {} has an empty token block",
-                    s.session_id
-                ));
+                return Err(format!("session {} has an empty token block", s.session_id));
             }
         }
         let n_layers = self.params.n_layers();
@@ -1270,9 +1260,7 @@ impl EngramPrefetcher {
             let mut rows = Vec::new();
             for s in sessions {
                 let prev = s.prev.as_ref().map(|p| p.as_slice());
-                let r = self
-                    .params
-                    .row_ids(e, &s.tokens, s.pos0, prev)?;
+                let r = self.params.row_ids(e, &s.tokens, s.pos0, prev)?;
                 rows.extend_from_slice(&r);
             }
             total_rows += rows.len() as u64;
@@ -1327,9 +1315,7 @@ impl EngramPrefetcher {
                                     cache_insert: false,
                                 }))
                                 .map_err(|e| {
-                                    format!(
-                                        "dispatch cached engram layer {layer_slot}: {e}"
-                                    )
+                                    format!("dispatch cached engram layer {layer_slot}: {e}")
                                 })?;
                                 expected_chunks += 1;
                             } else {
@@ -1369,11 +1355,9 @@ impl EngramPrefetcher {
                                 rows: run[off..end].to_vec(),
                                 result_tx: tx.clone(),
                             };
-                            self.layer_txs[layer_slot]
-                                .send(job)
-                                .map_err(|e| {
-                                    format!("dispatch to engram layer {layer_slot}: {e}")
-                                })?;
+                            self.layer_txs[layer_slot].send(job).map_err(|e| {
+                                format!("dispatch to engram layer {layer_slot}: {e}")
+                            })?;
                             expected_chunks += 1;
                             off = end;
                         }
@@ -1653,8 +1637,8 @@ mod tests {
         assert_eq!(
             a,
             vec![
-                19, 1019, 2085, 3085, 4059, 5059, 19, 1019, 2085, 3085, 4059, 5059, 27, 1027,
-                2086, 3086, 4056, 5056, 6, 1004, 2063, 3063, 4070, 5070
+                19, 1019, 2085, 3085, 4059, 5059, 19, 1019, 2085, 3085, 4059, 5059, 27, 1027, 2086,
+                3086, 4056, 5056, 6, 1004, 2063, 3063, 4070, 5070
             ]
         );
 
@@ -1668,8 +1652,8 @@ mod tests {
         assert_eq!(
             c,
             vec![
-                29, 1029, 2080, 3080, 4062, 5062, 44, 1044, 2106, 3106, 4004, 5004, 21, 1021,
-                2083, 3083, 4061, 5061
+                29, 1029, 2080, 3080, 4062, 5062, 44, 1044, 2106, 3106, 4004, 5004, 21, 1021, 2083,
+                3083, 4061, 5061
             ]
         );
 
@@ -1809,7 +1793,11 @@ mod tests {
         }
         let mut data = vec![0u8; len as usize];
         for layer in 0..2usize {
-            let base = if layer == 0 { 0usize } else { layer1_off as usize };
+            let base = if layer == 0 {
+                0usize
+            } else {
+                layer1_off as usize
+            };
             for r in 0..rows as usize {
                 let off = base + r * params.row_bytes;
                 for j in 0..params.row_bytes {
@@ -1886,14 +1874,8 @@ mod tests {
                 let layer1 = ticket.wait_layer(1).unwrap();
                 assert_eq!(layer1.row_count(), 24 * MAX_BATCH_SESSIONS);
                 assert!(ticket.wait_layer(0).is_err());
-                assert_eq!(
-                    layer0.packed.len(),
-                    24 * MAX_BATCH_SESSIONS * 144
-                );
-                assert_eq!(
-                    layer1.packed.len(),
-                    24 * MAX_BATCH_SESSIONS * 144
-                );
+                assert_eq!(layer0.packed.len(), 24 * MAX_BATCH_SESSIONS * 144);
+                assert_eq!(layer1.packed.len(), 24 * MAX_BATCH_SESSIONS * 144);
 
                 let total_rows = layer0.row_count() + layer1.row_count();
                 assert_eq!(total_rows, 48 * MAX_BATCH_SESSIONS);
@@ -1915,12 +1897,8 @@ mod tests {
                     }
                     assert_eq!(out.rows, expected_ids);
                     for (ri, &rid) in out.rows.iter().enumerate() {
-                        let want = read_row_expected(
-                            &path,
-                            offsets[layer_slot],
-                            rid,
-                            params.row_bytes,
-                        );
+                        let want =
+                            read_row_expected(&path, offsets[layer_slot], rid, params.row_bytes);
                         assert_eq!(
                             out.row(ri),
                             &want[..],
@@ -1973,7 +1951,10 @@ mod tests {
                 let mut st_full = SlotEngramState::new();
                 let full_rows = st_full.hash_and_commit(&params, 0, &full_prompt).unwrap();
                 assert_eq!(out_b[0].rows, full_rows[(full_prompt.len() - 1) * 24..]);
-                assert_eq!(out_a[0].rows, full_rows[(full_prompt.len() - 2) * 24..(full_prompt.len() - 1) * 24]);
+                assert_eq!(
+                    out_a[0].rows,
+                    full_rows[(full_prompt.len() - 2) * 24..(full_prompt.len() - 1) * 24]
+                );
                 let _ = full_state;
             }
         }

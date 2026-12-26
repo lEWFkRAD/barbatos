@@ -36,11 +36,13 @@ use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf};
 
 use super::dspark::{dspark_v2_enabled, Dsv41DsparkGate, Dsv41SpecVerifyPlan};
 use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
-use super::forward::{forward_batch, forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
+use super::forward::{
+    forward_batch, forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy,
+};
 use super::graphs::{Dsv41GraphCache, Dsv41GraphEntry};
 use super::scratch::{
-    check_rc, prefill_chunk_from_env, Dsv41SampleParamsGpu, Dsv41Scratch,
-    DSV41_MAX_ROWS, DSV41_MAX_SLOTS, DSV41_SAMPLE_CHUNK_ROWS,
+    check_rc, prefill_chunk_from_env, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS,
+    DSV41_MAX_SLOTS, DSV41_SAMPLE_CHUNK_ROWS,
 };
 use super::slots::{BatchSelection, PoolStats, Priority, SlotPool, SlotState};
 use super::tier_manager::RouteRequest;
@@ -166,7 +168,8 @@ impl Dsv41ExecutorConfig {
 /// `barbatos_sample_topkp_f32`'s split-vocab limit (`kSplitMaxRows = 32` in
 /// `cuda/src/device.cu`). Each returned pair is `(start, end)`.
 pub fn sample_row_chunks(n_sample: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity((n_sample + DSV41_SAMPLE_CHUNK_ROWS - 1) / DSV41_SAMPLE_CHUNK_ROWS);
+    let mut out =
+        Vec::with_capacity((n_sample + DSV41_SAMPLE_CHUNK_ROWS - 1) / DSV41_SAMPLE_CHUNK_ROWS);
     let mut start = 0usize;
     while start < n_sample {
         let end = (start + DSV41_SAMPLE_CHUNK_ROWS).min(n_sample);
@@ -301,7 +304,10 @@ impl Dsv41StepBatch {
                     bail!("Dsv41StepBatch: row {} slot mismatch", seg.row_start + j);
                 }
                 if row.position as i64 != step.pos0 + j as i64 {
-                    bail!("Dsv41StepBatch: row {} position mismatch", seg.row_start + j);
+                    bail!(
+                        "Dsv41StepBatch: row {} position mismatch",
+                        seg.row_start + j
+                    );
                 }
                 if row.token != step.tokens[j] {
                     bail!("Dsv41StepBatch: row {} token mismatch", seg.row_start + j);
@@ -506,15 +512,8 @@ pub fn plan_step_batch(
 /// scheduling order). Decode segments contribute their prompt length too,
 /// but `max_layer_for_batch` refuses to skip whenever any segment is a
 /// single-token decode step.
-pub fn prompt_skip_policy_for_segments(
-    segments: &[Dsv41SlotSegment],
-) -> PrefillPromptSkipPolicy {
-    PrefillPromptSkipPolicy::new(
-        segments
-            .iter()
-            .map(|seg| seg.prompt_len as i64)
-            .collect(),
-    )
+pub fn prompt_skip_policy_for_segments(segments: &[Dsv41SlotSegment]) -> PrefillPromptSkipPolicy {
+    PrefillPromptSkipPolicy::new(segments.iter().map(|seg| seg.prompt_len as i64).collect())
 }
 
 /// Compute the compact LM-head sample rows for a planned step.
@@ -559,8 +558,13 @@ impl LivePrefix {
             return None;
         }
         self.snapshot.restore(&self.ids).ok()?;
-        let mut p = self.ids.iter().zip(prompt).take(prompt.len().saturating_sub(1))
-            .take_while(|(a, b)| a == b).count();
+        let mut p = self
+            .ids
+            .iter()
+            .zip(prompt)
+            .take(prompt.len().saturating_sub(1))
+            .take_while(|(a, b)| a == b)
+            .count();
         if p == end && p != 0 {
             return self.snapshot.restore(prompt).ok();
         }
@@ -895,25 +899,18 @@ struct JournalEntry {
 }
 
 fn dspark_d2d(dst: u64, src: u64, bytes: usize, stream: &CudaStream) -> Result<()> {
-    check_rc(
-        "barbatos_cuda_memcpy_d2d_async(dspark_journal)",
-        unsafe {
-            ffi::barbatos_cuda_memcpy_d2d_async(
-                dst as *mut std::ffi::c_void,
-                src as *const std::ffi::c_void,
-                bytes,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_cuda_memcpy_d2d_async(dspark_journal)", unsafe {
+        ffi::barbatos_cuda_memcpy_d2d_async(
+            dst as *mut std::ffi::c_void,
+            src as *const std::ffi::c_void,
+            bytes,
+            stream.raw(),
+        )
+    })
 }
 
 impl Dsv41Executor {
-    pub fn new(
-        weights: Dsv41Weights,
-        pool: SlotPool,
-        config: Dsv41ExecutorConfig,
-    ) -> Result<Self> {
+    pub fn new(weights: Dsv41Weights, pool: SlotPool, config: Dsv41ExecutorConfig) -> Result<Self> {
         config.validate()?;
         let max_slots = pool.max_slots().min(DSV41_MAX_SLOTS);
         if weights.kv_pool.max_slots < pool.max_slots() {
@@ -1090,8 +1087,13 @@ impl Dsv41Executor {
             .pos;
         // Pool hashes describe logical occupancy, not resident device bytes.
         let enabled = self.config.allow_cross_slot_prefix_reuse;
-        let donor = self.live_prefixes.iter().filter(|_| enabled)
-            .filter_map(|(&src, live)| Some((src, live.verified(tokens)?, live.ids.len(), live.ring_floor)))
+        let donor = self
+            .live_prefixes
+            .iter()
+            .filter(|_| enabled)
+            .filter_map(|(&src, live)| {
+                Some((src, live.verified(tokens)?, live.ids.len(), live.ring_floor))
+            })
             .max_by_key(|(src, st, _, _)| (st.next_pos, *src == slot_id));
         self.live_prefixes.remove(&slot_id);
         let mut state = SlotEngramState::new();
@@ -1099,18 +1101,29 @@ impl Dsv41Executor {
         let mut ring_floor = 0;
         if let Some((src, candidate, end, floor)) = donor {
             let p = candidate.next_pos;
-            let copied = src == slot_id || self.weights.kv_pool.copy_prefix_from_slot(
-                src, slot_id, p, &self.weights.geometry, &self.stream_a,
-            ).is_ok();
+            let copied = src == slot_id
+                || self
+                    .weights
+                    .kv_pool
+                    .copy_prefix_from_slot(src, slot_id, p, &self.weights.geometry, &self.stream_a)
+                    .is_ok();
             if src != slot_id {
                 self.stream_a.sync()?;
             }
-            if copied && !matches!(resolve_engram_prefix(&self.prefix_snapshots, tokens, p),
-                Dsv41PrefixResolution::ColdRestart) {
+            if copied
+                && !matches!(
+                    resolve_engram_prefix(&self.prefix_snapshots, tokens, p),
+                    Dsv41PrefixResolution::ColdRestart
+                )
+            {
                 if p < end {
                     self.zero_slot_compressor_state(slot_id)?;
                 }
-                ring_floor = if src == slot_id { floor.max(end.saturating_sub(136)) } else { p.saturating_sub(128) };
+                ring_floor = if src == slot_id {
+                    floor.max(end.saturating_sub(136))
+                } else {
+                    p.saturating_sub(128)
+                };
                 state = candidate;
             }
         }
@@ -1122,7 +1135,14 @@ impl Dsv41Executor {
             let ids = tokens[..start_pos].to_vec();
             let snapshot = SlotEngramSnapshot::capture(&state, &ids)
                 .map_err(|e| anyhow::anyhow!("donor snapshot: {e}"))?;
-            self.live_prefixes.insert(slot_id, LivePrefix { ids, snapshot, ring_floor });
+            self.live_prefixes.insert(
+                slot_id,
+                LivePrefix {
+                    ids,
+                    snapshot,
+                    ring_floor,
+                },
+            );
         }
         let rt = self
             .runtimes
@@ -1166,17 +1186,14 @@ impl Dsv41Executor {
             for ptrs in tables {
                 let ptr = ptrs.get(slot_id).copied().unwrap_or(0);
                 if ptr != 0 {
-                    check_rc(
-                        "barbatos_cuda_memset_async(compressor_state)",
-                        unsafe {
-                            ffi::barbatos_cuda_memset_async(
-                                ptr as *mut std::ffi::c_void,
-                                0,
-                                bytes,
-                                self.stream_a.raw(),
-                            )
-                        },
-                    )?;
+                    check_rc("barbatos_cuda_memset_async(compressor_state)", unsafe {
+                        ffi::barbatos_cuda_memset_async(
+                            ptr as *mut std::ffi::c_void,
+                            0,
+                            bytes,
+                            self.stream_a.raw(),
+                        )
+                    })?;
                     self.stream_a.sync()?;
                 }
             }
@@ -1218,8 +1235,7 @@ impl Dsv41Executor {
                 }
             }
         }
-        let pure_decode = !plan.segments.is_empty()
-            && plan.segments.iter().all(|s| !s.is_prefill);
+        let pure_decode = !plan.segments.is_empty() && plan.segments.iter().all(|s| !s.is_prefill);
         let any_prefill = plan
             .segments
             .iter()
@@ -1241,12 +1257,11 @@ impl Dsv41Executor {
                     .iter()
                     .map(|s| ctx.saturating_sub(s.pos0 as usize + 1).min(5))
                     .collect();
-                let k_gate = self.dspark_gate.n_drafts(
-                    &caps,
-                    true,
-                    all_greedy && plan.segments.len() <= 3,
-                );
-                if dspark_should_mark_reset(dspark_v2_enabled(), dspark_loaded, pure_decode, k_gate) {
+                let k_gate =
+                    self.dspark_gate
+                        .n_drafts(&caps, true, all_greedy && plan.segments.len() <= 3);
+                if dspark_should_mark_reset(dspark_v2_enabled(), dspark_loaded, pure_decode, k_gate)
+                {
                     // Gated-off / auto-off / guard-off pure-decode interval:
                     // mark active slots so the next draft starts with a clean
                     // drafter window instead of a position gap.
@@ -1484,29 +1499,23 @@ impl Dsv41Executor {
         let mut spec_emitted: Option<Vec<Vec<i32>>> = None;
         let mut spec_accepted: Vec<usize> = Vec::new();
         if spec_mode {
-            check_rc(
-                "barbatos_argmax_f32(dspark_verify)",
-                unsafe {
-                    ffi::barbatos_argmax_f32(
-                        self.scratch.logits.as_ptr() as *const f32,
-                        self.scratch.dspark_pred_ids_dev.as_mut_ptr() as *mut i32,
-                        rows as i32,
-                        n_vocab as i32,
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
-            check_rc(
-                "barbatos_cuda_memcpy_d2h_async(dspark_preds)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_d2h_async(
-                        self.scratch.dspark_pred_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
-                        self.scratch.dspark_pred_ids_dev.as_ptr(),
-                        rows * 4,
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_argmax_f32(dspark_verify)", unsafe {
+                ffi::barbatos_argmax_f32(
+                    self.scratch.logits.as_ptr() as *const f32,
+                    self.scratch.dspark_pred_ids_dev.as_mut_ptr() as *mut i32,
+                    rows as i32,
+                    n_vocab as i32,
+                    self.stream_a.raw(),
+                )
+            })?;
+            check_rc("barbatos_cuda_memcpy_d2h_async(dspark_preds)", unsafe {
+                ffi::barbatos_cuda_memcpy_d2h_async(
+                    self.scratch.dspark_pred_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                    self.scratch.dspark_pred_ids_dev.as_ptr(),
+                    rows * 4,
+                    self.stream_a.raw(),
+                )
+            })?;
             self.stream_a.sync()?;
             let preds =
                 super::scratch::read_pinned_i32(&self.scratch.dspark_pred_ids_pinned, rows)?;
@@ -1515,9 +1524,8 @@ impl Dsv41Executor {
             let mut emitted_all = Vec::with_capacity(draft_lanes.len());
             for lane in draft_lanes.iter() {
                 let pred_lane = &preds[lane.row_start..lane.row_start + lane.k + 1];
-                let verify_plan =
-                    Dsv41SpecVerifyPlan::new(&lane.before, lane.anchor, &lane.drafts)
-                        .map_err(|e| anyhow::anyhow!(e))?;
+                let verify_plan = Dsv41SpecVerifyPlan::new(&lane.before, lane.anchor, &lane.drafts)
+                    .map_err(|e| anyhow::anyhow!(e))?;
                 let commit = {
                     let st = &mut self.runtimes[lane.slot_id].engram_state;
                     verify_plan
@@ -1529,7 +1537,9 @@ impl Dsv41Executor {
                 if accepted < lane.k {
                     // Restore rejected SWA rows and compressor partial state.
                     for e in &lane.journal {
-                        let restore = e.pos.map_or(true, |p| p > lane.anchor_pos + accepted as i64);
+                        let restore = e
+                            .pos
+                            .map_or(true, |p| p > lane.anchor_pos + accepted as i64);
                         if restore {
                             dspark_d2d(
                                 e.dst,
@@ -1547,8 +1557,11 @@ impl Dsv41Executor {
                     let r_pos: Vec<i32> = (0..n_rep)
                         .map(|j| (lane.anchor_pos + j as i64) as i32)
                         .collect();
-                    let r_steps =
-                        vec![SessionStep::from_state(lane.slot_id, &lane.before, &r_tokens)];
+                    let r_steps = vec![SessionStep::from_state(
+                        lane.slot_id,
+                        &lane.before,
+                        &r_tokens,
+                    )];
                     let empty: [usize; 0] = [];
                     let rbatch = ForwardBatch {
                         slot_ids: &r_slots,
@@ -1588,7 +1601,13 @@ impl Dsv41Executor {
                 .map_err(|e| anyhow::anyhow!(e))?;
             spec_accepted = accepted_counts;
             spec_emitted = Some(emitted_all);
-        } else if dspark_loaded && (if dspark_v2_enabled() { any_prefill } else { any_final_prefill }) {
+        } else if dspark_loaded
+            && (if dspark_v2_enabled() {
+                any_prefill
+            } else {
+                any_final_prefill
+            })
+        {
             // Commit prefill target-layer features so the first decode draft
             // has a populated window. Base injects only the final prefill
             // chunk; Rung-9 V2 injects the trailing <=128 rows of every
@@ -1625,7 +1644,10 @@ impl Dsv41Executor {
                 };
                 let p = self.runtimes[seg.slot_id].sampling.to_gpu(true);
                 let bytes = unsafe {
-                    std::slice::from_raw_parts(&p as *const Dsv41SampleParamsGpu as *const u8, param_size)
+                    std::slice::from_raw_parts(
+                        &p as *const Dsv41SampleParamsGpu as *const u8,
+                        param_size,
+                    )
                 };
                 params_host[sidx * param_size..(sidx + 1) * param_size].copy_from_slice(bytes);
             }
@@ -1634,46 +1656,36 @@ impl Dsv41Executor {
                 pinned[..params_host.len()].copy_from_slice(&params_host);
                 let src = self.scratch.sample_params_pinned.as_ptr() as *const std::ffi::c_void;
                 let dst = self.scratch.sample_params_dev.as_mut_ptr();
-                check_rc(
-                    "barbatos_cuda_memcpy_h2d_async(sample_params)",
-                    unsafe {
-                        ffi::barbatos_cuda_memcpy_h2d_async(
-                            dst,
-                            src,
-                            params_host.len(),
-                            self.stream_a.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_cuda_memcpy_h2d_async(sample_params)", unsafe {
+                    ffi::barbatos_cuda_memcpy_h2d_async(
+                        dst,
+                        src,
+                        params_host.len(),
+                        self.stream_a.raw(),
+                    )
+                })?;
             }
             // Dispatch compact sample rows in <= 32-row slices so the
             // split-vocab sampler never exceeds its kSplitMaxRows = 32 tables.
-            let logits_base =
-                self.scratch.logits.as_ptr() as *const f32;
-            let out_base =
-                self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32;
-            let params_base =
-                self.scratch.sample_params_dev.as_ptr() as *const u8;
+            let logits_base = self.scratch.logits.as_ptr() as *const f32;
+            let out_base = self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32;
+            let params_base = self.scratch.sample_params_dev.as_ptr() as *const u8;
             for (start, end) in sample_row_chunks(n_sample) {
                 let rows_in_slice = end - start;
                 let logits_ptr = unsafe { logits_base.add(start * n_vocab) };
                 let out_ptr = unsafe { out_base.add(start) };
-                let params_ptr = unsafe {
-                    params_base.add(start * param_size) as *const std::ffi::c_void
-                };
-                check_rc(
-                    "barbatos_sample_topkp_f32",
-                    unsafe {
-                        ffi::barbatos_sample_topkp_f32(
-                            logits_ptr,
-                            out_ptr,
-                            rows_in_slice as i32,
-                            n_vocab as i32,
-                            params_ptr,
-                            self.stream_a.raw(),
-                        )
-                    },
-                )?;
+                let params_ptr =
+                    unsafe { params_base.add(start * param_size) as *const std::ffi::c_void };
+                check_rc("barbatos_sample_topkp_f32", unsafe {
+                    ffi::barbatos_sample_topkp_f32(
+                        logits_ptr,
+                        out_ptr,
+                        rows_in_slice as i32,
+                        n_vocab as i32,
+                        params_ptr,
+                        self.stream_a.raw(),
+                    )
+                })?;
             }
         }
 
@@ -1681,17 +1693,9 @@ impl Dsv41Executor {
         if !spec_mode && n_sample > 0 {
             let src = self.scratch.sample_out_ids_dev.as_ptr();
             let dst = self.scratch.sample_out_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void;
-            check_rc(
-                "barbatos_cuda_memcpy_d2h_async(sample_ids)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_d2h_async(
-                        dst,
-                        src,
-                        n_sample * 4,
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_cuda_memcpy_d2h_async(sample_ids)", unsafe {
+                ffi::barbatos_cuda_memcpy_d2h_async(dst, src, n_sample * 4, self.stream_a.raw())
+            })?;
         }
         // Route-id readback feeds the online TierManager profile only. When no
         // profile path is configured, skip the full-capacity download and the
@@ -1702,17 +1706,14 @@ impl Dsv41Executor {
         let mut route_elems = 0usize;
         if routes_enabled {
             route_elems = skip_stats.max_layer * rows * self.scratch.top_k;
-            check_rc(
-                "barbatos_cuda_memcpy_d2h_async(route_ids)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_d2h_async(
-                        self.scratch.route_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
-                        self.scratch.route_ids_log.as_ptr(),
-                        route_elems * 4,
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_cuda_memcpy_d2h_async(route_ids)", unsafe {
+                ffi::barbatos_cuda_memcpy_d2h_async(
+                    self.scratch.route_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                    self.scratch.route_ids_log.as_ptr(),
+                    route_elems * 4,
+                    self.stream_a.raw(),
+                )
+            })?;
         }
         if (!spec_mode && n_sample > 0) || routes_enabled {
             self.stream_a.sync()?;
@@ -1779,75 +1780,27 @@ impl Dsv41Executor {
                 });
             }
         } else {
-        for (si, seg) in plan.segments.iter().enumerate() {
-            let slot_id = seg.slot_id;
-            let next_token = seg_sample_idx[si].map(|k| sampled[k]);
-            if seg.is_prefill {
-                let seg_tokens: Vec<i32> =
-                    tokens[seg.row_start..seg.row_start + seg.row_count].to_vec();
-                let rt = &mut self.runtimes[slot_id];
-                rt.engram_state
-                    .commit(&seg_tokens)
-                    .map_err(|e| anyhow::anyhow!("engram commit prefill: {e}"))?;
-                rt.chunk_pos += seg.row_count;
-                let chunk_pos = rt.chunk_pos;
-                let prompt_len = rt.prompt_len;
-                // Snapshot at chunk boundaries and at prompt completion.
-                if chunk_pos % ct == 0 || chunk_pos == prompt_len {
-                    let prompt = self
-                        .pool
-                        .slot(slot_id)
-                        .map(|s| s.tokens.clone())
-                        .unwrap_or_default();
-                    if chunk_pos <= prompt.len() {
-                        record_prefix_snapshot(
-                            &mut self.prefix_snapshots,
-                            &self.runtimes[slot_id].engram_state,
-                            &prompt,
-                        );
-                    }
-                }
-                if chunk_pos < prompt_len {
-                    slot_outputs.push(Dsv41SlotOutput {
-                        slot_id,
-                        sampled_token: None,
-                        generated_tokens: Vec::new(),
-                        finished: false,
-                        stop_reason: None,
-                    });
-                    continue;
-                }
-                // Prompt complete: finalize prefill and append first sampled token.
-                let next_token = next_token
-                    .expect("final prefill segment must produce a sampled token");
-                self.pool
-                    .finish_prefill(slot_id)
-                    .map_err(|e| anyhow::anyhow!("finish_prefill: {e}"))?;
-                let out = self.append_generated(slot_id, next_token);
-                slot_outputs.push(Dsv41SlotOutput {
-                    slot_id,
-                    sampled_token: Some(next_token),
-                    generated_tokens: out.generated,
-                    finished: out.finished,
-                    stop_reason: out.stop_reason,
-                });
-            } else {
-                // Decode: the forwarded token's KV is now written; commit it to
-                // the Engram history before appending the next sampled token.
-                let forwarded = tokens[seg.row_start];
-                {
+            for (si, seg) in plan.segments.iter().enumerate() {
+                let slot_id = seg.slot_id;
+                let next_token = seg_sample_idx[si].map(|k| sampled[k]);
+                if seg.is_prefill {
+                    let seg_tokens: Vec<i32> =
+                        tokens[seg.row_start..seg.row_start + seg.row_count].to_vec();
                     let rt = &mut self.runtimes[slot_id];
                     rt.engram_state
-                        .commit(&[forwarded])
-                        .map_err(|e| anyhow::anyhow!("engram commit decode: {e}"))?;
-                    let next_pos = rt.engram_state.next_pos;
-                    if next_pos % ct == 0 {
+                        .commit(&seg_tokens)
+                        .map_err(|e| anyhow::anyhow!("engram commit prefill: {e}"))?;
+                    rt.chunk_pos += seg.row_count;
+                    let chunk_pos = rt.chunk_pos;
+                    let prompt_len = rt.prompt_len;
+                    // Snapshot at chunk boundaries and at prompt completion.
+                    if chunk_pos % ct == 0 || chunk_pos == prompt_len {
                         let prompt = self
                             .pool
                             .slot(slot_id)
                             .map(|s| s.tokens.clone())
                             .unwrap_or_default();
-                        if next_pos <= prompt.len() {
+                        if chunk_pos <= prompt.len() {
                             record_prefix_snapshot(
                                 &mut self.prefix_snapshots,
                                 &self.runtimes[slot_id].engram_state,
@@ -1855,19 +1808,67 @@ impl Dsv41Executor {
                             );
                         }
                     }
+                    if chunk_pos < prompt_len {
+                        slot_outputs.push(Dsv41SlotOutput {
+                            slot_id,
+                            sampled_token: None,
+                            generated_tokens: Vec::new(),
+                            finished: false,
+                            stop_reason: None,
+                        });
+                        continue;
+                    }
+                    // Prompt complete: finalize prefill and append first sampled token.
+                    let next_token =
+                        next_token.expect("final prefill segment must produce a sampled token");
+                    self.pool
+                        .finish_prefill(slot_id)
+                        .map_err(|e| anyhow::anyhow!("finish_prefill: {e}"))?;
+                    let out = self.append_generated(slot_id, next_token);
+                    slot_outputs.push(Dsv41SlotOutput {
+                        slot_id,
+                        sampled_token: Some(next_token),
+                        generated_tokens: out.generated,
+                        finished: out.finished,
+                        stop_reason: out.stop_reason,
+                    });
+                } else {
+                    // Decode: the forwarded token's KV is now written; commit it to
+                    // the Engram history before appending the next sampled token.
+                    let forwarded = tokens[seg.row_start];
+                    {
+                        let rt = &mut self.runtimes[slot_id];
+                        rt.engram_state
+                            .commit(&[forwarded])
+                            .map_err(|e| anyhow::anyhow!("engram commit decode: {e}"))?;
+                        let next_pos = rt.engram_state.next_pos;
+                        if next_pos % ct == 0 {
+                            let prompt = self
+                                .pool
+                                .slot(slot_id)
+                                .map(|s| s.tokens.clone())
+                                .unwrap_or_default();
+                            if next_pos <= prompt.len() {
+                                record_prefix_snapshot(
+                                    &mut self.prefix_snapshots,
+                                    &self.runtimes[slot_id].engram_state,
+                                    &prompt,
+                                );
+                            }
+                        }
+                    }
+                    let next_token =
+                        next_token.expect("decode segment must produce a sampled token");
+                    let out = self.append_generated(slot_id, next_token);
+                    slot_outputs.push(Dsv41SlotOutput {
+                        slot_id,
+                        sampled_token: Some(next_token),
+                        generated_tokens: out.generated,
+                        finished: out.finished,
+                        stop_reason: out.stop_reason,
+                    });
                 }
-                let next_token = next_token
-                    .expect("decode segment must produce a sampled token");
-                let out = self.append_generated(slot_id, next_token);
-                slot_outputs.push(Dsv41SlotOutput {
-                    slot_id,
-                    sampled_token: Some(next_token),
-                    generated_tokens: out.generated,
-                    finished: out.finished,
-                    stop_reason: out.stop_reason,
-                });
             }
-        }
         }
 
         // Release can clear pool tokens. Publish from the actual forwarded rows,
@@ -1885,23 +1886,37 @@ impl Dsv41Executor {
                     ids.extend_from_slice(&tokens[seg.row_start..seg.row_start + n_acc]);
                     if let Ok(snapshot) = SlotEngramSnapshot::capture(state, &ids) {
                         let ring_floor = floor.max(ids.len().saturating_sub(136));
-                        self.live_prefixes.insert(id, LivePrefix { ids, snapshot, ring_floor });
+                        self.live_prefixes.insert(
+                            id,
+                            LivePrefix {
+                                ids,
+                                snapshot,
+                                ring_floor,
+                            },
+                        );
                     }
                 }
             } else {
-            for seg in &plan.segments {
-                let id = seg.slot_id;
-                let state = &self.runtimes[id].engram_state;
-                let (mut ids, floor) = previous.remove(&id).unwrap_or_default();
-                if ids.len() + seg.row_count != state.next_pos {
-                    continue;
+                for seg in &plan.segments {
+                    let id = seg.slot_id;
+                    let state = &self.runtimes[id].engram_state;
+                    let (mut ids, floor) = previous.remove(&id).unwrap_or_default();
+                    if ids.len() + seg.row_count != state.next_pos {
+                        continue;
+                    }
+                    ids.extend_from_slice(&tokens[seg.row_start..seg.row_start + seg.row_count]);
+                    if let Ok(snapshot) = SlotEngramSnapshot::capture(state, &ids) {
+                        let ring_floor = floor.max(ids.len().saturating_sub(136));
+                        self.live_prefixes.insert(
+                            id,
+                            LivePrefix {
+                                ids,
+                                snapshot,
+                                ring_floor,
+                            },
+                        );
+                    }
                 }
-                ids.extend_from_slice(&tokens[seg.row_start..seg.row_start + seg.row_count]);
-                if let Ok(snapshot) = SlotEngramSnapshot::capture(state, &ids) {
-                    let ring_floor = floor.max(ids.len().saturating_sub(136));
-                    self.live_prefixes.insert(id, LivePrefix { ids, snapshot, ring_floor });
-                }
-            }
             }
         }
         self.steps_run += 1;
@@ -1991,11 +2006,7 @@ impl Dsv41Executor {
             .slot(slot_id)
             .ok_or_else(|| anyhow::anyhow!("rollback_slot: slot {slot_id} missing"))?;
         if to_pos > slot.pos {
-            bail!(
-                "rollback_slot: to_pos {} > slot pos {}",
-                to_pos,
-                slot.pos
-            );
+            bail!("rollback_slot: to_pos {} > slot pos {}", to_pos, slot.pos);
         }
         self.live_prefixes.remove(&slot_id);
         self.pool
@@ -2092,11 +2103,7 @@ impl Drop for Dsv41Executor {
 }
 
 /// Pure helper: is a periodic profile flush due?
-pub fn profile_flush_due(
-    steps_run: u64,
-    interval: u64,
-    profile_dirty: bool,
-) -> bool {
+pub fn profile_flush_due(steps_run: u64, interval: u64, profile_dirty: bool) -> bool {
     profile_dirty && interval > 0 && steps_run % interval == 0
 }
 
@@ -2362,7 +2369,11 @@ mod tests {
         let mut state = SlotEngramState::new();
         state.set_from_prefix(&ids, ids.len()).unwrap();
         let snapshot = SlotEngramSnapshot::capture(&state, &ids).unwrap();
-        let mut live = LivePrefix { ids, snapshot, ring_floor: 1 };
+        let mut live = LivePrefix {
+            ids,
+            snapshot,
+            ring_floor: 1,
+        };
         let mut prompt = live.ids.clone();
         assert_eq!(live.verified(&prompt).unwrap().next_pos, 136);
         prompt.push(138);
@@ -2397,21 +2408,41 @@ mod tests {
     #[test]
     fn batch_bounds_validation_rejects_bad_slots_and_positions() {
         let ok = vec![
-            Dsv41BatchRow { slot_id: 0, token: 1, position: 0 },
-            Dsv41BatchRow { slot_id: 3, token: 2, position: 7 },
+            Dsv41BatchRow {
+                slot_id: 0,
+                token: 1,
+                position: 0,
+            },
+            Dsv41BatchRow {
+                slot_id: 3,
+                token: 2,
+                position: 7,
+            },
         ];
         assert!(validate_step_batch_bounds(&ok, 4, 128).is_ok());
 
-        let bad_slot = vec![Dsv41BatchRow { slot_id: 4, token: 1, position: 0 }];
+        let bad_slot = vec![Dsv41BatchRow {
+            slot_id: 4,
+            token: 1,
+            position: 0,
+        }];
         let err = validate_step_batch_bounds(&bad_slot, 4, 128).unwrap_err();
         assert!(err.contains("slot_id 4 out of range"));
 
-        let neg_pos = vec![Dsv41BatchRow { slot_id: 1, token: 1, position: -1 }];
+        let neg_pos = vec![Dsv41BatchRow {
+            slot_id: 1,
+            token: 1,
+            position: -1,
+        }];
         assert!(validate_step_batch_bounds(&neg_pos, 4, 128)
             .unwrap_err()
             .contains("negative position"));
 
-        let past_ctx = vec![Dsv41BatchRow { slot_id: 1, token: 1, position: 128 }];
+        let past_ctx = vec![Dsv41BatchRow {
+            slot_id: 1,
+            token: 1,
+            position: 128,
+        }];
         assert!(validate_step_batch_bounds(&past_ctx, 4, 128)
             .unwrap_err()
             .contains(">= max_ctx"));
@@ -2562,7 +2593,10 @@ mod tests {
         let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
         assert_eq!(plan.rows.len(), 8);
         assert_eq!(plan.segments.len(), 8);
-        assert!(plan.segments.iter().all(|s| !s.is_prefill && s.row_count == 1));
+        assert!(plan
+            .segments
+            .iter()
+            .all(|s| !s.is_prefill && s.row_count == 1));
         let (sample_rows, per_seg) = compute_sample_rows(&plan);
         assert_eq!(sample_rows, (0..8).collect::<Vec<usize>>());
         assert_eq!(per_seg, (0..8).map(Some).collect::<Vec<_>>());
@@ -2594,7 +2628,10 @@ mod tests {
         assert!(seg_inter.next_pos < seg_inter.prompt_len);
         let (sample_rows, per_seg) = compute_sample_rows(&plan);
         // Only the final prefill segment's last row is sampled.
-        assert_eq!(sample_rows, vec![seg_final.row_start + seg_final.row_count - 1]);
+        assert_eq!(
+            sample_rows,
+            vec![seg_final.row_start + seg_final.row_count - 1]
+        );
         let idx_final = plan.segments.iter().position(|s| s.slot_id == s0).unwrap();
         let idx_inter = plan.segments.iter().position(|s| s.slot_id == s1).unwrap();
         assert_eq!(per_seg[idx_final], Some(0));
@@ -2613,8 +2650,7 @@ mod tests {
 
         for &chunk in &[128usize, 256] {
             let mut pool = small_pool(64, 512);
-            let mut runtimes: Vec<Dsv41SlotRuntime> =
-                (0..64).map(Dsv41SlotRuntime::new).collect();
+            let mut runtimes: Vec<Dsv41SlotRuntime> = (0..64).map(Dsv41SlotRuntime::new).collect();
             let cfg = small_cfg(chunk, 64, chunk);
             cfg.validate().unwrap();
             assert_eq!(cfg.scratch_rows(64), chunk);
@@ -2659,8 +2695,7 @@ mod tests {
     #[test]
     fn plan_64_concurrent_decode_sessions_with_chunk_128() {
         let mut pool = small_pool(64, 4);
-        let mut runtimes: Vec<Dsv41SlotRuntime> =
-            (0..64).map(Dsv41SlotRuntime::new).collect();
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..64).map(Dsv41SlotRuntime::new).collect();
         let cfg = small_cfg(128, 64, 128);
         for i in 0..64usize {
             let prompt: Vec<i32> = (0..4).map(|j| (i as i32) * 10 + j).collect();
@@ -2677,7 +2712,10 @@ mod tests {
         assert_eq!(plan.rows.len(), 64);
         assert_eq!(plan.segments.len(), 64);
         plan.validate(cfg.max_rows, cfg.max_batch_sessions).unwrap();
-        assert!(plan.segments.iter().all(|s| !s.is_prefill && s.row_count == 1));
+        assert!(plan
+            .segments
+            .iter()
+            .all(|s| !s.is_prefill && s.row_count == 1));
         let (sample_rows, per_seg) = compute_sample_rows(&plan);
         assert_eq!(sample_rows, (0..64).collect::<Vec<usize>>());
         assert_eq!(per_seg, (0..64).map(Some).collect::<Vec<_>>());
@@ -2716,7 +2754,7 @@ mod tests {
         assert_eq!((a.pos0, a.rows), (0, 96));
         assert_eq!((b.pos0, b.rows), (96, 64));
         assert_eq!(a.pos0 + a.rows as i64, b.pos0); // no gap across boundary
-        // Anchor at pos 160 sees the full 128-token window 32..160.
+                                                    // Anchor at pos 160 sees the full 128-token window 32..160.
         let end = b.pos0 + b.rows as i64;
         assert_eq!(end, 160);
         let window_start = end - 128;
@@ -2733,7 +2771,10 @@ mod tests {
             prompt_len: 232,
         };
         let inj = dspark_prefill_inject_range(&big, true).unwrap();
-        assert_eq!((inj.pos0, inj.row_offset, inj.rows), (32 + 72, 10 + 72, 128));
+        assert_eq!(
+            (inj.pos0, inj.row_offset, inj.rows),
+            (32 + 72, 10 + 72, 128)
+        );
     }
 
     #[test]

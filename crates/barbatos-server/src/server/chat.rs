@@ -351,9 +351,7 @@ fn apply_tool_choice(
         }
     }
     if parallel_tool_calls == Some(false) && !tools.is_empty() {
-        hints.push(
-            "Call at most ONE tool per turn (parallel_tool_calls=false).".to_string(),
-        );
+        hints.push("Call at most ONE tool per turn (parallel_tool_calls=false).".to_string());
     }
     if hints.is_empty() {
         Ok(None)
@@ -1211,9 +1209,12 @@ pub(super) async fn chat_completions(
             }
         };
         if req_timeout_secs > 0 {
-            if tokio::time::timeout(std::time::Duration::from_secs(req_timeout_secs), collect_fut)
-                .await
-                .is_err()
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(req_timeout_secs),
+                collect_fut,
+            )
+            .await
+            .is_err()
             {
                 drop(rx);
                 return openai_error(

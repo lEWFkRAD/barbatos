@@ -357,11 +357,10 @@ fn terminal_classifier_intercepts_strictly_readonly_commands_and_safe_pipes() {
     assert_eq!(pf4[2]["n"], 10);
 
     // 5-stage pipe must pass through
-    assert!(classify_readonly_terminal(
-        "ls crates | sort | uniq | grep -v foo | head -n 5",
-        cwd
-    )
-    .is_none());
+    assert!(
+        classify_readonly_terminal("ls crates | sort | uniq | grep -v foo | head -n 5", cwd)
+            .is_none()
+    );
 
     // Quoted Rust/HTML metacharacters (`<`, `>`, `&`, `;`, `||`) + `--type rust` + `-not -path`
     let rpc = classify_readonly_terminal(
@@ -406,8 +405,7 @@ fn terminal_classifier_intercepts_strictly_readonly_commands_and_safe_pipes() {
     // Any mutating or unsafe segment inside a chain MUST reject the entire chain!
     assert!(classify_readonly_terminal_chain("ls crates; rm -rf /tmp/foo", cwd).is_none());
     assert!(
-        classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd)
-            .is_none()
+        classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd).is_none()
     );
     assert!(
         classify_readonly_terminal_chain("ls crates; echo $(whoami); ls crates", cwd).is_none()
@@ -963,9 +961,8 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             assert_eq!(tool_name, "python_calc");
             assert_eq!(rollback_index, 1);
             assert!(tombstone_block.contains("<|message_tool|>python_calc<|content_text|>"));
-            assert!(telemetry_marker.contains(
-                "[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"
-            ));
+            assert!(telemetry_marker
+                .contains("[tir:kv-rollback] reclaimed 64 failed tokens after python_calc error"));
         }
         other => panic!("expected KvAction::Rollback, got {other:?}"),
     }
@@ -1897,28 +1894,26 @@ fn cua_inspect_allowlist_and_param_parsing() {
             "max_chars": CUA_INSPECT_DEFAULT_MAX_CHARS
         })
     );
-    let params =
-        build_cua_inspect_params(&json!({"tool": "list_windows", "args": null})).unwrap();
+    let params = build_cua_inspect_params(&json!({"tool": "list_windows", "args": null})).unwrap();
     assert_eq!(params["args"], json!({}));
 
     // max_chars is clamped into 1..=CUA_INSPECT_MAX_CHARS_LIMIT.
     let zero = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 0})).unwrap();
     assert_eq!(zero["max_chars"], json!(CUA_INSPECT_DEFAULT_MAX_CHARS));
-    let huge = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999}))
-        .unwrap();
+    let huge =
+        build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999})).unwrap();
     assert_eq!(huge["max_chars"], json!(CUA_INSPECT_MAX_CHARS_LIMIT));
 
     // Empty / non-allowlisted tool and non-object args are hard errors.
     assert!(build_cua_inspect_params(&json!({})).is_err());
     assert!(build_cua_inspect_params(&json!({"tool": "  "})).is_err());
-    let err =
-        build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}})).unwrap_err();
+    let err = build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}})).unwrap_err();
     assert!(
         err.contains("not an allowlisted read-only CUA tool"),
         "{err}"
     );
-    let err = build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]}))
-        .unwrap_err();
+    let err =
+        build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]})).unwrap_err();
     assert!(err.contains("must be a JSON object"), "{err}");
 }
 
@@ -2064,7 +2059,16 @@ fn wave2_security_regressions_triple_quote_proc_symlink_and_redaction() {
                   auth=Basic dXNlcjpwYXNzMTIzNDU2 \
                   -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenBodyTruncated";
     let scrubbed = redact_secrets(sample);
-    assert!(!scrubbed.contains("supersecret99"), "DSN password leaked: {scrubbed}");
-    assert!(!scrubbed.contains("dXNlcjpwYXNzMTIzNDU2"), "Basic auth leaked: {scrubbed}");
-    assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"), "truncated PEM leaked: {scrubbed}");
+    assert!(
+        !scrubbed.contains("supersecret99"),
+        "DSN password leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("dXNlcjpwYXNzMTIzNDU2"),
+        "Basic auth leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("MIIEpAIBAAKCAQEA"),
+        "truncated PEM leaked: {scrubbed}"
+    );
 }

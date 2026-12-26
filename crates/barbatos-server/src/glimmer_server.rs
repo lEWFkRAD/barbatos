@@ -26,12 +26,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
-use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
     GlimmerSamplingParams as CoreSamplingParams, GlimmerStopReason,
 };
+use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
 use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::glimmer_tokenizer::{
     format_tool_response, GlimmerChatMessage, GlimmerParseEvent, GlimmerReasoningEffort,
@@ -1507,9 +1507,9 @@ fn extract_image_part(part: &Value) -> Option<ImageOutcome> {
     let url = image_url_field(part)?;
     match parse_inline_image_b64(&url) {
         Ok(b64) => Some(ImageOutcome::Inline(b64)),
-        Err("unsupported remote url") => Some(ImageOutcome::Placeholder(
-            "[image: unsupported remote url]",
-        )),
+        Err("unsupported remote url") => {
+            Some(ImageOutcome::Placeholder("[image: unsupported remote url]"))
+        }
         Err(_) => Some(ImageOutcome::Placeholder("[image: unsupported image]")),
     }
 }
@@ -1674,9 +1674,7 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Minimal blocking HTTP/1.1 response reader for the loopback vision sidecar.
-fn read_http_response(
-    stream: &mut TcpStream,
-) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+fn read_http_response(stream: &mut TcpStream) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     let mut header_end: Option<usize> = None;
@@ -1717,7 +1715,8 @@ fn read_http_response(
             }
         }
     }
-    let he = header_end.ok_or_else(|| anyhow!("vision sidecar returned malformed HTTP response"))?;
+    let he =
+        header_end.ok_or_else(|| anyhow!("vision sidecar returned malformed HTTP response"))?;
     let head = String::from_utf8_lossy(&buf[..he - 4]).to_string();
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
@@ -1910,7 +1909,9 @@ pub fn translate_chat_request_with_image_counts_and_tir(
                 })
                 .unwrap_or(false);
             if !declared {
-                anyhow::bail!("tool_choice names {n:?} but no matching tool is declared in `tools`");
+                anyhow::bail!(
+                    "tool_choice names {n:?} but no matching tool is declared in `tools`"
+                );
             }
             opts.forced_recipient = Some(n.clone());
             opts.tool_choice_required = true;
@@ -2068,7 +2069,11 @@ pub fn translate_chat_request_with_image_counts_and_tir(
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let s = z ^ (z >> 31);
-        if s == 0 { 1 } else { s }
+        if s == 0 {
+            1
+        } else {
+            s
+        }
     });
 
     let sampling = GlimmerSamplingParams {
@@ -2492,15 +2497,8 @@ fn resolve_glimmer_request_auth(
                     cwd,
                     scope,
                     ..
-                } => (
-                    true,
-                    requested_mode.unwrap_or(state.tir.mode),
-                    cwd,
-                    scope,
-                ),
-                AuthDecision::Denied { .. } => {
-                    (false, TirMode::Off, None, "guest".to_string())
-                }
+                } => (true, requested_mode.unwrap_or(state.tir.mode), cwd, scope),
+                AuthDecision::Denied { .. } => (false, TirMode::Off, None, "guest".to_string()),
             },
             Err(reason) => {
                 tracing::warn!(peer = ?peer, reason, "denying Tier-1 auth due to invalid security header");
@@ -2547,8 +2545,9 @@ async fn run_glimmer_decision_probe(
     probe_req.thinking = None;
     probe_req.enable_thinking = None;
     probe_req.chat_template_kwargs = None;
-    let engine_req =
-        translate_chat_request(&probe_req, engine.tokenizer(), engine.max_ctx()).ok()?.0;
+    let engine_req = translate_chat_request(&probe_req, engine.tokenizer(), engine.max_ctx())
+        .ok()?
+        .0;
     let max_probe_toks = decision_probe_max_tokens(engine.max_ctx());
     if engine_req.prompt_tokens.is_empty() || engine_req.prompt_tokens.len() > max_probe_toks {
         return None;
@@ -2727,10 +2726,7 @@ async fn handle_embeddings_glimmer(
 /// Browser origins and proxy/forwarding headers are still rejected so a remote page
 /// cannot read loopback telemetry. When a real token IS configured, full token auth is
 /// enforced by `require_control_auth`.
-fn allow_unconfigured_loopback_telemetry(
-    peer: Option<SocketAddr>,
-    headers: &HeaderMap,
-) -> bool {
+fn allow_unconfigured_loopback_telemetry(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     let Some(addr) = peer else {
         return false;
     };
@@ -2814,30 +2810,28 @@ async fn handle_hidden_probe(
             .reasoning_effort
             .clone()
             .unwrap_or_else(|| "none".to_string());
-        let opts =
-            GlimmerTemplateOptions::from_chat_template_options(&barbatos_loader::ChatTemplateOptions {
+        let opts = GlimmerTemplateOptions::from_chat_template_options(
+            &barbatos_loader::ChatTemplateOptions {
                 reasoning_effort: raw_effort,
                 add_generation_prompt: true,
                 preserve_thinking: false,
-            });
-        state
-            .engine
-            .tokenizer()
-            .encode_prompt(
-                &state
-                    .engine
-                    .tokenizer()
-                    .render_chat_prompt_ext(&glimmer_msgs, &opts)
-                    .map_err(|e| {
-                        openai_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            "render_failed",
-                            format!("failed to render chat messages: {e}"),
-                        )
-                    })?
-                    .replace(GLIMMER_IMAGE_SENTINEL, "[image]"),
-            )
+            },
+        );
+        state.engine.tokenizer().encode_prompt(
+            &state
+                .engine
+                .tokenizer()
+                .render_chat_prompt_ext(&glimmer_msgs, &opts)
+                .map_err(|e| {
+                    openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "render_failed",
+                        format!("failed to render chat messages: {e}"),
+                    )
+                })?
+                .replace(GLIMMER_IMAGE_SENTINEL, "[image]"),
+        )
     } else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -3316,7 +3310,8 @@ async fn handle_chat_completions(
     let tir_cfg = request_tir.clone();
     // The request was validated earlier in the handler, so re-normalizing
     // here cannot fail on input the handler accepted; Auto is the safe floor.
-    let stream_choice = normalize_tool_choice(req.tool_choice.as_ref()).unwrap_or(GlimmerToolChoice::Auto);
+    let stream_choice =
+        normalize_tool_choice(req.tool_choice.as_ref()).unwrap_or(GlimmerToolChoice::Auto);
     let atem_types = atem_param_types(&req, &stream_choice, &request_tir);
     let req_for_tir = req;
     tokio::spawn(async move {
@@ -3435,10 +3430,13 @@ async fn handle_chat_completions(
                                         cont_req.pre_opened_recipient = None;
                                         let next_len = cont_req.prompt_tokens.len() + extra.len();
                                         let cont_res = if next_len < engine.max_ctx() {
-                                            cont_req.max_tokens = cont_req
-                                                .max_tokens
-                                                .min(engine.max_ctx().saturating_sub(next_len).max(1));
-                                            engine.submit_continuation(cont_req.clone(), extra.clone())
+                                            cont_req.max_tokens = cont_req.max_tokens.min(
+                                                engine.max_ctx().saturating_sub(next_len).max(1),
+                                            );
+                                            engine.submit_continuation(
+                                                cont_req.clone(),
+                                                extra.clone(),
+                                            )
                                         } else {
                                             Err(anyhow!("TIR continuation exceeds max_ctx"))
                                         };
@@ -3448,7 +3446,10 @@ async fn handle_chat_completions(
                                             if !telemetry_block.is_empty() {
                                                 let mut obj = serde_json::Map::new();
                                                 if !emitted_role {
-                                                    obj.insert("role".to_string(), json!("assistant"));
+                                                    obj.insert(
+                                                        "role".to_string(),
+                                                        json!("assistant"),
+                                                    );
                                                     emitted_role = true;
                                                 }
                                                 obj.insert(
@@ -3861,11 +3862,7 @@ impl LiveGlimmerEngine {
         Ok(rx)
     }
 
-    fn probe_job(
-        &self,
-        tokens: &[i32],
-        top_k: usize,
-    ) -> Result<GlimmerHiddenProbeSummary> {
+    fn probe_job(&self, tokens: &[i32], top_k: usize) -> Result<GlimmerHiddenProbeSummary> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.job_tx
             .send(LiveWorkerJob::Probe(LiveProbeJob {
@@ -4030,9 +4027,7 @@ fn run_live_glimmer_worker(
             // (special framing tokens <|start|>, <|message|>, <|eom|>, <|eot|> are
             // preserved verbatim by `token_bytes`) and emit only the newly valid prefix,
             // keeping at most 1..=3 incomplete trailing UTF-8 bytes for the next token.
-            let delta = turn
-                .decoder
-                .push(tokenizer.token_bytes(o.token as u32));
+            let delta = turn.decoder.push(tokenizer.token_bytes(o.token as u32));
             if !delta.is_empty() {
                 if turn.first_token_at.is_none() {
                     turn.first_token_at = Some(Instant::now());
@@ -4149,7 +4144,8 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             },
             tokens: {
                 let prefill_eval_total = self.counters.prefill_eval_tokens.load(Ordering::Relaxed);
-                let prefix_reused_total = self.counters.prefix_reused_tokens.load(Ordering::Relaxed);
+                let prefix_reused_total =
+                    self.counters.prefix_reused_tokens.load(Ordering::Relaxed);
                 let prefix_hit_rate = if prompt_total > 0 {
                     round4(prefix_reused_total as f64 / prompt_total as f64)
                 } else {
@@ -4251,10 +4247,7 @@ pub async fn serve_glimmer_standalone(
         println!("Glimmer Tier-1 TIR worker attached at {}", path.display());
         Arc::new(TirWorkerClient::new(TirWorkerConfig::new(path)))
     });
-    let tir = GlimmerTirRuntime::from_env(
-        Arc::new(Tier0Engine::new(String::new())),
-        worker_client,
-    );
+    let tir = GlimmerTirRuntime::from_env(Arc::new(Tier0Engine::new(String::new())), worker_client);
     println!(
         "Native in-loop TIR: mode={} tier1_authorized={} max_hops={} tier1_worker={}",
         tir.mode_str(),
@@ -5012,10 +5005,18 @@ mod tests {
             .unwrap();
         assert!(!b64_1m.fits, "B=64 @ 1M must overflow 95.6 GiB: {b64_1m:?}");
         // 128, 256, 512 and 640 slot rows are present in the inspect fit table.
-        assert!(rows.iter().any(|r| r.sessions == 128 && r.context_len == 4_096 && r.fits));
-        assert!(rows.iter().any(|r| r.sessions == 256 && r.context_len == 4_096 && r.fits));
-        assert!(rows.iter().any(|r| r.sessions == 512 && r.context_len == 4_096 && r.fits));
-        assert!(rows.iter().any(|r| r.sessions == 640 && r.context_len == 4_096 && r.fits));
+        assert!(rows
+            .iter()
+            .any(|r| r.sessions == 128 && r.context_len == 4_096 && r.fits));
+        assert!(rows
+            .iter()
+            .any(|r| r.sessions == 256 && r.context_len == 4_096 && r.fits));
+        assert!(rows
+            .iter()
+            .any(|r| r.sessions == 512 && r.context_len == 4_096 && r.fits));
+        assert!(rows
+            .iter()
+            .any(|r| r.sessions == 640 && r.context_len == 4_096 && r.fits));
         // Exactly 39 SWA (l % 4 != 3) and 13 global layers.
         assert_eq!(geom.swa_pattern.iter().filter(|&&s| s).count(), 39);
         // NVFP4 global KV is ~3.55x smaller than BF16 (288 vs 1024 B/token).
@@ -5139,7 +5140,10 @@ mod tests {
         let tc1: Value = serde_json::from_str(&tool_out[1]).unwrap();
         let call1 = &tc1["choices"][0]["delta"]["tool_calls"][0];
         assert_eq!(call1["index"], 1);
-        assert!(call1["id"].as_str().map(|id| id.starts_with("call_") && id.ends_with("_2")).unwrap_or(false));
+        assert!(call1["id"]
+            .as_str()
+            .map(|id| id.starts_with("call_") && id.ends_with("_2"))
+            .unwrap_or(false));
         assert_eq!(call1["function"]["name"], "calc");
 
         // Usage chunk: `choices` MUST be an empty array.
@@ -5811,7 +5815,9 @@ mod tests {
         );
 
         // tool_choice: none keeps tools empty even when TIR kernel mode is enabled.
-        assert!(tools_for_render_with_tir(&req, &GlimmerToolChoice::None, Some(&tir_km)).is_empty());
+        assert!(
+            tools_for_render_with_tir(&req, &GlimmerToolChoice::None, Some(&tir_km)).is_empty()
+        );
 
         // Intercept-only mode does not inject kernel schemas.
         let tir_ic = tir_runtime(TirMode::Intercept, true);
@@ -5820,7 +5826,10 @@ mod tests {
             &GlimmerToolChoice::Auto,
             Some(&tir_ic),
         ));
-        assert_eq!(ic_names, vec!["read_file".to_string(), "python_calc".to_string()]);
+        assert_eq!(
+            ic_names,
+            vec!["read_file".to_string(), "python_calc".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -5833,7 +5842,9 @@ mod tests {
             return;
         };
         let engine = Arc::new(MockGlimmerEngine::new(vec![turn], tok));
-        let gate = Arc::new(TirSecurityGate::from_token("super-secret-kernel-token".to_string()));
+        let gate = Arc::new(TirSecurityGate::from_token(
+            "super-secret-kernel-token".to_string(),
+        ));
         let app = build_glimmer_router_with_gate(
             Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
             gate,
@@ -6060,10 +6071,8 @@ mod tests {
         };
         // Write a 6656-dim probe with b=2 => p_direct ~= 0.88 > 0.5.
         let dim = 6656usize;
-        let dir = std::env::temp_dir().join(format!(
-            "barbatos-glimmer-probe-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("barbatos-glimmer-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let probe_path = dir.join(format!(
             "probe-{}-{:?}.json",
@@ -6120,7 +6129,11 @@ mod tests {
         let seen = engine.seen_requests.lock().unwrap();
         assert_eq!(seen.len(), 2, "expected two submitted turns");
         let shadow_text = engine.tokenizer().decode(
-            &seen[0].prompt_tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(),
+            &seen[0]
+                .prompt_tokens
+                .iter()
+                .map(|&t| t as u32)
+                .collect::<Vec<_>>(),
             false,
         );
         assert!(
@@ -6129,7 +6142,11 @@ mod tests {
         );
         assert!(seen[0].thinking);
         let enforce_text = engine.tokenizer().decode(
-            &seen[1].prompt_tokens.iter().map(|&t| t as u32).collect::<Vec<_>>(),
+            &seen[1]
+                .prompt_tokens
+                .iter()
+                .map(|&t| t as u32)
+                .collect::<Vec<_>>(),
             false,
         );
         assert!(
@@ -6137,9 +6154,12 @@ mod tests {
             "enforce must strip tools from the prompt: {enforce_text:?}"
         );
         assert!(!seen[1].thinking, "enforce must force no-thinking");
-        assert!(enforce_text.ends_with(
-            "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"
-        ), "enforce_text={enforce_text:?}");
+        assert!(
+            enforce_text.ends_with(
+                "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"
+            ),
+            "enforce_text={enforce_text:?}"
+        );
         drop(seen);
         srv.abort();
         let _ = std::fs::remove_file(&probe_path);
@@ -6249,7 +6269,9 @@ mod tests {
         assert_eq!(imgs2, vec!["AAAA".to_string()]);
         assert_eq!(
             msg2.content.unwrap(),
-            format!("{GLIMMER_IMAGE_SENTINEL}[image: unsupported remote url][image: unsupported image]")
+            format!(
+                "{GLIMMER_IMAGE_SENTINEL}[image: unsupported remote url][image: unsupported image]"
+            )
         );
         assert_eq!(
             collect_images_from_messages(&[v.clone(), v2]),
@@ -6276,14 +6298,14 @@ mod tests {
             translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3]).unwrap();
         let needle = [200_080i32, 200_092, 200_092, 200_092, 200_081];
         assert!(
-            ereq.prompt_tokens.windows(needle.len()).any(|w| w == needle),
+            ereq.prompt_tokens
+                .windows(needle.len())
+                .any(|w| w == needle),
             "expanded [200080, 200092*3, 200081] sequence missing"
         );
         assert!(ereq.vision_embeddings.is_none());
         // Count mismatch with supplied counts is a hard error.
-        assert!(
-            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3, 3]).is_err()
-        );
+        assert!(translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3, 3]).is_err());
         // Non-vision/probe path downgrades the sentinel to [image].
         let (probe, _, _) = translate_chat_request(&req, &tok, 32_768).unwrap();
         let decoded = tok.decode(

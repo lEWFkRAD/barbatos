@@ -102,7 +102,9 @@ fn apply_cpu_sampling_penalties(
             }
         }
     }
-    for &tok_id in &sampling.banned_tokens[..(sampling.banned_len as usize).min(sampling.banned_tokens.len())] {
+    for &tok_id in
+        &sampling.banned_tokens[..(sampling.banned_len as usize).min(sampling.banned_tokens.len())]
+    {
         if let Some(l) = logits.get_mut(tok_id as usize) {
             *l = f32::NEG_INFINITY;
         }
@@ -1203,7 +1205,10 @@ impl Qwen4PeerRuntime {
                             );
                             // If mid-block rollback was unavailable (e.g. tree/batched spec),
                             // `slot` already committed `boundary_tok`; skip duplicating delta_ids[0].
-                            let feed_ids: &[u32] = if need_mid_rb && !rolled_back && delta_ids.len() > 1 {
+                            let feed_ids: &[u32] = if need_mid_rb
+                                && !rolled_back
+                                && delta_ids.len() > 1
+                            {
                                 tracing::warn!(
                                     keep_len,
                                     n_committed = res.n_committed,
@@ -1426,7 +1431,8 @@ impl Qwen4PeerRuntime {
                             &tool_out,
                             post_tir_think_disabled,
                         );
-                        let feed_ids: &[u32] = if need_mid_rb && !rolled_back && delta_ids.len() > 1 {
+                        let feed_ids: &[u32] = if need_mid_rb && !rolled_back && delta_ids.len() > 1
+                        {
                             tracing::warn!(
                                 keep_len,
                                 n_committed = res.n_committed,

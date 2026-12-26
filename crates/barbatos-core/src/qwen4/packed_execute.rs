@@ -516,10 +516,8 @@ impl Qwen4Executor {
                     match exec {
                         Ok(exec) => {
                             let before_insert = self.packed_spec_graphs.len().saturating_add(1);
-                            self.packed_spec_graphs.evict_lru_for_insert(
-                                &graph_key,
-                                QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
-                            );
+                            self.packed_spec_graphs
+                                .evict_lru_for_insert(&graph_key, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE);
                             exec.launch(&self.stream)?;
                             self.packed_spec_graphs.insert_mru(
                                 graph_key,

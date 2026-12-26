@@ -171,10 +171,7 @@ pub fn parse_min_m_env_var(value: Option<&str>) -> usize {
 
 /// True when the native cublasLt NVFP4 W4A4 engine is enabled (default ON).
 pub fn cublaslt_enabled_by_env() -> bool {
-    parse_bool_env_var(
-        std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(),
-        true,
-    )
+    parse_bool_env_var(std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(), true)
 }
 
 /// True when cublasLt also covers QKVG / O / LMHead (default ON).
@@ -192,10 +189,7 @@ pub fn cublaslt_min_m_from_env() -> usize {
 
 /// True when FlashDecoding Split-K GQA is enabled (default ON).
 pub fn splitk_gqa_by_env() -> bool {
-    parse_bool_env_var(
-        std::env::var(GLIMMER_SPLITK_GQA_ENV).ok().as_deref(),
-        true,
-    )
+    parse_bool_env_var(std::env::var(GLIMMER_SPLITK_GQA_ENV).ok().as_deref(), true)
 }
 
 /// True when the per-layer 36-byte NVFP4 copies should be dropped after
@@ -335,10 +329,7 @@ impl GlimmerGeometry {
             .iter()
             .map(|v| v.as_f64().unwrap_or(0.0) as f32)
             .collect();
-        let ablation_rank = g
-            .get("ablation_rank")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+        let ablation_rank = g.get("ablation_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ablation_recipe = g
             .get("ablation_recipe")
             .and_then(|v| v.as_str())
@@ -460,10 +451,16 @@ impl GlimmerGeometry {
             );
         }
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
-            bail!("glimmer geometry: invalid rms_norm_eps {}", self.rms_norm_eps);
+            bail!(
+                "glimmer geometry: invalid rms_norm_eps {}",
+                self.rms_norm_eps
+            );
         }
         if !self.post_norm_eps.is_finite() || self.post_norm_eps <= 0.0 {
-            bail!("glimmer geometry: invalid post_norm_eps {}", self.post_norm_eps);
+            bail!(
+                "glimmer geometry: invalid post_norm_eps {}",
+                self.post_norm_eps
+            );
         }
         if !self.qk_scale_factor.is_finite() || self.qk_scale_factor <= 0.0 {
             bail!(
@@ -652,9 +649,9 @@ impl GlimmerProjection {
     pub fn can_fuse(gscales: &[f32]) -> bool {
         match gscales.first() {
             None => false,
-            Some(&g0) => gscales.iter().all(|g| g.to_bits() == g0.to_bits())
-                && g0.is_finite()
-                && g0 > 0.0,
+            Some(&g0) => {
+                gscales.iter().all(|g| g.to_bits() == g0.to_bits()) && g0.is_finite() && g0 > 0.0
+            }
         }
     }
 
@@ -724,9 +721,7 @@ impl GlimmerLtCtx {
     pub fn create(workspace_bytes: usize) -> Result<Self> {
         let raw = unsafe { ffi::barbatos_glimmer_lt_create(workspace_bytes) };
         if raw.is_null() {
-            bail!(
-                "barbatos_glimmer_lt_create returned NULL (workspace_bytes={workspace_bytes})"
-            );
+            bail!("barbatos_glimmer_lt_create returned NULL (workspace_bytes={workspace_bytes})");
         }
         Ok(Self {
             raw: raw as *mut c_void,
@@ -759,18 +754,15 @@ impl GlimmerLtCtx {
         in_dim: usize,
         out_bf16: bool,
     ) -> Result<()> {
-        check_rc(
-            "barbatos_glimmer_lt_prewarm",
-            unsafe {
-                ffi::barbatos_glimmer_lt_prewarm(
-                    self.raw_ctx(),
-                    rows as i32,
-                    out_dim as i32,
-                    in_dim as i32,
-                    i32::from(out_bf16),
-                )
-            },
-        )
+        check_rc("barbatos_glimmer_lt_prewarm", unsafe {
+            ffi::barbatos_glimmer_lt_prewarm(
+                self.raw_ctx(),
+                rows as i32,
+                out_dim as i32,
+                in_dim as i32,
+                i32::from(out_bf16),
+            )
+        })
     }
 }
 
@@ -820,19 +812,16 @@ fn convert_lt_weight(
         .with_context(|| format!("allocating lt weight codes [{out_dim}, {in_dim}]"))?;
     let mut scales = DeviceBuf::alloc(scales_bytes)
         .with_context(|| format!("allocating lt weight scales [{out_dim}, {in_dim}]"))?;
-    check_rc(
-        "barbatos_glimmer_lt_convert_weight",
-        unsafe {
-            ffi::barbatos_glimmer_lt_convert_weight(
-                w_36b,
-                codes.as_mut_ptr() as *mut u8,
-                scales.as_mut_ptr() as *mut u8,
-                out_dim as i32,
-                in_dim as i32,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_lt_convert_weight", unsafe {
+        ffi::barbatos_glimmer_lt_convert_weight(
+            w_36b,
+            codes.as_mut_ptr() as *mut u8,
+            scales.as_mut_ptr() as *mut u8,
+            out_dim as i32,
+            in_dim as i32,
+            stream.raw(),
+        )
+    })?;
     Ok(GlimmerLtWeight {
         codes,
         scales,
@@ -976,8 +965,12 @@ fn tensor_bytes_checked(pack: &BasaltContainer, name: &str, expect: usize) -> Re
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("glimmer pack is missing tensor '{name}'"))?;
-    let bytes = usize::try_from(spec.bytes)
-        .map_err(|_| anyhow!("glimmer tensor '{name}' byte size {} overflows usize", spec.bytes))?;
+    let bytes = usize::try_from(spec.bytes).map_err(|_| {
+        anyhow!(
+            "glimmer tensor '{name}' byte size {} overflows usize",
+            spec.bytes
+        )
+    })?;
     if expect != 0 && bytes != expect {
         bail!(
             "glimmer tensor '{name}' is {bytes} B, expected {expect} B (type_id={}, shape={:?})",
@@ -1062,8 +1055,12 @@ fn load_projection(
     let fuse = cfg.fuse_projections && GlimmerProjection::can_fuse(&gscales);
 
     if fuse {
-        let mut buf = DeviceBuf::alloc(cursor)
-            .with_context(|| format!("allocating fused glimmer projection {names:?} ({} B)", cursor))?;
+        let mut buf = DeviceBuf::alloc(cursor).with_context(|| {
+            format!(
+                "allocating fused glimmer projection {names:?} ({} B)",
+                cursor
+            )
+        })?;
         for ((name, &rows), &off) in names.iter().zip(out_dims.iter()).zip(part_offsets.iter()) {
             let expect = expect_nvfp4_bytes(name, rows, in_dim)?;
             let raw = read_tensor_vec(pack, name, expect)?;
@@ -1122,7 +1119,13 @@ fn load_ablation(
         stream,
         "glimmer ablation vectors",
     )?;
-    let s = upload_tensor(pack, &s_name, rank * 4, stream, "glimmer ablation strengths")?;
+    let s = upload_tensor(
+        pack,
+        &s_name,
+        rank * 4,
+        stream,
+        "glimmer ablation strengths",
+    )?;
     Ok(GlimmerAblation { v, s, rank })
 }
 
@@ -1265,7 +1268,9 @@ impl GlimmerWeights {
         let lt_min_m = cublaslt_min_m_from_env();
         let splitk_gqa = splitk_gqa_by_env();
         let static_mlp_scale = parse_bool_env_var(
-            std::env::var("BARBATOS_GLIMMER_STATIC_MLP_SCALE").ok().as_deref(),
+            std::env::var("BARBATOS_GLIMMER_STATIC_MLP_SCALE")
+                .ok()
+                .as_deref(),
             true,
         );
         let mlp_in_scales = glimmer_mlp_input_scales_from_meta(_meta);
@@ -1405,7 +1410,14 @@ impl GlimmerWeights {
                         h,
                         stream,
                     )?),
-                    Some(load_ablation(pack, l, "ablate_mlp", ablation_rank, h, stream)?),
+                    Some(load_ablation(
+                        pack,
+                        l,
+                        "ablate_mlp",
+                        ablation_rank,
+                        h,
+                        stream,
+                    )?),
                 )
             } else {
                 (None, None)
@@ -1463,8 +1475,7 @@ impl GlimmerWeights {
                 if lw.gate_up.fused {
                     let w_ptr = lw.gate_up.buf.as_ptr();
                     let gs = lw.gate_up.gscale;
-                    lw.lt_gate_up =
-                        Some(convert_lt_weight(w_ptr, gs, gate_up_dim, h, stream)?);
+                    lw.lt_gate_up = Some(convert_lt_weight(w_ptr, gs, gate_up_dim, h, stream)?);
                 }
                 let d_ptr = lw.down.as_ptr();
                 let d_gs = lw.down_gscale;
@@ -1497,9 +1508,8 @@ impl GlimmerWeights {
             // With a drafter configured, `GlimmerDflash2Runtime::load` binds
             // `target_weights.output.device_addr()` (and cublasLt shares
             // `lt_output`), so keep it resident for safety.
-            let dflash2_configured = dflash2_env_configured(
-                std::env::var(GLIMMER_DFLASH2_ENV).ok().as_deref(),
-            );
+            let dflash2_configured =
+                dflash2_env_configured(std::env::var(GLIMMER_DFLASH2_ENV).ok().as_deref());
             if !dflash2_configured && lt_output.is_some() {
                 free_device_buf(&mut output)?;
             }
@@ -1514,12 +1524,8 @@ impl GlimmerWeights {
                 lt_bytes += w.bytes_total();
             }
         }
-        let bytes_total = Self::compute_loaded_bytes(
-            &output_norm,
-            &output,
-            &token_embd,
-            &layers,
-        ) + lt_bytes;
+        let bytes_total =
+            Self::compute_loaded_bytes(&output_norm, &output, &token_embd, &layers) + lt_bytes;
         Ok(Self {
             geometry: geom,
             token_embd,
@@ -1576,9 +1582,7 @@ impl GlimmerWeights {
 
     /// True when every layer has fused QKVG + gate/up projections.
     pub fn all_fused(&self) -> bool {
-        self.layers
-            .iter()
-            .all(|l| l.qkvg.fused && l.gate_up.fused)
+        self.layers.iter().all(|l| l.qkvg.fused && l.gate_up.fused)
     }
 
     /// True when the cublasLt W4A4 engine is active for a batch of `rows` rows
@@ -1769,11 +1773,7 @@ mod tests {
         let b = GlimmerWeights::expected_bytes(&g, 0).unwrap();
         // token_embd + lm_head: 2 * 756_467_712
         let globals = 2u64 * 756_467_712 + 6656 * 4;
-        let per_layer = 4 * (6656 * 4) as u64
-            + 32_587_776
-            + 15_335_424
-            + 149_520_384
-            + 74_760_192;
+        let per_layer = 4 * (6656 * 4) as u64 + 32_587_776 + 15_335_424 + 149_520_384 + 74_760_192;
         let want = globals + per_layer * 52;
         assert_eq!(b, want);
         let gib = b as f64 / GIB;
@@ -1833,10 +1833,12 @@ mod tests {
         // Pure predicate: only truthy spellings disable ablation.
         for v in ["1", "true", "TRUE", "on", "yes"] {
             let t = v.trim();
-            assert!(t == "1"
-                || t.eq_ignore_ascii_case("true")
-                || t.eq_ignore_ascii_case("on")
-                || t.eq_ignore_ascii_case("yes"));
+            assert!(
+                t == "1"
+                    || t.eq_ignore_ascii_case("true")
+                    || t.eq_ignore_ascii_case("on")
+                    || t.eq_ignore_ascii_case("yes")
+            );
         }
         assert!(!ablation_disabled_by_env() || std::env::var(GLIMMER_DISABLE_ABLATION_ENV).is_ok());
     }
@@ -1879,16 +1881,16 @@ mod tests {
         assert_eq!(parse_min_m_env_var(Some("-2")), 4);
         assert_eq!(GLIMMER_CUBLASLT_ENV, "BARBATOS_GLIMMER_CUBLASLT");
         assert_eq!(GLIMMER_CUBLASLT_ALL_ENV, "BARBATOS_GLIMMER_CUBLASLT_ALL");
-        assert_eq!(GLIMMER_CUBLASLT_MIN_M_ENV, "BARBATOS_GLIMMER_CUBLASLT_MIN_M");
+        assert_eq!(
+            GLIMMER_CUBLASLT_MIN_M_ENV,
+            "BARBATOS_GLIMMER_CUBLASLT_MIN_M"
+        );
         assert_eq!(GLIMMER_SPLITK_GQA_ENV, "BARBATOS_GLIMMER_SPLITK_GQA");
         assert_eq!(GLIMMER_DROP_36B_ENV, "BARBATOS_GLIMMER_DROP_36B");
         // Env getters agree with the pure parser on the ambient environment.
         assert_eq!(
             cublaslt_enabled_by_env(),
-            parse_bool_env_var(
-                std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(),
-                true
-            )
+            parse_bool_env_var(std::env::var(GLIMMER_CUBLASLT_ENV).ok().as_deref(), true)
         );
         assert_eq!(
             cublaslt_min_m_from_env(),

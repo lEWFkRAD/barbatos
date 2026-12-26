@@ -411,7 +411,9 @@ mod wave5a_cuda_kernel_tests {
         let mut s = seed;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((s >> 40) as i32) - (1 << 23);
             out.push((u as f32 / (1u32 << 23) as f32) * scale);
         }
@@ -432,8 +434,7 @@ mod wave5a_cuda_kernel_tests {
 
     fn download_f32(buf: &DeviceBuf, len: usize, stream: &CudaStream) -> Vec<f32> {
         let mut out = vec![0.0f32; len];
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 4) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 4) };
         buf.copy_to_host_async(bytes, stream).expect("download f32");
         stream.sync().expect("sync");
         out
@@ -441,7 +442,8 @@ mod wave5a_cuda_kernel_tests {
 
     fn download_u8(buf: &DeviceBuf, len: usize, stream: &CudaStream) -> Vec<u8> {
         let mut out = vec![0u8; len];
-        buf.copy_to_host_async(&mut out, stream).expect("download u8");
+        buf.copy_to_host_async(&mut out, stream)
+            .expect("download u8");
         stream.sync().expect("sync");
         out
     }

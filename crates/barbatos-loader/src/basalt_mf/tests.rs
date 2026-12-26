@@ -13,11 +13,7 @@ fn unique_tmp_basalt(tag: &str) -> PathBuf {
     ))
 }
 
-fn write_synthetic_basalt(
-    path: &Path,
-    sections: &[(&str, Vec<u8>)],
-    tamper_section: Option<&str>,
-) {
+fn write_synthetic_basalt(path: &Path, sections: &[(&str, Vec<u8>)], tamper_section: Option<&str>) {
     let mut file_bytes = Vec::new();
     // Reserve header + TOC rounded up to 2 MiB alignment
     let mut cursor = SECTION_ALIGN as usize;
@@ -29,8 +25,7 @@ fn write_synthetic_basalt(
             sha[0] ^= 0xff;
         }
         entries.push((*name, off, data.len() as u64, sha));
-        let padded =
-            (data.len() + (SECTION_ALIGN as usize) - 1) & !((SECTION_ALIGN as usize) - 1);
+        let padded = (data.len() + (SECTION_ALIGN as usize) - 1) & !((SECTION_ALIGN as usize) - 1);
         cursor += padded.max(SECTION_ALIGN as usize);
     }
     file_bytes.resize(cursor, 0u8);
@@ -571,8 +566,7 @@ fn ple_nvme_cache_no_po2_truncation_and_inline_hit_fastpath() {
         }
         std::fs::write(&path, &bytes).unwrap();
         let cache_mib = 4u64;
-        let reader =
-            PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
+        let reader = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
         let entry_bytes = row_bytes + std::mem::size_of::<u64>();
         let budget = (cache_mib as usize) * 1024 * 1024;
         let actual_bytes = reader.cache_capacity_rows() * entry_bytes;

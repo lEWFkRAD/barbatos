@@ -46,7 +46,8 @@ pub fn parse_cuda_graphs_env(value: Option<&str>) -> bool {
 #[inline]
 pub fn cuda_graphs_enabled_by_env() -> bool {
     static ONCE: OnceLock<bool> = OnceLock::new();
-    *ONCE.get_or_init(|| parse_cuda_graphs_env(std::env::var(DSV41_CUDA_GRAPHS_ENV).ok().as_deref()))
+    *ONCE
+        .get_or_init(|| parse_cuda_graphs_env(std::env::var(DSV41_CUDA_GRAPHS_ENV).ok().as_deref()))
 }
 
 /// Combine env gate and timing-profile gate. The timing profiler records and
@@ -133,10 +134,13 @@ pub fn graph_key_for_batch_opts(
     let spec_verify = allow_spec_verify
         && tokens_per_step > 1
         && batch.engram_steps.len() * tokens_per_step == rows
-        && batch.engram_steps.iter().all(|s| s.tokens.len() == tokens_per_step)
         && batch
-            .sample_rows
-            .map_or(false, |sr| sr.len() == rows && sr.iter().enumerate().all(|(k, &r)| k == r));
+            .engram_steps
+            .iter()
+            .all(|s| s.tokens.len() == tokens_per_step)
+        && batch.sample_rows.map_or(false, |sr| {
+            sr.len() == rows && sr.iter().enumerate().all(|(k, &r)| k == r)
+        });
     if !pure_decode && !spec_verify {
         return None;
     }
@@ -379,13 +383,7 @@ mod tests {
     fn eligibility_gates_pure_decode_and_timing_profile() {
         let (slot_ids, positions, tokens, steps) = make_decode_rows(4, 12);
         let sample: Vec<usize> = (0..4).collect();
-        let batch = decode_batch(
-            &slot_ids,
-            &positions,
-            &tokens,
-            &steps,
-            Some(&sample),
-        );
+        let batch = decode_batch(&slot_ids, &positions, &tokens, &steps, Some(&sample));
         let key = graph_key_for_batch(&batch, 40, 40).expect("pure decode eligible");
         assert_eq!(key.rows, 4);
         assert!(!key.has_compressed_ctx);
@@ -404,22 +402,10 @@ mod tests {
 
         // Missing/partial/reordered sample rows are not eligible.
         let partial = [0usize, 1, 2];
-        let b_partial = decode_batch(
-            &slot_ids,
-            &positions,
-            &tokens,
-            &steps,
-            Some(&partial),
-        );
+        let b_partial = decode_batch(&slot_ids, &positions, &tokens, &steps, Some(&partial));
         assert_eq!(graph_key_for_batch(&b_partial, 40, 40), None);
         let reordered = [1usize, 0, 2, 3];
-        let b_reord = decode_batch(
-            &slot_ids,
-            &positions,
-            &tokens,
-            &steps,
-            Some(&reordered),
-        );
+        let b_reord = decode_batch(&slot_ids, &positions, &tokens, &steps, Some(&reordered));
         assert_eq!(graph_key_for_batch(&b_reord, 40, 40), None);
 
         // Compressed context threshold follows the absolute row positions.
@@ -513,8 +499,18 @@ mod tests {
         assert!(key.dspark_tap);
         // B=2, k=1 -> same 4 rows but two 2-token steps: distinct key.
         let steps2 = vec![
-            SessionStep { session_id: 0, tokens: vec![1, 2], pos0: 10, prev: None },
-            SessionStep { session_id: 1, tokens: vec![3, 4], pos0: 20, prev: None },
+            SessionStep {
+                session_id: 0,
+                tokens: vec![1, 2],
+                pos0: 10,
+                prev: None,
+            },
+            SessionStep {
+                session_id: 1,
+                tokens: vec![3, 4],
+                pos0: 20,
+                prev: None,
+            },
         ];
         let b2 = decode_batch(
             &[0i32, 0, 1, 1],
