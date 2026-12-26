@@ -134,6 +134,7 @@ struct Rig {
     addr: SocketAddr,
     fail_next_step: Arc<AtomicBool>,
     memory: Arc<FakeMemory>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Rig {
@@ -167,7 +168,8 @@ impl Rig {
         let counters = Arc::new(GlimmerLiveCounters::default());
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let (tok, worker_counters) = (Arc::clone(tokenizer), Arc::clone(&counters));
-        std::thread::spawn(move || run_live_glimmer_worker(exec, tok, job_rx, worker_counters));
+        let worker =
+            std::thread::spawn(move || run_live_glimmer_worker(exec, tok, job_rx, worker_counters));
         let engine = Arc::new(LiveGlimmerEngine {
             model_id: "fake".to_string(),
             max_slots: slots,
@@ -184,6 +186,7 @@ impl Rig {
             counters,
             overlay_registry: Arc::new(DenseOverlayRegistry::new()),
             started_at: Instant::now(),
+            saving_worker: None,
         });
         let (addr, _) = spawn_server(build_glimmer_router(engine.clone()));
         Self {
@@ -191,6 +194,7 @@ impl Rig {
             addr,
             fail_next_step,
             memory,
+            worker: std::sync::Mutex::new(Some(worker)),
         }
     }
 
@@ -719,4 +723,20 @@ fn speeds_come_from_the_right_stretch_of_time() {
     }
     let ttft_ms = counters.sample_rates(0, 0).2;
     assert_eq!(ttft_ms, Some(60.0), "without the one from 400 s ago");
+}
+
+/// Chats are saved when the worker ends, so an idle one must not sleep through the stop.
+#[tokio::test]
+async fn an_idle_worker_ends_when_the_engine_stops() {
+    let Some(tok) = test_tokenizer() else {
+        return;
+    };
+    let rig = Rig::new(&tok, 1, 1, says(&tok, "hi"));
+    let worker = rig.worker.lock().unwrap().take().unwrap();
+    rig.engine.counters.shutdown.store(true, Ordering::Release);
+    wait_for_worker(&worker, Duration::from_millis(100)).await;
+    assert!(!worker.is_finished(), "nothing woke it");
+    rig.engine.job_tx.send(LiveWorkerJob::Stop).unwrap();
+    wait_for_worker(&worker, Duration::from_secs(5)).await;
+    assert!(worker.is_finished());
 }

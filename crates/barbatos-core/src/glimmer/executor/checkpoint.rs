@@ -194,6 +194,11 @@ pub(super) fn drafter_recovers(len: usize, start: usize, tail: usize) -> bool {
     len.saturating_sub(start) >= tail
 }
 
+/// One window of K and V rows of every sliding-window layer.
+pub(super) fn buffer_bytes(l: &GlimmerKvLayout) -> usize {
+    l.n_swa * 2 * l.sliding_window * l.swa_tok_bytes as usize
+}
+
 /// Checkpoints per slot, as far as `BARBATOS_GLIMMER_PROMPT_CKPT_MIB` allows: one for the next
 /// turn, one at the end of the prompt, and an older one for a chat that is edited further back.
 const PER_SLOT: usize = 3;
@@ -220,13 +225,24 @@ impl Store {
         } else {
             0
         };
-        let rows = layout.n_swa * 2 * layout.sliding_window;
-        let window_bytes = rows * layout.swa_tok_bytes as usize;
+        let window_bytes = buffer_bytes(layout);
         Self::new(
             mib.checked_mul(1 << 20).unwrap_or(0),
             window_bytes,
             max_slots,
         )
+    }
+
+    /// A buffer for rows that come from elsewhere, and its address.
+    pub(super) fn claim_addr(&mut self) -> Option<(Arc<u64>, u64)> {
+        let (id, buf) = self.claim(|bytes| DeviceBuf::alloc(bytes).ok())?;
+        Some((id, buf.device_addr()))
+    }
+
+    /// Address of the buffer of each checkpoint of `s`, in their order.
+    pub(super) fn addrs(&self, s: &GlimmerSlotRuntime) -> Option<Vec<u64>> {
+        let addr = |c| self.get(c).map(DeviceBuf::device_addr);
+        s.checkpoints.iter().map(addr).collect()
     }
 
     /// Give `dst` the first `snapshot.pos` tokens of `src`, with the saved window.
