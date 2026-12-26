@@ -153,7 +153,6 @@ impl MinTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bpe_common::gpt2_bytes_to_unicode;
 
     fn min_tokens(words: &[&str], drop: Option<u8>) -> MinTokens {
         let mut vocab: Vec<Box<[u8]>> = (0..=255u8)
