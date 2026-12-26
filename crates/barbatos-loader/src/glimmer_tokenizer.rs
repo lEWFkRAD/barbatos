@@ -10,16 +10,21 @@
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::bpe_common::{
-    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, pretokenizer_regex,
-    MAX_VOCAB_ID,
+    bpe_merge_spans, bpe_merge_spans_until, for_each_pretokenized_chunk, gpt2_bytes_to_unicode,
+    pretokenizer_regex, try_for_each_pretokenized_chunk, MAX_VOCAB_ID,
 };
 use crate::bpe_ids::{FoldMap, IdPairBpe};
+pub use crate::encode_limit::{EncodeLimit, EncodeStop};
+use crate::encode_limit::{MinTokens, LONG_PIECE_BYTES};
 use crate::tokenizer::{ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
 
@@ -366,6 +371,8 @@ pub struct GlimmerTokenizer {
     pub pad_token_id: u32,
     pub start_token_id: u32,
     pub message_token_id: u32,
+    /// Built the first time a very long piece may not fit.
+    min_tokens: OnceLock<MinTokens>,
 }
 
 impl GlimmerTokenizer {
@@ -554,6 +561,7 @@ impl GlimmerTokenizer {
             pad_token_id,
             start_token_id,
             message_token_id,
+            min_tokens: OnceLock::new(),
         })
     }
 
@@ -573,18 +581,124 @@ impl GlimmerTokenizer {
             .unwrap_or(&[])
     }
 
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
-        for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
-            self.bpe.encode_piece(piece.as_bytes(), out);
+    /// Adds nothing once `cancelled` is set; the caller checks that before it uses `out`.
+    fn encode_bpe_chunk(&self, piece: &str, out: &mut Vec<u32>, cancelled: &AtomicBool) {
+        if piece.is_empty() {
+            return;
+        }
+        // Map raw UTF-8 bytes to GPT-2 printable Unicode chars.
+        let mut mapped = String::with_capacity(piece.len());
+        for &b in piece.as_bytes() {
+            mapped.push(self.byte_encoder[b as usize]);
+        }
+        let n_chars = mapped.chars().count();
+        if n_chars == 0 {
+            return;
+        }
+        if let Some(&id) = self.vocab.get(&mapped) {
+            out.push(id);
+            return;
+        }
+        let mut starts: Vec<usize> = Vec::with_capacity(n_chars);
+        let mut ends: Vec<usize> = Vec::with_capacity(n_chars);
+        for (idx, ch) in mapped.char_indices() {
+            starts.push(idx);
+            ends.push(idx + ch.len_utf8());
+        }
+        bpe_merge_spans_until(
+            &starts,
+            &mut ends,
+            |(ls, le), (rs, re)| {
+                let mut key = String::with_capacity((le - ls) + (re - rs) + 1);
+                key.push_str(&mapped[ls..le]);
+                key.push('\0');
+                key.push_str(&mapped[rs..re]);
+                match self.merges.get(&key) {
+                    Some(&rank) => {
+                        let mut merged = String::with_capacity(re - ls);
+                        merged.push_str(&mapped[ls..le]);
+                        merged.push_str(&mapped[rs..re]);
+                        if self.vocab.contains_key(&merged) {
+                            rank
+                        } else {
+                            usize::MAX
+                        }
+                    }
+                    None => usize::MAX,
+                }
+            },
+            |s, e| {
+                let sub = &mapped[s..e];
+                if let Some(&id) = self.vocab.get(sub) {
+                    out.push(id);
+                } else {
+                    // Fallback: emit single mapped chars (all single bytes exist).
+                    for ch in sub.chars() {
+                        let mut one = String::new();
+                        one.push(ch);
+                        if let Some(&id) = self.vocab.get(&one) {
+                            out.push(id);
+                        }
+                    }
+                }
+            },
+            || cancelled.load(Ordering::Relaxed),
+        );
+    }
+
+    fn encode_ordinary(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        limit: &EncodeLimit,
+    ) -> Result<(), EncodeStop> {
+        let flow = try_for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
+            if let Err(stop) = self.check_piece(piece, out.len(), limit) {
+                return ControlFlow::Break(stop);
+            }
+            self.encode_bpe_chunk(piece, out, limit.cancelled);
+            ControlFlow::Continue(())
         });
+        match flow {
+            ControlFlow::Break(stop) => Err(stop),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// Stop before `piece` when the answer is already known. Text without spaces is one piece
+    /// however long it is, so a long piece that could cross the limit is first checked against
+    /// the fewest tokens it can possibly become.
+    fn check_piece(&self, piece: &str, have: usize, limit: &EncodeLimit) -> Result<(), EncodeStop> {
+        limit.check(have)?;
+        if piece.len() < LONG_PIECE_BYTES || have.saturating_add(piece.len()) < limit.max_tokens {
+            return Ok(());
+        }
+        let room = limit.max_tokens - have;
+        let fewest = self
+            .min_tokens
+            .get_or_init(|| MinTokens::new(self.vocab.keys(), &self.byte_encoder))
+            .at_least(piece.as_bytes(), room, limit.cancelled);
+        limit.check(have + fewest)
     }
 
     /// Encode text. When `allow_special` is true, special tokens are emitted by id.
     pub fn encode(&self, text: &str, allow_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
+        // Without a limit nothing can stop the encoder early.
+        let _ = self.encode_into(text, allow_special, &mut out, &EncodeLimit::NONE);
+        out
+    }
+
+    fn encode_into(
+        &self,
+        text: &str,
+        allow_special: bool,
+        out: &mut Vec<u32>,
+        limit: &EncodeLimit,
+    ) -> Result<(), EncodeStop> {
         if !allow_special || self.special_tokens.is_empty() {
-            self.encode_ordinary(text, &mut out);
-            return out;
+            self.encode_ordinary(text, out, limit)?;
+            return limit.check(out.len());
         }
         let mut pos = 0usize;
         let mut ordinary_start = 0usize;
@@ -597,9 +711,10 @@ impl GlimmerTokenizer {
             });
             if let Some((len, tid)) = matched {
                 if ordinary_start < pos {
-                    self.encode_ordinary(&text[ordinary_start..pos], &mut out);
+                    self.encode_ordinary(&text[ordinary_start..pos], out, limit)?;
                 }
                 out.push(tid);
+                limit.check(out.len())?;
                 pos += len;
                 ordinary_start = pos;
             } else {
@@ -607,9 +722,9 @@ impl GlimmerTokenizer {
             }
         }
         if ordinary_start < text.len() {
-            self.encode_ordinary(&text[ordinary_start..], &mut out);
+            self.encode_ordinary(&text[ordinary_start..], out, limit)?;
         }
-        out
+        limit.check(out.len())
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
@@ -627,6 +742,19 @@ impl GlimmerTokenizer {
         self.encode(prompt, true)
     }
 
+    /// [`Self::encode_prompt`] that gives up as soon as the prompt is certain to reach
+    /// `limit.max_tokens`, or when `limit.cancelled` is set. A prompt below the limit always
+    /// gets exactly the ids of [`Self::encode_prompt`].
+    pub fn encode_prompt_limited(
+        &self,
+        prompt: &str,
+        limit: &EncodeLimit,
+    ) -> Result<Vec<u32>, EncodeStop> {
+        let mut out = Vec::new();
+        self.encode_into(prompt, true, &mut out, limit)?;
+        Ok(out)
+    }
+
     /// Encode a rendered prompt containing [`GLIMMER_IMAGE_SENTINEL`] markers,
     /// expanding the `i`-th marker into
     /// `[<|image_start|>, <|patch|> * image_token_counts[i], <|image_end|>]`.
@@ -639,9 +767,20 @@ impl GlimmerTokenizer {
         rendered: &str,
         image_token_counts: &[usize],
     ) -> Result<Vec<u32>> {
+        self.encode_prompt_with_images_limited(rendered, image_token_counts, &EncodeLimit::NONE)
+    }
+
+    /// [`Self::encode_prompt_with_images`] with the early stop of
+    /// [`Self::encode_prompt_limited`]; the error is then an [`EncodeStop`].
+    pub fn encode_prompt_with_images_limited(
+        &self,
+        rendered: &str,
+        image_token_counts: &[usize],
+        limit: &EncodeLimit,
+    ) -> Result<Vec<u32>> {
         if !rendered.contains(GLIMMER_IMAGE_SENTINEL) {
             if image_token_counts.is_empty() {
-                return Ok(self.encode_prompt(rendered));
+                return Ok(self.encode_prompt_limited(rendered, limit)?);
             }
             bail!(
                 "encode_prompt_with_images: {} image token counts supplied but no image sentinel in prompt",
@@ -659,12 +798,13 @@ impl GlimmerTokenizer {
         let mut out = Vec::new();
         for (i, span) in spans.iter().enumerate() {
             if !span.is_empty() {
-                out.extend(self.encode_prompt(span));
+                self.encode_into(span, true, &mut out, limit)?;
             }
             if i < n_sentinels {
                 out.push(GLIMMER_IMAGE_START_TOKEN_ID);
                 out.extend(std::iter::repeat(GLIMMER_IMAGE_TOKEN_ID).take(image_token_counts[i]));
                 out.push(GLIMMER_IMAGE_END_TOKEN_ID);
+                limit.check(out.len())?;
             }
         }
         Ok(out)
@@ -2328,6 +2468,118 @@ mod tests {
         assert!(tok.encode_prompt_with_images(&one, &[]).is_err());
         assert!(tok.encode_prompt_with_images(plain, &[1]).is_err());
     }
+    /// A small tokenizer in the real format, so these tests run without the model files.
+    fn small_tok() -> GlimmerTokenizer {
+        let (enc, _) = gpt2_bytes_to_unicode();
+        let mut vocab: Map<String, Value> = Map::new();
+        for (b, ch) in enc.iter().enumerate() {
+            vocab.insert(ch.to_string(), Value::from(b));
+        }
+        let merges = ["a b", "ab c", "c a", "ab ab", "b c", "Ġ a", "abab abab"];
+        for (i, m) in merges.iter().enumerate() {
+            vocab.insert(m.replace(' ', ""), Value::from(256 + i));
+        }
+        let json = serde_json::json!({
+            "model": { "type": "BPE", "vocab": vocab, "merges": merges },
+            "added_tokens": [{ "id": 300, "content": "<|eot|>", "special": true }],
+        });
+        GlimmerTokenizer::from_tokenizer_json(&json.to_string()).unwrap()
+    }
+
+    fn limit_texts() -> Vec<String> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut letters = |n: usize| -> String {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (b'a' + (x >> 32) as u8 % 5) as char
+                })
+                .collect()
+        };
+        vec![
+            letters(150_000),
+            "ab".repeat(75_000),
+            " ".repeat(150_000),
+            "é世".repeat(30_000),
+            format!(
+                "hi <|eot|>{} abc\n<|eot|>{}",
+                letters(90_000),
+                letters(70_000)
+            ),
+            "ab abc, ca\n".repeat(5_000),
+            "<|eot|>".repeat(3_000),
+        ]
+    }
+
+    #[test]
+    fn limited_encode_never_refuses_a_text_that_fits() {
+        for tok in [Some(small_tok()), real_tok()].into_iter().flatten() {
+            for text in limit_texts() {
+                let ids = tok.encode_prompt(&text);
+                let fits = tok.encode_prompt_limited(&text, &EncodeLimit::tokens(ids.len() + 1));
+                assert_eq!(fits.as_ref(), Ok(&ids));
+                let refused = tok.encode_prompt_limited(&text, &EncodeLimit::tokens(ids.len()));
+                assert_eq!(
+                    refused,
+                    Err(EncodeStop::TooLong {
+                        at_least: ids.len()
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn limited_encode_stops_soon_after_the_limit() {
+        for tok in [Some(small_tok()), real_tok()].into_iter().flatten() {
+            for text in limit_texts() {
+                let all = tok.encode_prompt(&text).len();
+                let max_tokens = all / 10;
+                match tok.encode_prompt_limited(&text, &EncodeLimit::tokens(max_tokens)) {
+                    Err(EncodeStop::TooLong { at_least }) => {
+                        assert!(
+                            (max_tokens..max_tokens + 100).contains(&at_least),
+                            "{at_least}"
+                        );
+                    }
+                    other => panic!("{all} tokens passed a limit of {max_tokens}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limited_encode_stops_when_cancelled() {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let limit = EncodeLimit {
+            max_tokens: usize::MAX,
+            cancelled: &cancelled,
+        };
+        for text in limit_texts() {
+            let mut out = Vec::new();
+            let stopped = small_tok().encode_into(&text, true, &mut out, &limit);
+            assert_eq!(stopped, Err(EncodeStop::Cancelled));
+            assert!(out.len() <= 1, "{} tokens after the cancel", out.len());
+        }
+    }
+
+    #[test]
+    fn limited_encode_counts_image_tokens() {
+        let tok = small_tok();
+        let text = format!("a{GLIMMER_IMAGE_SENTINEL}b");
+        let ids = tok.encode_prompt_with_images(&text, &[50]).unwrap();
+        let run =
+            |max| tok.encode_prompt_with_images_limited(&text, &[50], &EncodeLimit::tokens(max));
+        assert_eq!(run(ids.len() + 1).unwrap(), ids);
+        let stop = run(ids.len()).unwrap_err();
+        assert!(
+            matches!(stop.downcast_ref(), Some(EncodeStop::TooLong { .. })),
+            "{stop}"
+        );
+    }
+
     #[test]
     fn stream_parser_surfaces_truncated_atem_invoke_on_finish() {
         let truncated = " to=self<|message|>Write HTML file.<|eom|><|start|>assistant to=commentary<|message|>Building the dashboard page now.<|eom|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">/tmp/dash.html</atem:parameter>\n<atem:parameter name=\"content\"><html><body><h1>Long HTML";
