@@ -2648,26 +2648,21 @@ impl GlimmerExecutor {
                         )?;
                     }
                     if !df2_synced {
-                        if let Some(rec_start) = df2_tail_recovery_start(
+                        // Read the drafter's window again if the target still holds the
+                        // rows before it. If not, keep the reused prefix and draft from an
+                        // empty ring that fills as the turn goes on. Without a usable ring
+                        // the turn would not draft, and neither would any chat beside it.
+                        start_pos = df2_tail_recovery_start(
                             prompt.len(),
                             m.matched_len,
                             donor_ring_start,
                             df2.sliding_window(),
                             window,
-                        ) {
-                            start_pos = rec_start;
-                            df2.clear_slot_ring(slot, &self.stream)?;
-                            if start_pos > 0 {
-                                df2.advance_committed_only(slot, 0, start_pos)?;
-                            }
-                            df2_synced = true;
-                        } else {
-                            // Target SWA guard prevents backing up start_pos:
-                            // keep instant target-KV prefix reuse, reset the
-                            // drafter slot, and run this turn non-speculatively.
-                            df2.reset_slot(slot)?;
-                            df2_synced = false;
-                        }
+                        )
+                        .unwrap_or(start_pos);
+                        df2.clear_slot_ring(slot, &self.stream)?;
+                        df2.advance_committed_only(slot, 0, start_pos)?;
+                        df2_synced = true;
                     }
                 }
             }
