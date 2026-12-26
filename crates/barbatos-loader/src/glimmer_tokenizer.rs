@@ -1279,6 +1279,8 @@ pub enum GlimmerParseEvent {
 struct Segment<'a> {
     rcpt: Option<String>,
     body: &'a str,
+    /// Where `body` starts in the segmented text.
+    body_start: usize,
     closed: bool,
 }
 
@@ -1342,6 +1344,83 @@ fn trim_open_body(body: &str, tail_header_re: &Regex) -> String {
     }
 }
 
+/// True when one of `markers` was completed by the text from byte `before` on. Every marker ends
+/// in `>`, so looking back from each new `>` finds it, also when it arrived in several pieces.
+fn marker_arrived(text: &str, before: usize, markers: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    (before..bytes.len())
+        .any(|at| bytes[at] == b'>' && markers.iter().any(|m| bytes[..=at].ends_with(m.as_bytes())))
+}
+
+/// `trim_open_body(body).len()`, or `sent` when that is not more than `sent`. Reads only the
+/// text that was not sent yet.
+///
+/// `body[..sent]` is an earlier result of the same trimming, so it does not end in ` to=...`.
+/// A ` to=...` tail of the longer body can therefore start no earlier than at the last sent
+/// character.
+fn sendable_len(body: &str, sent: usize) -> usize {
+    let last_sent = body[..sent].chars().next_back().map_or(0, char::len_utf8);
+    let mut len = body.len();
+    loop {
+        let mut cut = len - trailing_partial_marker_len(&body[..len]);
+        if cut <= sent {
+            return sent;
+        }
+        let from = sent - last_sent;
+        let space = body[from..cut]
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace());
+        if let Some((at, c)) = space {
+            let word = &body[from + at + c.len_utf8()..cut];
+            if word == "t" || word == "to" || (word.starts_with("to=") && !word.contains('<')) {
+                cut = from + at;
+            }
+        }
+        cut = body[..cut].trim_end_matches([' ', '\t']).len();
+        if cut <= sent {
+            return sent;
+        }
+        if cut == len {
+            return len;
+        }
+        len = cut;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Reasoning,
+    Content,
+    Commentary,
+    Tool,
+}
+
+/// What new text without a marker can still change. Decided by the last read of the whole turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    /// Not known: read the whole turn again.
+    Unknown,
+    /// Nothing: the text belongs to no channel until the next marker.
+    Settled,
+    /// It adds to the end of this channel's body and changes nothing else.
+    Open {
+        channel: Channel,
+        /// Where the body starts in the turn.
+        body_start: usize,
+        /// Bytes of the body already sent as deltas. Not used for a tool channel.
+        sent: usize,
+    },
+}
+
+/// Result of reading the whole turn.
+struct Classified {
+    reasoning: String,
+    content: String,
+    commentary: String,
+    calls: Vec<ParsedToolCall>,
+    tail: Tail,
+}
+
 pub struct GlimmerStreamParser {
     text: String,
     emitted_reasoning: String,
@@ -1352,6 +1431,10 @@ pub struct GlimmerStreamParser {
     /// so raw tokens at the head of the stream belong to `<rcpt>` (`final`/`user`
     /// or a forced tool name).
     initial_recipient: Option<String>,
+    tail: Tail,
+    /// Bytes of answer text looked at so far; the work must not grow with the square of the turn.
+    #[cfg(test)]
+    bytes_read: usize,
     header_re: Regex,
     end_re: Regex,
     tail_header_re: Regex,
@@ -1386,6 +1469,9 @@ impl GlimmerStreamParser {
             emitted_commentary: String::new(),
             emitted_tool_calls: 0,
             initial_recipient,
+            tail: Tail::Unknown,
+            #[cfg(test)]
+            bytes_read: 0,
             header_re: Regex::new(
                 r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>",
             )
@@ -1455,6 +1541,7 @@ impl GlimmerStreamParser {
                     .captures(&text[header.start()..header.end()])
                     .and_then(|c| c.name("rcpt").map(|m| m.as_str().to_string())),
                 body,
+                body_start,
                 closed,
             });
             if next_pos <= pos {
@@ -1536,15 +1623,13 @@ impl GlimmerStreamParser {
         calls
     }
 
-    fn classify(
-        &self,
-        text: &str,
-        allow_untrimmed_open: bool,
-    ) -> (String, String, String, Vec<ParsedToolCall>) {
+    fn classify(&self, text: &str, allow_untrimmed_open: bool) -> Classified {
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut commentary = String::new();
         let mut calls = Vec::new();
+        let mut tail = Tail::Settled;
+        let turn_len = text.len();
         // When a channel header was pre-opened in the prompt, synthesize it so
         // leading tokens are parsed under that exact recipient.
         let prefixed;
@@ -1554,16 +1639,26 @@ impl GlimmerStreamParser {
         } else {
             text
         };
+        let prefix_len = text.len() - turn_len;
         for seg in self.segment(text) {
             let body = if !seg.closed && !allow_untrimmed_open {
                 trim_open_body(seg.body, &self.tail_header_re)
             } else {
                 seg.body.to_string()
             };
-            match seg.rcpt.as_deref() {
-                Some("self") => reasoning.push_str(&body),
-                Some("commentary") => commentary.push_str(&body),
-                None | Some("user") | Some("final") => content.push_str(&body),
+            let channel = match seg.rcpt.as_deref() {
+                Some("self") => {
+                    reasoning.push_str(&body);
+                    Channel::Reasoning
+                }
+                Some("commentary") => {
+                    commentary.push_str(&body);
+                    Channel::Commentary
+                }
+                None | Some("user") | Some("final") => {
+                    content.push_str(&body);
+                    Channel::Content
+                }
                 Some(tool) => {
                     // Tool-call channel: emit only complete <atem:invoke> blocks while
                     // streaming; on finish(), surface any truncated trailing invoke so
@@ -1573,15 +1668,59 @@ impl GlimmerStreamParser {
                         tool,
                         allow_untrimmed_open,
                     ));
+                    Channel::Tool
                 }
-            }
+            };
+            // A body cut at a stray `<|start|>` is not closed, but new text does not reach it.
+            let grows = !seg.closed && seg.body_start + seg.body.len() == text.len();
+            tail = if grows {
+                Tail::Open {
+                    channel,
+                    body_start: seg.body_start - prefix_len,
+                    sent: body.len(),
+                }
+            } else {
+                Tail::Settled
+            };
         }
-        (reasoning, content, commentary, calls)
+        Classified {
+            reasoning,
+            content,
+            commentary,
+            calls,
+            tail,
+        }
     }
 
     fn emit(&mut self, allow_untrimmed_open: bool) -> Vec<GlimmerParseEvent> {
-        let (reasoning, content, commentary, calls) =
-            self.classify(&self.text, allow_untrimmed_open);
+        #[cfg(test)]
+        {
+            self.bytes_read += self.text.len();
+        }
+        let Classified {
+            reasoning,
+            content,
+            commentary,
+            calls,
+            tail,
+        } = self.classify(&self.text, allow_untrimmed_open);
+        // Text sent earlier can turn out to be framing (a no-break space before a header). The
+        // channel then sends nothing until it has caught up, which only a full read can tell.
+        let in_step = match tail {
+            Tail::Open { channel, .. } => match channel {
+                Channel::Reasoning => reason_is_prefix(&self.emitted_reasoning, &reasoning),
+                Channel::Content => reason_is_prefix(&self.emitted_content, &content),
+                Channel::Commentary => reason_is_prefix(&self.emitted_commentary, &commentary),
+                Channel::Tool => true,
+            },
+            Tail::Settled | Tail::Unknown => true,
+        };
+        // A final read sends the held-back tail too, so `sent` would not be a trimmed length.
+        self.tail = if in_step && !allow_untrimmed_open {
+            tail
+        } else {
+            Tail::Unknown
+        };
         let mut events = Vec::new();
 
         if reason_is_prefix(&self.emitted_reasoning, &reasoning) {
@@ -1623,10 +1762,66 @@ impl GlimmerStreamParser {
 
     /// Feed a newly decoded text chunk; returns zero or more deltas / tool calls.
     pub fn feed(&mut self, delta: &str) -> Vec<GlimmerParseEvent> {
-        if !delta.is_empty() {
-            self.text.push_str(delta);
+        let before = self.text.len();
+        self.text.push_str(delta);
+        match self.feed_tail(before) {
+            Some(events) => events,
+            None => self.emit(false),
         }
-        self.emit(false)
+    }
+
+    /// Handle the text from byte `before` on without reading the turn again. `None` when that is
+    /// not possible: a marker arrived, or the state of the turn is not known.
+    fn feed_tail(&mut self, before: usize) -> Option<Vec<GlimmerParseEvent>> {
+        if self.tail == Tail::Unknown {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.bytes_read += self.text.len() - before;
+        }
+        if marker_arrived(&self.text, before, &GLIMMER_STRUCTURAL_MARKERS) {
+            return None;
+        }
+        let Tail::Open {
+            channel,
+            body_start,
+            sent,
+        } = &mut self.tail
+        else {
+            return Some(Vec::new());
+        };
+        if *channel == Channel::Tool {
+            // A call is sent as soon as its invoke element is complete.
+            let call_ended = marker_arrived(&self.text, before, &[ATEM_INVOKE_CLOSE]);
+            return if call_ended { None } else { Some(Vec::new()) };
+        }
+        let body = &self.text[*body_start..];
+        #[cfg(test)]
+        {
+            self.bytes_read += body.len() - *sent;
+        }
+        let len = sendable_len(body, *sent);
+        if len == *sent {
+            return Some(Vec::new());
+        }
+        let delta = body[*sent..len].to_string();
+        *sent = len;
+        let (emitted, event): (_, fn(String) -> GlimmerParseEvent) = match channel {
+            Channel::Reasoning => (
+                &mut self.emitted_reasoning,
+                GlimmerParseEvent::ReasoningDelta,
+            ),
+            Channel::Commentary => (
+                &mut self.emitted_commentary,
+                GlimmerParseEvent::CommentaryDelta,
+            ),
+            Channel::Content | Channel::Tool => {
+                (&mut self.emitted_content, GlimmerParseEvent::ContentDelta)
+            }
+        };
+        emitted.push_str(&delta);
+        Some(vec![event(delta)])
     }
 
     /// Finalize the stream, flushing any held-back tail of an open channel.
@@ -1658,6 +1853,12 @@ pub fn format_tool_response(tool_name: &str, output: &str) -> String {
         output
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::collapsible_if)] // an unchanged copy
+mod stream_reference;
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
