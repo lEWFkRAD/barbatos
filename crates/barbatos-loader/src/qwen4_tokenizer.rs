@@ -10,7 +10,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::bpe_common::{
-    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
+    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, pretokenizer_regex,
+    MAX_VOCAB_ID,
 };
 use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
@@ -170,7 +171,7 @@ impl Qwen4Tokenizer {
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         // Exact Qwen4 pat_str without lookahead (`\s+(?!\S)` is applied cleanly in `pretokenize_piece`).
-        let pre_regex = Regex::new(
+        let pre_regex = pretokenizer_regex(
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+",
         )?;
 
@@ -1137,5 +1138,12 @@ mod tests {
         let decoded = tok.decode(&ids);
         assert!(!decoded.contains("PRIOR_THOUGHT_STRIP"));
         assert!(decoded.contains("ACTIVE_TURN_THOUGHT_KEEP"));
+    }
+
+    #[test]
+    fn text_in_every_script_fits_the_pretokenizer_cache() {
+        crate::bpe_common::test_support::assert_keeps_every_state(
+            &make_synthetic_qwen4_tokenizer().pre_regex,
+        );
     }
 }
