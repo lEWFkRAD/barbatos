@@ -111,7 +111,7 @@ impl GlimmerModelGeometry {
                 self.head_dim
             );
         }
-        if self.n_head % self.n_head_kv != 0 {
+        if !self.n_head.is_multiple_of(self.n_head_kv) {
             bail!(
                 "n_head {} is not divisible by n_head_kv {}",
                 self.n_head,
@@ -121,7 +121,7 @@ impl GlimmerModelGeometry {
         if self.sliding_window == 0 {
             bail!("sliding_window must be > 0");
         }
-        if self.n_embd % 64 != 0 || self.n_ff % 64 != 0 {
+        if !self.n_embd.is_multiple_of(64) || !self.n_ff.is_multiple_of(64) {
             bail!(
                 "NVFP4 inner dimensions must be multiples of 64 (n_embd={}, n_ff={})",
                 self.n_embd,
@@ -466,7 +466,7 @@ pub fn parse_glimmer_geometry(meta: &Value) -> Result<GlimmerModelGeometry> {
     )?;
     let post_norm_eps = opt_f32(g, meta, &["post_norm_eps"], 1e-8)?;
     let qk_scale_factor = opt_f32(g, meta, &["qk_scale_factor"], 3.87)?;
-    let output_multiplier = opt_f32(g, meta, &["output_multiplier"], 0.19611613513818404)?;
+    let output_multiplier = opt_f32(g, meta, &["output_multiplier"], 0.196_116_13)?;
     let final_logit_softcapping = opt_f32(g, meta, &["final_logit_softcapping"], 20.0)?;
 
     let tok = |key: &str, default: i32| -> i32 {

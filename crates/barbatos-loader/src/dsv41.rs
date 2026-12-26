@@ -1957,9 +1957,7 @@ mod tests {
                 &engram_raw[rid * 144..(rid + 1) * 144]
             );
         }
-        assert!(pack
-            .read_engram_rows_raw(&[24], &mut vec![0u8; 144])
-            .is_err());
+        assert!(pack.read_engram_rows_raw(&[24], &mut [0u8; 144]).is_err());
 
         // Prefix-safe hash: every split of a prompt reproduces the full pass,
         // for both Engram layers; snapshots reject a mutated prefix tail.

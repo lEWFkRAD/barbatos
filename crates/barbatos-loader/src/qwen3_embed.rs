@@ -61,7 +61,10 @@ impl Qwen3EmbedConfig {
         // NOTE: Qwen3 head_dim is independent of hidden_size — for the 4B,
         // q_dim = 32 heads * 128 = 4096 while hidden_size is 2560. The Q
         // projection widens and O narrows; do not assume equality.
-        if self.num_attention_heads % self.num_key_value_heads != 0 {
+        if !self
+            .num_attention_heads
+            .is_multiple_of(self.num_key_value_heads)
+        {
             bail!("num_attention_heads not divisible by num_key_value_heads");
         }
         Ok(())
@@ -224,7 +227,9 @@ impl SafetensorsSet {
         }
         let bytes = self.read_bytes(name)?;
         Ok(bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
@@ -235,11 +240,15 @@ impl SafetensorsSet {
         let bytes = self.read_bytes(name)?;
         match info.dtype {
             StDtype::F32 => Ok(bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()),
             StDtype::Bf16 => Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
                 .collect()),
             other => bail!("tensor {name} dtype {other:?} not convertible to f32"),
@@ -271,7 +280,6 @@ pub const QWEN3_PAD_ID: u32 = 151643;
 pub struct Qwen3EmbedTokenizer {
     encoder: HashMap<Vec<u8>, u32>,
     id_to_bytes: Vec<Vec<u8>>,
-    special_tokens: Vec<(String, u32)>, // sorted longest-first
     special_by_name: HashMap<String, u32>,
     pre_regex: Regex,
 }
@@ -358,7 +366,6 @@ impl Qwen3EmbedTokenizer {
         Ok(Self {
             encoder,
             id_to_bytes,
-            special_tokens,
             special_by_name,
             pre_regex,
         })

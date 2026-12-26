@@ -66,11 +66,12 @@ const MAX_MARKER_LEN: usize = 12; // len("<|message|>")
 // Reasoning effort
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlimmerReasoningEffort {
     Low,
     Medium,
     High,
+    #[default]
     XHigh,
 }
 
@@ -104,12 +105,6 @@ impl GlimmerReasoningEffort {
                 "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."
             ),
         }
-    }
-}
-
-impl Default for GlimmerReasoningEffort {
-    fn default() -> Self {
-        Self::XHigh
     }
 }
 
@@ -242,7 +237,7 @@ pub fn glimmer_esc(value: &str) -> String {
 }
 
 pub fn glimmer_esc_header(value: &str) -> String {
-    glimmer_esc(value).replace('\r', " ").replace('\n', " ")
+    glimmer_esc(value).replace(['\r', '\n'], " ")
 }
 
 pub fn glimmer_esc_attr(value: &str) -> String {
@@ -467,7 +462,7 @@ impl GlimmerTokenizer {
                 special_tokens.push((content, id));
             }
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         // BPE merges: array of [left, right] pairs or "left right" strings.
         let mut merges: HashMap<String, usize> = HashMap::new();
@@ -709,7 +704,10 @@ impl GlimmerTokenizer {
             }
             if i < n_sentinels {
                 out.push(GLIMMER_IMAGE_START_TOKEN_ID);
-                out.extend(std::iter::repeat(GLIMMER_IMAGE_TOKEN_ID).take(image_token_counts[i]));
+                out.extend(std::iter::repeat_n(
+                    GLIMMER_IMAGE_TOKEN_ID,
+                    image_token_counts[i],
+                ));
                 out.push(GLIMMER_IMAGE_END_TOKEN_ID);
             }
         }
@@ -1169,10 +1167,8 @@ impl GlimmerTokenizer {
                             true
                         } else if recipient == "self" || recipient == "commentary" {
                             false
-                        } else if let Some(et) = message.end_turn {
-                            et
                         } else {
-                            false
+                            message.end_turn.unwrap_or_default()
                         };
                         s.push_str("<|start|>assistant to=");
                         s.push_str(&glimmer_esc_header(recipient));
@@ -1543,29 +1539,29 @@ impl GlimmerStreamParser {
             self.classify(&self.text, allow_untrimmed_open);
         let mut events = Vec::new();
 
-        if reason_is_prefix(&self.emitted_reasoning, &reasoning) {
-            if reasoning.len() > self.emitted_reasoning.len() {
-                events.push(GlimmerParseEvent::ReasoningDelta(
-                    reasoning[self.emitted_reasoning.len()..].to_string(),
-                ));
-                self.emitted_reasoning = reasoning;
-            }
+        if reason_is_prefix(&self.emitted_reasoning, &reasoning)
+            && reasoning.len() > self.emitted_reasoning.len()
+        {
+            events.push(GlimmerParseEvent::ReasoningDelta(
+                reasoning[self.emitted_reasoning.len()..].to_string(),
+            ));
+            self.emitted_reasoning = reasoning;
         }
-        if reason_is_prefix(&self.emitted_content, &content) {
-            if content.len() > self.emitted_content.len() {
-                events.push(GlimmerParseEvent::ContentDelta(
-                    content[self.emitted_content.len()..].to_string(),
-                ));
-                self.emitted_content = content;
-            }
+        if reason_is_prefix(&self.emitted_content, &content)
+            && content.len() > self.emitted_content.len()
+        {
+            events.push(GlimmerParseEvent::ContentDelta(
+                content[self.emitted_content.len()..].to_string(),
+            ));
+            self.emitted_content = content;
         }
-        if reason_is_prefix(&self.emitted_commentary, &commentary) {
-            if commentary.len() > self.emitted_commentary.len() {
-                events.push(GlimmerParseEvent::CommentaryDelta(
-                    commentary[self.emitted_commentary.len()..].to_string(),
-                ));
-                self.emitted_commentary = commentary;
-            }
+        if reason_is_prefix(&self.emitted_commentary, &commentary)
+            && commentary.len() > self.emitted_commentary.len()
+        {
+            events.push(GlimmerParseEvent::CommentaryDelta(
+                commentary[self.emitted_commentary.len()..].to_string(),
+            ));
+            self.emitted_commentary = commentary;
         }
         if calls.len() > self.emitted_tool_calls {
             for c in &calls[self.emitted_tool_calls..] {
@@ -2113,7 +2109,7 @@ mod tests {
         let one = format!("pre{GLIMMER_IMAGE_SENTINEL}post");
         let mut expected = tok.encode_prompt("pre");
         expected.push(200_080);
-        expected.extend(std::iter::repeat(200_092).take(3));
+        expected.extend(std::iter::repeat_n(200_092, 3));
         expected.push(200_081);
         expected.extend(tok.encode_prompt("post"));
         assert_eq!(tok.encode_prompt_with_images(&one, &[3]).unwrap(), expected);
@@ -2125,11 +2121,11 @@ mod tests {
         let two = format!("a{GLIMMER_IMAGE_SENTINEL}b{GLIMMER_IMAGE_SENTINEL}c");
         let mut expected2 = tok.encode_prompt("a");
         expected2.push(200_080);
-        expected2.extend(std::iter::repeat(200_092).take(2));
+        expected2.extend(std::iter::repeat_n(200_092, 2));
         expected2.push(200_081);
         expected2.extend(tok.encode_prompt("b"));
         expected2.push(200_080);
-        expected2.extend(std::iter::repeat(200_092).take(4));
+        expected2.extend(std::iter::repeat_n(200_092, 4));
         expected2.push(200_081);
         expected2.extend(tok.encode_prompt("c"));
         assert_eq!(

@@ -2113,20 +2113,17 @@ mod tests {
     #[test]
     fn parser_parallel_tool_calls_and_thinking_across_chunk_splits() {
         let full = format!(
-            "Let me think.</think>I will call two tools.\n\n{}",
-            format!(
-                "<{} calls>\n{}\n{}\n</{} calls>",
-                DSV41_DSML,
-                dsml_call(
-                    "read_file",
-                    &[("path", "/tmp/a.txt", true), ("lines", "42", false)]
-                ),
-                dsml_call(
-                    "calc",
-                    &[("expr", "6*7", true), ("meta", "{\"a\":1}", false),]
-                ),
-                DSV41_DSML
-            )
+            "Let me think.</think>I will call two tools.\n\n<{} calls>\n{}\n{}\n</{} calls>",
+            DSV41_DSML,
+            dsml_call(
+                "read_file",
+                &[("path", "/tmp/a.txt", true), ("lines", "42", false)]
+            ),
+            dsml_call(
+                "calc",
+                &[("expr", "6*7", true), ("meta", "{\"a\":1}", false),]
+            ),
+            DSV41_DSML
         );
         let baseline = Dsv41StreamParser::parse_complete(true, &full);
         let (r, c, calls) = collect_events(&baseline);
@@ -2174,11 +2171,8 @@ mod tests {
         assert!(c.contains("world"));
         // Malformed parameter tag inside an invoke closes without emitting a ToolCall.
         let malformed = format!(
-            "answer\n\n{}",
-            format!(
-                "<{} calls>\n<{} invoke name=\"x\">\nnot a parameter\n</{} invoke>\n</{} calls>",
-                DSV41_DSML, DSV41_DSML, DSV41_DSML, DSV41_DSML
-            )
+            "answer\n\n<{} calls>\n<{} invoke name=\"x\">\nnot a parameter\n</{} invoke>\n</{} calls>",
+            DSV41_DSML, DSV41_DSML, DSV41_DSML, DSV41_DSML
         );
         let events = Dsv41StreamParser::parse_complete(false, &malformed);
         let (_r, _c, calls) = collect_events(&events);
