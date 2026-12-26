@@ -217,12 +217,7 @@ pub async fn serve(engine: Arc<BarbatosEngine>, bind: &str) -> Result<()> {
     let app = build_router(engine);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("barbatos serving OpenAI/Modesty SSE + TIR + Live RSI on http://{addr}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    serve_app(listener, app, shutdown_signal()).await?;
     Ok(())
 }
 
@@ -231,13 +226,27 @@ pub async fn serve_qwen4_standalone(state: Arc<StandaloneQwen4State>, bind: &str
     let app = build_router_qwen4_standalone(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("barbatos serving Standalone Qwen4-35B-A3B OpenAI/SSE + TIR on http://{addr}");
+    serve_app(listener, app, shutdown_signal()).await?;
+    Ok(())
+}
+
+/// Serve `app` on `listener` until `shutdown` completes, then let open requests finish.
+///
+/// Answers are streamed in small writes. Without TCP_NODELAY the kernel keeps a small write back
+/// until the client has acknowledged the one before it. A client that sends its next request on a
+/// kept connection may delay that by about 40 ms, and the first text of the answer waits with it.
+pub(crate) async fn serve_app(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
-    Ok(())
+    .with_graceful_shutdown(shutdown)
+    .tcp_nodelay(true)
+    .await
 }
 
 pub(crate) async fn shutdown_signal() {
