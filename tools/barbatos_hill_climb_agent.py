@@ -1415,6 +1415,70 @@ class ConvergenceStore:
         return rec
 
 
+class TrialHistoryStore:
+    """Remembers which knob changes were already measured for a convergence fingerprint.
+
+    Without this every session restarts the same fixed candidate order, so a machine
+    whose first few candidates do not help never reaches the later knobs. History is
+    keyed by the (hardware, driver, engine, model pack) fingerprint: a new driver,
+    engine build, or pack starts from a clean slate.
+    """
+
+    MAX_FINGERPRINTS = 8
+
+    def __init__(self, config_dir: pathlib.Path) -> None:
+        self.state_dir = config_dir / STATE_SUBDIR
+        self.state_path = self.state_dir / "trial-history.json"
+
+    def load(self) -> Dict[str, Any]:
+        if self.state_path.is_file():
+            try:
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("fingerprints"), dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {"fingerprints": {}}
+
+    def tried(self, fingerprint_sha256: str) -> Dict[str, Dict[str, Any]]:
+        entry = self.load()["fingerprints"].get(fingerprint_sha256) or {}
+        tried = entry.get("tried")
+        return dict(tried) if isinstance(tried, dict) else {}
+
+    def record(
+        self,
+        fingerprint_sha256: str,
+        change_key: str,
+        *,
+        changes: Dict[str, Any],
+        decision: str,
+        gain_pct: Optional[float],
+        session_id: str,
+    ) -> None:
+        state = self.load()
+        fps = state["fingerprints"]
+        entry = fps.setdefault(fingerprint_sha256, {"tried": {}})
+        entry["updated_at"] = _utc_now_iso()
+        prev = entry.setdefault("tried", {}).get(change_key) or {}
+        entry["tried"][change_key] = {
+            "changes": changes,
+            "decision": decision,
+            "count": int(prev.get("count") or 0) + 1 if prev.get("decision") == decision else 1,
+            "gain_pct": gain_pct,
+            "session_id": session_id,
+            "at": entry["updated_at"],
+        }
+        if len(fps) > self.MAX_FINGERPRINTS:
+            for stale in sorted(fps, key=lambda k: str(fps[k].get("updated_at") or ""))[: len(fps) - self.MAX_FINGERPRINTS]:
+                del fps[stale]
+        _atomic_write_json_any(self.state_path, state)
+
+
+def runtime_change_key(runtime_changes: Dict[str, Any]) -> str:
+    """Stable key for a runtime_config change set (shared by proposers and TrialHistoryStore)."""
+    return _sha256_bytes(_canonical_json_bytes({"runtime_config": runtime_changes}))[:12]
+
+
 # ---------------------------------------------------------------------------
 # AI-Assisted / Heuristic Candidate Proposer
 # ---------------------------------------------------------------------------
@@ -1434,7 +1498,12 @@ class HeuristicAgentProposer:
         self._extra_proposals: List[CandidateProposal] = list(extra_proposals or [])
         self._emitted_extra: Set[str] = set()
         self._tried_fingerprints: Set[str] = set()
+        self._seeded_baseline = False
         self._step_counter = 0
+
+    def seed_tried(self, change_keys: Iterable[str]) -> None:
+        """Skip change sets already measured in earlier sessions (see TrialHistoryStore)."""
+        self._tried_fingerprints.update(change_keys)
 
     def _fingerprint(self, changes: Dict[str, Any]) -> str:
         return _sha256_bytes(_canonical_json_bytes(changes))[:12]
@@ -1464,7 +1533,8 @@ class HeuristicAgentProposer:
         decode_tps = float(current_metrics.get("c1_decode_tok_s") or 0.0)
 
         # Seed baseline knob values once so we never waste a trial reverting to the starting value
-        if not self._tried_fingerprints:
+        if not self._seeded_baseline:
+            self._seeded_baseline = True
             for k, v in rc.items():
                 if k in AUTONOMOUS_KNOB_VALIDATORS and v is not None:
                     self._tried_fingerprints.add(self._fingerprint({"runtime_config": {k: v}}))
@@ -1610,6 +1680,11 @@ class LocalLlmAgentProposer:
         self.timeout_sec = timeout_sec
         self.fallback = fallback or HeuristicAgentProposer()
         self._step = 0
+        self._tried: Set[str] = set()
+
+    def seed_tried(self, change_keys: Iterable[str]) -> None:
+        self._tried.update(change_keys)
+        self.fallback.seed_tried(change_keys)
 
     def next_proposal(
         self,
@@ -1673,9 +1748,16 @@ class LocalLlmAgentProposer:
             parsed = json.loads(content)
             if isinstance(parsed, dict) and parsed.get("done"):
                 return None
-            if isinstance(parsed, dict) and isinstance(parsed.get("runtime_changes"), dict) and parsed["runtime_changes"]:
+            if (
+                isinstance(parsed, dict)
+                and isinstance(parsed.get("runtime_changes"), dict)
+                and parsed["runtime_changes"]
+                and runtime_change_key(parsed["runtime_changes"]) not in self._tried
+            ):
                 self._step += 1
                 rt_changes = parsed["runtime_changes"]
+                self._tried.add(runtime_change_key(rt_changes))
+                self.fallback.seed_tried([runtime_change_key(rt_changes)])
                 fp = _sha256_bytes(_canonical_json_bytes(rt_changes))[:6]
                 return CandidateProposal(
                     proposal_id=f"llm-{self._step:02d}-{fp}",
@@ -1755,7 +1837,14 @@ def make_live_evaluator(
         power_limit_w: Optional[float] = None
         tdp_w: Optional[float] = None
         if vendor == "nvidia":
-            power_draw_w, power_limit_w, tdp_w = sample_nvidia_power_telemetry()
+            # The staging server has already exited here, so a fresh power.draw reading is an
+            # idle one. Only the static limits come from this call; the draw that gets gated
+            # is the peak the staging evaluator sampled while the workload was running.
+            idle_draw_w, power_limit_w, tdp_w = sample_nvidia_power_telemetry()
+            peak_draw = metrics.get("power_draw_w") if isinstance(metrics, dict) else None
+            # No peak reading (card does not report power.draw under load): fall back to the
+            # post-run reading so the wattage gate is never weaker than it was.
+            power_draw_w = float(peak_draw) if _is_finite_number(peak_draw) else idle_draw_w
             if isinstance(metrics, dict):
                 if power_draw_w is not None:
                     metrics["power_draw_w"] = round(power_draw_w, 1)
@@ -1988,8 +2077,14 @@ def run_hill_climb_session(
     model_path: Optional[str] = None,
     extra_args: Optional[Sequence[str]] = None,
     ready_timeout: int = 180,
+    confirm_promotions: Optional[bool] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Run one bounded AI-assisted hill climb session and return (exit_code, report_dict)."""
+    """Run one bounded AI-assisted hill climb session and return (exit_code, report_dict).
+
+    `confirm_promotions` (default: on for live runs, off for dry runs) re-measures the
+    incumbent right before a promotion and requires the candidate to beat that fresh
+    reading too, so thermal or background drift since the baseline cannot fake a win.
+    """
     started_monotonic = time.monotonic()
     started_at = _utc_now_iso()
     session_id = f"hc-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
@@ -2479,6 +2574,16 @@ def run_hill_climb_session(
 
     if proposer is None:
         proposer = HeuristicAgentProposer()
+    history_store = TrialHistoryStore(config_dir)
+    if not force_retune and hasattr(proposer, "seed_tried"):
+        # A change that crashed once may have hit a transient fault; it gets one more try.
+        proposer.seed_tried(
+            key
+            for key, rec in history_store.tried(conv_fingerprint["fingerprint_sha256"]).items()
+            if not (rec.get("decision") == "crashed" and int(rec.get("count") or 1) < 2)
+        )
+    if confirm_promotions is None:
+        confirm_promotions = not dry_run
 
     # 6. Measure Baseline Incumbent
     baseline_res = evaluator_fn(copy.deepcopy(incumbent), bounds)
@@ -2527,7 +2632,30 @@ def run_hill_climb_session(
     consecutive_non_improving = 0
     converged = False
     convergence_reason: Optional[str] = None
+    # A plateau ends this session early but is NOT convergence: untried candidates remain and
+    # the next session resumes from them (TrialHistoryStore). Only an exhausted search or the
+    # TurboFit roofline marks the fingerprint converged/dormant.
+    session_stop_reason: Optional[str] = None
     roofline_util = _roofline_util_pct(incumbent_metrics)
+
+    def _remember_trial(prop: CandidateProposal, decision: str, gain: Optional[float]) -> None:
+        if prop.category != "runtime_knob" or not prop.runtime_changes:
+            return
+        if prop.model_target_changes or prop.safety_envelope_changes or prop.system_changes:
+            return
+        try:
+            # Keyed by the CURRENT incumbent's fingerprint: an approved model-pack change
+            # mid-session moves later trials under the new pack's history.
+            history_store.record(
+                compute_convergence_fingerprint(hw, incumbent, barbatos_version=barbatos_version)["fingerprint_sha256"],
+                runtime_change_key(prop.runtime_changes),
+                changes=copy.deepcopy(prop.runtime_changes),
+                decision=decision,
+                gain_pct=gain,
+                session_id=session_id,
+            )
+        except OSError:
+            pass  # history is an optimisation; never fail a session over it
 
     # Check if baseline ALREADY meets TurboFit roofline stopping threshold
     if roofline_util is not None and roofline_util >= roofline_stop_pct:
@@ -2537,14 +2665,27 @@ def run_hill_climb_session(
             f"reached {roofline_util:.1f}% >= {roofline_stop_pct:.1f}% of ceiling ({roofline_tok_s:.1f} tok/s)"
         )
 
-    while not converged and trials_executed < max_trials:
+    while not converged and session_stop_reason is None and trials_executed < max_trials:
         if (time.monotonic() - started_monotonic) >= max_seconds:
+            session_stop_reason = f"time_budget: {max_seconds}s session cap reached"
             break
 
         proposal = proposer.next_proposal(hw, incumbent, baseline_snapshot, incumbent_metrics, trials)
         if proposal is None:
-            converged = True
-            convergence_reason = "search_exhausted: no further candidate proposals within current space"
+            retry_pending = [
+                key
+                for key, rec in history_store.tried(conv_fingerprint["fingerprint_sha256"]).items()
+                if rec.get("decision") == "crashed" and int(rec.get("count") or 1) < 2
+            ]
+            if retry_pending:
+                # A candidate that crashed once is owed one retry in a later session; going
+                # dormant now would skip that session before the history is ever consulted.
+                session_stop_reason = (
+                    f"search_paused: {len(retry_pending)} crashed candidate(s) will be retried next session"
+                )
+            else:
+                converged = True
+                convergence_reason = "search_exhausted: no further candidate proposals within current space"
             break
 
         # Refresh approvals map (includes CLI --approve and persisted approvals)
@@ -2616,6 +2757,7 @@ def run_hill_climb_session(
         safe, fail_cat, fail_reason = enforce_measurement_safety_gates(res, effective_bounds)
 
         if not safe:
+            _remember_trial(proposal, "crashed" if fail_cat == "crash_or_timeout" else "unsafe", None)
             # Safety (thermal/power/VRAM), parity, or crash/timeout violation -> AUTOMATIC ROLLBACK to byte-identical LKG
             rb_event = snapshots.restore_snapshot(
                 snapshot_id=snap_id,
@@ -2657,16 +2799,57 @@ def run_hill_climb_session(
             )
             consecutive_non_improving += 1
             if consecutive_non_improving >= plateau_trials:
-                converged = True
-                convergence_reason = (
+                session_stop_reason = (
                     f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
                 )
             continue
 
         cand_score = float(res.metrics["composite_score"])
-        gain_pct = round(((cand_score - incumbent_score) / max(incumbent_score, 1e-6)) * 100.0, 2)
+        # Gain is a weighted geometric mean of per-metric candidate/incumbent ratios, and it
+        # must clear the larger of the configured minimum and the measured run-to-run noise.
+        gain_pct = round(bt.relative_gain_pct(incumbent_metrics, res.metrics, preset), 2)
+        required_gain = round(bt.required_gain_pct(incumbent_metrics, res.metrics, effective_bounds.min_gain_pct), 2)
+        noise_used = bt.comparison_noise_pct(incumbent_metrics, res.metrics)
+        unconfirmed_note = ""
+        remember_rejection = True
 
-        if gain_pct < effective_bounds.min_gain_pct:
+        if gain_pct >= required_gain and confirm_promotions:
+            try:
+                confirm_res = evaluator_fn(copy.deepcopy(incumbent), bounds)
+            except Exception as exc:
+                confirm_res = MeasurementResult(
+                    ok=False,
+                    reason=f"incumbent confirmation crashed: {exc}",
+                    parity_canary_passed=False,
+                    failure_category="crash_or_timeout",
+                )
+            confirm_safe, _, confirm_reason = enforce_measurement_safety_gates(confirm_res, bounds)
+            if not confirm_safe:
+                # The candidate was not shown to be worse, so it is not written to the trial
+                # history: a later session measures it again.
+                unconfirmed_note = f"; incumbent re-measurement failed ({confirm_reason}), promotion withheld"
+                required_gain = max(required_gain, gain_pct + 0.01)
+                remember_rejection = False
+            else:
+                fresh_gain = round(bt.relative_gain_pct(confirm_res.metrics, res.metrics, preset), 2)
+                fresh_required = round(
+                    bt.required_gain_pct(confirm_res.metrics, res.metrics, effective_bounds.min_gain_pct), 2
+                )
+                if fresh_gain < fresh_required:
+                    unconfirmed_note = (
+                        f"; first reading showed {gain_pct:+.2f}% but a fresh incumbent measurement did not confirm it"
+                    )
+                    gain_pct, required_gain = fresh_gain, fresh_required
+                    noise_used = bt.comparison_noise_pct(confirm_res.metrics, res.metrics)
+                else:
+                    # Both readings cleared their own bar. Report the more conservative gain,
+                    # against the matching (lower) bar so a confirmed winner is not re-rejected.
+                    gain_pct = min(gain_pct, fresh_gain)
+                    required_gain = min(required_gain, fresh_required)
+
+        if gain_pct < required_gain:
+            if remember_rejection:
+                _remember_trial(proposal, "rejected", gain_pct)
             cur_sha = _sha256_file_bytes(active_path)
             rb_triggered = False
             if cur_sha != pre_trial_snap["active_raw_sha256"]:
@@ -2675,13 +2858,17 @@ def run_hill_climb_session(
                     mode="automatic",
                     trigger="regression" if gain_pct < 0 else "insufficient_gain",
                     proposal_id=proposal.proposal_id,
-                    reason=f"Restored LKG after rejected trial ({gain_pct:+.2f}% < +{effective_bounds.min_gain_pct:.2f}%)",
+                    reason=f"Restored LKG after rejected trial ({gain_pct:+.2f}% < +{required_gain:.2f}%)",
                 )
                 rollbacks.append(rb_event)
                 rb_triggered = True
 
             rej_kind = "regression" if gain_pct < 0 else "insufficient_gain"
-            rej_reason = f"{rej_kind}: {gain_pct:+.2f}% < required +{effective_bounds.min_gain_pct:.2f}%"
+            rej_reason = (
+                f"{rej_kind}: {gain_pct:+.2f}% < required +{required_gain:.2f}% "
+                f"(minimum {effective_bounds.min_gain_pct:.2f}%, measurement noise "
+                f"{noise_used:.2f}%){unconfirmed_note}"
+            )
             trials.append(
                 TrialRecord(
                     trial_index=len(trials) + 1,
@@ -2710,8 +2897,7 @@ def run_hill_climb_session(
             )
             consecutive_non_improving += 1
             if consecutive_non_improving >= plateau_trials:
-                converged = True
-                convergence_reason = (
+                session_stop_reason = (
                     f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
                 )
             continue
@@ -2734,6 +2920,7 @@ def run_hill_climb_session(
         if post_promote_verify_fn is not None:
             ok_post, post_reason = post_promote_verify_fn(promoted_profile, active_path)
             if not ok_post:
+                _remember_trial(proposal, "rejected", gain_pct)
                 rb_event = snapshots.restore_snapshot(
                     snapshot_id=snap_id,
                     mode="automatic",
@@ -2770,8 +2957,7 @@ def run_hill_climb_session(
                 )
                 consecutive_non_improving += 1
                 if consecutive_non_improving >= plateau_trials:
-                    converged = True
-                    convergence_reason = (
+                    session_stop_reason = (
                         f"plateau: {consecutive_non_improving} consecutive non-improving trials (threshold={plateau_trials})"
                     )
                 continue
@@ -2795,6 +2981,7 @@ def run_hill_climb_session(
         incumbent_metrics["parity_canary_passed"] = True
         accepted_count += 1
         consecutive_non_improving = 0
+        _remember_trial(proposal, "accepted", gain_pct)
 
         if autonomy_label == "customer_approved":
             approvals.mark_applied(proposal.proposal_id)
@@ -2843,7 +3030,15 @@ def run_hill_climb_session(
 
     # Persist converged fingerprint for dormancy on future runs (recompute in case model pack changed via approval)
     final_fp = compute_convergence_fingerprint(hw, incumbent, barbatos_version=barbatos_version)
-    if converged and (trials_executed > 0 or (roofline_util is not None and roofline_util >= roofline_stop_pct)):
+    # An exhausted search with zero trials this session is genuine once earlier sessions have
+    # measured every candidate (TrialHistoryStore); without recording it, each later session
+    # would spend a baseline measurement and a monthly slot to learn nothing. The one case that
+    # must stay awake is a search that is only "empty" because proposals await approval.
+    if converged and (
+        trials_executed > 0
+        or (roofline_util is not None and roofline_util >= roofline_stop_pct)
+        or (not pending_approvals and bool(history_store.tried(final_fp["fingerprint_sha256"])))
+    ):
         conv_store.record_converged(
             final_fp,
             reason=convergence_reason or "converged",
@@ -2859,6 +3054,8 @@ def run_hill_climb_session(
         final_status = "converged"
     else:
         final_status = "no_change"
+    if session_stop_reason is None and not converged and trials_executed >= max_trials:
+        session_stop_reason = f"trial_budget: {max_trials} trials used"
 
     return _finish(
         EXIT_OK,
@@ -2869,6 +3066,7 @@ def run_hill_climb_session(
             "converged": converged,
             "dormant": False,
             "reason": convergence_reason,
+            "session_stop_reason": session_stop_reason,
             "fingerprint": final_fp,
             "roofline_utilization_pct": roofline_util,
             "consecutive_non_improving": consecutive_non_improving,
@@ -2948,6 +3146,7 @@ def render_customer_report_markdown(report: Dict[str, Any]) -> str:
         lines.append(
             f"- **Convergence:** converged=`{conv.get('converged')}`, dormant=`{conv.get('dormant')}`"
             + (f", reason=`{conv.get('reason')}`" if conv.get("reason") else "")
+            + (f", session stopped=`{conv.get('session_stop_reason')}`" if conv.get("session_stop_reason") else "")
             + (
                 f", roofline={conv.get('roofline_utilization_pct')}% of {conv.get('roofline_decode_tok_s')} tok/s"
                 if conv.get("roofline_utilization_pct") is not None

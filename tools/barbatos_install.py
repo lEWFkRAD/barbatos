@@ -925,7 +925,9 @@ def cmd_idle_session(args: argparse.Namespace) -> int:
         cmd = list(tune_cmd_base)
         if dry_run:
             cmd.append("--dry-run")
+        # Leave the tuner time to write its profile and receipt before the subprocess cap.
         cmd += ["--bind", scratch_bind, "--max-trials", str(max_trials),
+                "--max-seconds", str(max(1, int(timeout * 0.85))),
                 "--min-gain-pct", str(min_gain_pct),
                 "--out-profile", str(candidate_path),
                 "--out-receipt", str(tune_receipt_path)]
@@ -1113,6 +1115,7 @@ def cmd_background_hillclimb(args: argparse.Namespace) -> int:
 
     cmd = [sys.executable, str(_TOOLS_DIR / "barbatos_tune.py"), "run",
            "--bind", args.scratch_bind, "--max-trials", str(args.max_trials),
+           "--max-seconds", str(max(1, int(args.max_seconds * 0.85))),
            "--min-gain-pct", str(args.min_gain_pct), "--preset", args.preset,
            "--model", args.model, "--out-profile", str(profile_path),
            "--out-receipt", str(tune_receipt_path)]

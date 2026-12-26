@@ -1113,7 +1113,7 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
             dry_run=True,
             max_trials=8,
             plateau_trials=3,
-            max_monthly_sessions=2,
+            max_monthly_sessions=3,
             barbatos_version="commit-v1",
             proposer=proposer,
             evaluator_fn=flat_eval,
@@ -1121,8 +1121,34 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
         )
         self.assertEqual(rc1, hca.EXIT_OK)
         self.assertEqual(rep1["trials_run"], 3)
-        self.assertTrue(rep1["convergence"]["converged"])
-        self.assertIn("plateau:", rep1["convergence"]["reason"])
+        # A plateau ends the session early but is NOT convergence: untried candidates remain.
+        self.assertFalse(rep1["convergence"]["converged"])
+        self.assertIn("plateau:", rep1["convergence"]["session_stop_reason"])
+        self.assertEqual(rep1["status"], "no_change")
+        self.assertEqual(active_path.read_bytes(), orig_bytes)
+
+        # Same fingerprint is therefore NOT dormant: the next session keeps searching, and only
+        # once the proposer has nothing left does the fingerprint converge.
+        rc1b, rep1b = hca.run_hill_climb_session(
+            config_dir=self.cfg_dir,
+            registry_path=REGISTRY_PATH,
+            accept_tuning_terms=True,
+            assume_idle=True,
+            dry_run=True,
+            max_trials=8,
+            plateau_trials=3,
+            max_monthly_sessions=3,
+            barbatos_version="commit-v1",
+            proposer=_ScriptedProposer([
+                hca.CandidateProposal(proposal_id="prop-flat-last", title="Flat last", runtime_changes={"moe_m_tile": 32}),
+            ]),
+            evaluator_fn=flat_eval,
+            hw_probe_fn=_fake_rtx3090_hw,
+        )
+        self.assertEqual(rc1b, hca.EXIT_OK)
+        self.assertEqual(rep1b["trials_run"], 1)
+        self.assertTrue(rep1b["convergence"]["converged"])
+        self.assertIn("search_exhausted", rep1b["convergence"]["reason"])
         self.assertEqual(active_path.read_bytes(), orig_bytes)
 
         # Next run with identical 4-tuple fingerprint -> skips cleanly as dormant_converged (0 trials!)
@@ -1132,7 +1158,7 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
             accept_tuning_terms=True,
             assume_idle=True,
             dry_run=True,
-            max_monthly_sessions=2,
+            max_monthly_sessions=3,
             barbatos_version="commit-v1",
             evaluator_fn=flat_eval,
             hw_probe_fn=_fake_rtx3090_hw,
@@ -1150,7 +1176,7 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
             assume_idle=True,
             dry_run=True,
             max_trials=2,
-            max_monthly_sessions=2,
+            max_monthly_sessions=3,
             barbatos_version="commit-v2",
             evaluator_fn=flat_eval,
             hw_probe_fn=_fake_rtx3090_hw,
@@ -1159,7 +1185,7 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
         self.assertNotEqual(rep3["status"], "dormant_converged")
         self.assertGreater(rep3["trials_run"], 0)
 
-        # Now 2/2 monthly sessions used -> even --force-retune is blocked by monthly session cap!
+        # Now 3/3 monthly sessions used -> even --force-retune is blocked by monthly session cap!
         rc4, rep4 = hca.run_hill_climb_session(
             config_dir=self.cfg_dir,
             registry_path=REGISTRY_PATH,
@@ -1167,7 +1193,7 @@ class TestBarbatosHillClimbAgent(unittest.TestCase):
             force_retune=True,
             assume_idle=True,
             dry_run=True,
-            max_monthly_sessions=2,
+            max_monthly_sessions=3,
             barbatos_version="commit-v3",
             evaluator_fn=flat_eval,
             hw_probe_fn=_fake_rtx3090_hw,
