@@ -39,6 +39,7 @@ use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
 
 use super::scratch::check_rc;
+use super::upload::WeightUploads;
 
 // ---------------------------------------------------------------------------
 // Model constants (CONTRACT.md section 1)
@@ -1000,32 +1001,17 @@ fn tensor_bytes_checked(pack: &BasaltContainer, name: &str, expect: usize) -> Re
     Ok(bytes)
 }
 
-fn read_tensor_vec(pack: &BasaltContainer, name: &str, expect: usize) -> Result<Vec<u8>> {
-    let bytes = tensor_bytes_checked(pack, name, expect)?;
-    let mut raw = vec![0u8; bytes];
-    pack.read_tensor_into(name, &mut raw)
-        .with_context(|| format!("reading glimmer tensor '{name}'"))?;
-    Ok(raw)
-}
-
-/// Upload one dense tensor to VRAM (blocking on `stream`).
+/// Allocate one dense tensor in VRAM and queue its bytes.
 fn upload_tensor(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     name: &str,
     expect: usize,
-    stream: &CudaStream,
     what: &str,
 ) -> Result<DeviceBuf> {
-    let raw = read_tensor_vec(pack, name, expect)?;
-    let mut dev = DeviceBuf::alloc(raw.len())
-        .with_context(|| format!("allocating {what} '{name}' ({} B)", raw.len()))?;
-    if !raw.is_empty() {
-        dev.copy_from_host_async(&raw, stream)
-            .with_context(|| format!("uploading {what} '{name}'"))?;
-        stream
-            .sync()
-            .with_context(|| format!("syncing {what} '{name}'"))?;
-    }
+    let bytes = tensor_bytes_checked(uploads.pack(), name, expect)?;
+    let mut dev = DeviceBuf::alloc(bytes)
+        .with_context(|| format!("allocating {what} '{name}' ({bytes} B)"))?;
+    uploads.queue(name, &mut dev, 0)?;
     Ok(dev)
 }
 
@@ -1038,13 +1024,12 @@ fn free_device_buf(buf: &mut DeviceBuf) -> Result<()> {
 /// Build one [`GlimmerProjection`] from `parts = [(suffix, rows)]`, fusing the
 /// parts into a single contiguous NVFP4 matrix when enabled and scale-compatible.
 fn load_projection(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     scales: &BTreeMap<String, f32>,
     layer: usize,
     parts: &[(&str, usize)],
     in_dim: usize,
     cfg: &GlimmerWeightsConfig,
-    stream: &CudaStream,
 ) -> Result<GlimmerProjection> {
     let row_bytes = nvfp4_row_bytes(in_dim)?;
     let names: Vec<String> = parts
@@ -1078,13 +1063,9 @@ fn load_projection(
             .with_context(|| format!("allocating fused glimmer projection {names:?} ({} B)", cursor))?;
         for ((name, &rows), &off) in names.iter().zip(out_dims.iter()).zip(part_offsets.iter()) {
             let expect = expect_nvfp4_bytes(name, rows, in_dim)?;
-            let raw = read_tensor_vec(pack, name, expect)?;
-            buf.copy_range_h2d_async(off, &raw, stream)
-                .with_context(|| format!("uploading fused part '{name}'"))?;
+            tensor_bytes_checked(uploads.pack(), name, expect)?;
+            uploads.queue(name, &mut buf, off)?;
         }
-        stream
-            .sync()
-            .with_context(|| format!("syncing fused glimmer projection '{names:?}'"))?;
         Ok(GlimmerProjection {
             in_dim,
             out_dims,
@@ -1100,7 +1081,7 @@ fn load_projection(
         let mut part_bufs = Vec::with_capacity(parts.len());
         for (name, &rows) in names.iter().zip(out_dims.iter()) {
             let expect = expect_nvfp4_bytes(name, rows, in_dim)?;
-            let buf = upload_tensor(pack, name, expect, stream, "glimmer projection part")?;
+            let buf = upload_tensor(uploads, name, expect, "glimmer projection part")?;
             part_bufs.push(buf);
         }
         Ok(GlimmerProjection {
@@ -1118,23 +1099,21 @@ fn load_projection(
 }
 
 fn load_ablation(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     layer: usize,
     prefix: &str,
     rank: usize,
     n_embd: usize,
-    stream: &CudaStream,
 ) -> Result<GlimmerAblation> {
     let v_name = format!("blk.{layer}.{prefix}.v");
     let s_name = format!("blk.{layer}.{prefix}.s");
     let v = upload_tensor(
-        pack,
+        uploads,
         &v_name,
         rank * n_embd * 4,
-        stream,
         "glimmer ablation vectors",
     )?;
-    let s = upload_tensor(pack, &s_name, rank * 4, stream, "glimmer ablation strengths")?;
+    let s = upload_tensor(uploads, &s_name, rank * 4, "glimmer ablation strengths")?;
     Ok(GlimmerAblation { v, s, rank })
 }
 
@@ -1247,28 +1226,28 @@ impl GlimmerWeights {
                 .ok_or_else(|| anyhow!("glimmer meta.nvfp4_scales is missing '{name}'"))
         };
 
+        // Tensors are checked and allocated one by one; their bytes arrive in `uploads.run()`.
+        let mut uploads = WeightUploads::new(pack);
+
         // ---- Global tensors ----
         let token_embd = upload_tensor(
-            pack,
+            &mut uploads,
             "token_embd.weight",
             expect_nvfp4_bytes("token_embd.weight", vocab, h)?,
-            stream,
             "glimmer token_embd",
         )?;
         let token_embd_gscale = gs_of("token_embd.weight")?;
         let mut output = upload_tensor(
-            pack,
+            &mut uploads,
             "output.weight",
             expect_nvfp4_bytes("output.weight", vocab, h)?,
-            stream,
             "glimmer output (LM head)",
         )?;
         let output_gscale = gs_of("output.weight")?;
         let output_norm = upload_tensor(
-            pack,
+            &mut uploads,
             "output_norm.weight",
             h * 4,
-            stream,
             "glimmer output_norm",
         )?;
 
@@ -1295,16 +1274,6 @@ impl GlimmerWeights {
         } else {
             None
         };
-        let lt_output = match lt_ctx.as_ref() {
-            Some(_) => Some(convert_lt_weight(
-                output.as_ptr(),
-                output_gscale,
-                vocab,
-                h,
-                stream,
-            )?),
-            None => None,
-        };
 
         // ---- Per-layer tensors ----
         let ablation_rank = if cfg.ablation_enabled {
@@ -1316,36 +1285,32 @@ impl GlimmerWeights {
         let mut fused_projections = 0usize;
         for l in 0..geom.n_layers {
             let attn_norm = upload_tensor(
-                pack,
+                &mut uploads,
                 &format!("blk.{l}.attn_norm.weight"),
                 h * 4,
-                stream,
                 "glimmer attn_norm",
             )?;
             let post_attn_norm = upload_tensor(
-                pack,
+                &mut uploads,
                 &format!("blk.{l}.post_attn_norm.weight"),
                 h * 4,
-                stream,
                 "glimmer post_attn_norm",
             )?;
             let ffn_norm = upload_tensor(
-                pack,
+                &mut uploads,
                 &format!("blk.{l}.ffn_norm.weight"),
                 h * 4,
-                stream,
                 "glimmer ffn_norm",
             )?;
             let post_ffn_norm = upload_tensor(
-                pack,
+                &mut uploads,
                 &format!("blk.{l}.post_ffn_norm.weight"),
                 h * 4,
-                stream,
                 "glimmer post_ffn_norm",
             )?;
 
             let qkvg = load_projection(
-                pack,
+                &mut uploads,
                 scales,
                 l,
                 &[
@@ -1356,7 +1321,6 @@ impl GlimmerWeights {
                 ],
                 h,
                 cfg,
-                stream,
             )?;
             if qkvg.total_rows() != qkvg_dim {
                 bail!(
@@ -1370,22 +1334,20 @@ impl GlimmerWeights {
 
             let o_name = format!("blk.{l}.attn_output.weight");
             let o_proj = upload_tensor(
-                pack,
+                &mut uploads,
                 &o_name,
                 expect_nvfp4_bytes(&o_name, h, q_dim)?,
-                stream,
                 "glimmer o_proj",
             )?;
             let o_gscale = gs_of(&o_name)?;
 
             let gate_up = load_projection(
-                pack,
+                &mut uploads,
                 scales,
                 l,
                 &[("ffn_gate.weight", ff), ("ffn_up.weight", ff)],
                 h,
                 cfg,
-                stream,
             )?;
             if gate_up.total_rows() != gate_up_dim {
                 bail!(
@@ -1399,10 +1361,9 @@ impl GlimmerWeights {
 
             let down_name = format!("blk.{l}.ffn_down.weight");
             let down = upload_tensor(
-                pack,
+                &mut uploads,
                 &down_name,
                 expect_nvfp4_bytes(&down_name, h, ff)?,
-                stream,
                 "glimmer ffn_down",
             )?;
             let down_gscale = gs_of(&down_name)?;
@@ -1410,14 +1371,13 @@ impl GlimmerWeights {
             let (ablate_attn, ablate_mlp) = if ablation_rank > 0 {
                 (
                     Some(load_ablation(
-                        pack,
+                        &mut uploads,
                         l,
                         "ablate_attn",
                         ablation_rank,
                         h,
-                        stream,
                     )?),
-                    Some(load_ablation(pack, l, "ablate_mlp", ablation_rank, h, stream)?),
+                    Some(load_ablation(&mut uploads, l, "ablate_mlp", ablation_rank, h)?),
                 )
             } else {
                 (None, None)
@@ -1460,6 +1420,18 @@ impl GlimmerWeights {
                 ffn_down_input_scale,
             });
         }
+        uploads.run()?;
+
+        let lt_output = match lt_ctx.as_ref() {
+            Some(_) => Some(convert_lt_weight(
+                output.as_ptr(),
+                output_gscale,
+                vocab,
+                h,
+                stream,
+            )?),
+            None => None,
+        };
 
         // ---- Convert every layer matrix to the native cublasLt layout ----
         if lt_ctx.is_some() {
