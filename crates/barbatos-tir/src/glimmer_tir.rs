@@ -119,6 +119,17 @@ struct Seg<'a> {
     complete: bool,
 }
 
+/// The markers that can end a message. A call is reported only when its message has ended.
+const MESSAGE_ENDS: [&str; 3] = [GLIMMER_EOM, GLIMMER_EOT, GLIMMER_MESSAGE];
+
+/// True when one of `markers` was completed by the text from byte `before` on. Every marker ends
+/// in `>`, so looking back from each new `>` finds it, also when it arrived in several pieces.
+fn marker_arrived(text: &str, before: usize, markers: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    (before..bytes.len())
+        .any(|at| bytes[at] == b'>' && markers.iter().any(|m| bytes[..=at].ends_with(m.as_bytes())))
+}
+
 /// Streaming detector for Muse Glimmer tool calls.
 ///
 /// Feed decoded text chunks; returns complete tool calls from tool-addressed
@@ -128,6 +139,9 @@ struct Seg<'a> {
 pub struct GlimmerTirDetector {
     text: String,
     emitted_calls: usize,
+    /// Bytes of answer text looked at so far; the work must not grow with the square of the turn.
+    #[cfg(test)]
+    bytes_read: usize,
     header_re: Regex,
     end_re: Regex,
     atem: AtemRegexes,
@@ -144,6 +158,8 @@ impl GlimmerTirDetector {
         Self {
             text: String::new(),
             emitted_calls: 0,
+            #[cfg(test)]
+            bytes_read: 0,
             header_re: Regex::new(
                 r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>",
             )
@@ -241,6 +257,10 @@ impl GlimmerTirDetector {
     }
 
     fn emit(&mut self, include_open: bool) -> Vec<ToolCall> {
+        #[cfg(test)]
+        {
+            self.bytes_read += self.text.len();
+        }
         let calls = self.collect(include_open);
         if calls.len() > self.emitted_calls {
             let new_calls = calls[self.emitted_calls..].to_vec();
@@ -253,8 +273,15 @@ impl GlimmerTirDetector {
 
     /// Feed decoded text; returns newly completed tool calls (once each).
     pub fn feed(&mut self, chunk: &str) -> Vec<ToolCall> {
-        if !chunk.is_empty() {
-            self.text.push_str(chunk);
+        let before = self.text.len();
+        self.text.push_str(chunk);
+        #[cfg(test)]
+        {
+            self.bytes_read += chunk.len();
+        }
+        // Until a message ends, new text cannot complete a call: do not read the turn again.
+        if !marker_arrived(&self.text, before, &MESSAGE_ENDS) {
+            return Vec::new();
         }
         self.emit(false)
     }
@@ -429,5 +456,107 @@ mod tests {
         // Reset clears state.
         det.reset();
         assert!(det.current_text().is_empty());
+    }
+
+    /// The detector as it was: every piece reads the whole turn again.
+    fn feed_by_full_read(det: &mut GlimmerTirDetector, piece: &str) -> Vec<ToolCall> {
+        det.text.push_str(piece);
+        det.emit(false)
+    }
+
+    fn next_random(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as usize
+    }
+
+    fn random_turn(seed: &mut u64) -> String {
+        const PARTS: [&str; 34] = [
+            "<|start|>assistant", "<|start|>", " to=self", " to=user", " to=read_file", " to=calc",
+            "<|message|>", "<|message|>", "<|message|>", "<|eom|>", "<|eot|>", "<|", "|>", "<|sta",
+            "rt|>", "<|eo", "m|>", ">", " ", "\n", "to=a", "hi", "日本", "👩‍💻",
+            "<atem:function_calls>", "<atem:invoke name=\"read_file\">", "<atem:invoke>",
+            "<atem:parameter name=\"path\">", "</atem:parameter>", "</atem:invoke>",
+            "</atem:invoke", "<atem:invoke name=\"calc\"></atem:invoke>", "</atem:function_calls>",
+            "<|start|>assistant to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"path\">ä b</atem:parameter></atem:invoke><|eom|>",
+        ];
+        (0..2 + next_random(seed) % 40)
+            .map(|_| PARTS[next_random(seed) % PARTS.len()])
+            .collect()
+    }
+
+    fn compare_with_full_read(turns: usize) {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut found = 0;
+        for _ in 0..turns {
+            let turn = random_turn(&mut seed);
+            let chars: Vec<char> = turn.chars().collect();
+            let mut old = GlimmerTirDetector::new();
+            let mut new = GlimmerTirDetector::new();
+            let mut at = 0;
+            while at < chars.len() {
+                // Zero characters is an empty piece.
+                let n = (next_random(&mut seed) % 10).min(chars.len() - at);
+                let piece: String = chars[at..at + n].iter().collect();
+                at += n;
+                let (a, b) = (feed_by_full_read(&mut old, &piece), new.feed(&piece));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "{turn:?} at {at}");
+                found += a.len();
+                if next_random(&mut seed).is_multiple_of(50) {
+                    // The stream can end, or be flushed, at any place.
+                    let (a, b) = (old.flush(), new.flush());
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "{turn:?} flushed at {at}"
+                    );
+                    found += a.len();
+                }
+            }
+            assert_eq!(
+                format!("{:?}", old.flush()),
+                format!("{:?}", new.flush()),
+                "{turn:?}"
+            );
+        }
+        assert!(found > turns / 2, "only {found} calls in {turns} turns");
+    }
+
+    #[test]
+    fn detector_reports_the_same_calls_as_a_full_read_of_every_piece() {
+        compare_with_full_read(600);
+    }
+
+    /// Same with many more turns. Run it with `--release -- --ignored`.
+    #[test]
+    #[ignore = "long; the short version always runs"]
+    fn detector_reports_the_same_calls_as_a_full_read_of_every_piece_long() {
+        compare_with_full_read(200_000);
+    }
+
+    #[test]
+    fn detector_work_grows_with_the_turn_and_not_with_its_square() {
+        let read_for = |kib: usize| {
+            let mut det = GlimmerTirDetector::new();
+            assert!(det.feed(" to=self<|message|>plan<|eom|>").is_empty());
+            assert!(det
+                .feed("<|start|>assistant to=write_file<|message|><atem:invoke name=\"write_file\"><atem:parameter name=\"content\">")
+                .is_empty());
+            for _ in 0..kib * 256 {
+                assert!(det.feed("a>ü").is_empty());
+            }
+            assert_eq!(det.feed("</atem:parameter></atem:invoke><|eot|>").len(), 1);
+            det.bytes_read
+        };
+        let (small, large) = (read_for(16), read_for(64));
+        assert!(
+            large < small * 5,
+            "{small} bytes read for 16 KiB, {large} for 64 KiB"
+        );
+        assert!(
+            large < 4 * 64 * 1024,
+            "{large} bytes read for a 64 KiB call"
+        );
     }
 }
