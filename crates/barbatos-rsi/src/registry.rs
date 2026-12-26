@@ -970,6 +970,8 @@ mod tests {
             }
             // Note: on odd iterations we unload WHILE promoted, exercising atomic auto-rollback.
             reg.unload(id).unwrap();
+            // Give reader threads time to observe the live overlay.
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
 
         stop.store(true, Ordering::SeqCst);
