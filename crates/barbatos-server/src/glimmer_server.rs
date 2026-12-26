@@ -54,6 +54,10 @@ use crate::server::{
     sse_chunk_json, sse_stream_response, sse_usage_chunk_json, unix_now, MAX_CHAT_BODY_BYTES,
 };
 
+#[path = "glimmer_server/image_rows.rs"]
+mod image_rows;
+use image_rows::ImageRowCache;
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const DEFAULT_MAX_TOKENS: usize = 8192;
 
@@ -1296,25 +1300,15 @@ async fn encode_tir_images(
             )),
             None => Err(anyhow!("in-loop vision is off")),
             Some(url) => {
-                let task = tokio::task::spawn_blocking(move || {
-                    let (c, floats) = vision_encode_sidecar(
-                        &url,
-                        &[b64.to_string()],
-                        GLIMMER_VISION_MAX_IMAGE_TOKENS,
-                    )?;
-                    if c.len() != 1 {
-                        bail!("vision sidecar returned {} counts for one image", c.len());
-                    }
-                    Ok((c[0], GlimmerVisionEmbeddings::new(floats, GLIMMER_VISION_HIDDEN)?))
-                });
-                match tokio::time::timeout(TIR_IMAGE_ENCODE_TIMEOUT, task).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(e)) => Err(anyhow!("vision task failed: {e}")),
+                let rows = ImageRowCache::shared().rows(&url, vec![b64]);
+                match tokio::time::timeout(TIR_IMAGE_ENCODE_TIMEOUT, rows).await {
+                    Ok(res) => res,
                     Err(_) => Err(anyhow!("vision encoding timed out")),
                 }
             }
         };
-        let attached = encoded.and_then(|(count, emb)| {
+        let attached = encoded.and_then(|(_, emb)| {
+            let count = emb.row_count();
             match rows.as_mut() {
                 Some(r) => r.append(emb)?,
                 None => rows = Some(emb),
@@ -1801,7 +1795,14 @@ fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str
     } else {
         u
     };
-    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    // Megabytes per image, on every turn: only look for whitespace char by char if the text has
+    // something besides base64 in it.
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() | matches!(b, b'+' | b'/' | b'=');
+    let clean: String = if payload.bytes().fold(true, |ok, b| ok & is_b64(b)) {
+        payload.to_string()
+    } else {
+        payload.chars().filter(|c| !c.is_whitespace()).collect()
+    };
     if clean.is_empty() || clean.len() % 4 != 0 {
         return Err("unparseable image");
     }
@@ -1812,10 +1813,7 @@ fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str
     } else {
         0
     };
-    if !clean
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-    {
+    if !clean.bytes().fold(true, |ok, b| ok & is_b64(b)) {
         return Err("unparseable image");
     }
     let decoded_len = clean.len() / 4 * 3 - pad;
@@ -2073,17 +2071,17 @@ fn read_http_response(
     Ok((status, headers, body))
 }
 
-/// POST `{"images_b64": [...], "max_image_tokens": N}` to the vision sidecar's
+/// POST `{"images_b64": [image], "max_image_tokens": N}` to the vision sidecar's
 /// `/v1/encode` endpoint and decode its `X-Vision-Counts` header + f32 body.
 fn vision_encode_sidecar(
     vision_url: &str,
-    images_b64: &[String],
+    image_b64: &str,
     max_image_tokens: usize,
-) -> Result<(Vec<usize>, Vec<f32>)> {
+) -> Result<GlimmerVisionEmbeddings> {
     let endpoint = format!("{}/v1/encode", vision_url.trim_end_matches('/'));
     let (host, port, path) = parse_http_url(&endpoint)?;
     let body = serde_json::to_vec(&json!({
-        "images_b64": images_b64,
+        "images_b64": [image_b64],
         "max_image_tokens": max_image_tokens,
     }))?;
     let addr = format!("{host}:{port}");
@@ -2123,8 +2121,8 @@ fn vision_encode_sidecar(
                 .with_context(|| format!("invalid X-Vision-Counts entry {t:?}"))?,
         );
     }
-    if counts.is_empty() {
-        bail!("vision sidecar returned an empty X-Vision-Counts header");
+    if counts.len() != 1 {
+        bail!("vision sidecar returned {} counts for one image", counts.len());
     }
     let hidden = match headers.get("x-vision-hidden") {
         Some(v) => v
@@ -2162,7 +2160,7 @@ fn vision_encode_sidecar(
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
-    Ok((counts, floats))
+    GlimmerVisionEmbeddings::new(floats, hidden)
 }
 
 /// Build the template options for a request. Returns `(options, effort, thinking)`.
@@ -3912,47 +3910,16 @@ async fn handle_chat_completions(
             )
             .into_response();
         };
-        let images_for_sidecar = extracted_images_b64.clone();
-        let url_for_sidecar = vision_url.clone();
-        let sidecar = tokio::task::spawn_blocking(move || {
-            vision_encode_sidecar(
-                &url_for_sidecar,
-                &images_for_sidecar,
-                GLIMMER_VISION_MAX_IMAGE_TOKENS,
-            )
-        })
-        .await;
-        let (counts, floats) = match sidecar {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
+        let images = extracted_images_b64.into_iter().map(Arc::from).collect();
+        let (counts, emb) = match ImageRowCache::shared().rows(&vision_url, images).await {
+            Ok(v) => v,
+            Err(e) => {
                 tracing::warn!(error = %e, url = %vision_url, "glimmer vision sidecar failed");
                 return openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
                     "vision_sidecar_failed",
                     format!("vision sidecar error: {e}"),
-                )
-                .into_response();
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "glimmer vision sidecar task failed");
-                return openai_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "vision_sidecar_unavailable",
-                    "vision sidecar task failed",
-                )
-                .into_response();
-            }
-        };
-        let emb = match GlimmerVisionEmbeddings::new(floats, GLIMMER_VISION_HIDDEN) {
-            Ok(v) => v,
-            Err(e) => {
-                return openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "vision_sidecar_malformed",
-                    format!("vision sidecar returned malformed embeddings: {e}"),
                 )
                 .into_response();
             }
@@ -7853,12 +7820,20 @@ mod tests {
 
     /// Mock vision sidecar: every encode returns `rows` rows of 0.5.
     fn mock_vision_sidecar(rows: usize) -> String {
+        counting_vision_sidecar(rows).0
+    }
+
+    /// The same, with the number of encode calls so far.
+    fn counting_vision_sidecar(rows: usize) -> (String, Arc<AtomicUsize>) {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let mut s = s.unwrap();
+                counted.fetch_add(1, Ordering::Relaxed);
                 let (mut buf, mut tmp) = (Vec::new(), [0u8; 65536]);
                 loop {
                     let n = s.read(&mut tmp).unwrap();
@@ -7885,7 +7860,7 @@ mod tests {
                 let _ = s.write_all(&body);
             }
         });
-        url
+        (url, calls)
     }
 
     fn view_image_turn() -> String {
@@ -7924,11 +7899,12 @@ mod tests {
         for (stream, tag) in [(false, "ok"), (true, "oks")] {
             // Two looks in one turn: rows must accumulate in token order.
             let script = vec![view_image_turn(), view_image_turn(), atem_final_turn("red")];
-            let Some((engine, payload)) =
-                run_view_image(tag, mock_vision_sidecar(3), script, stream).await
-            else {
+            let (url, encodes) = counting_vision_sidecar(3);
+            let Some((engine, payload)) = run_view_image(tag, url, script, stream).await else {
                 return;
             };
+            // It is the same picture, so its rows are fetched once.
+            assert_eq!(encodes.load(Ordering::Relaxed), 1);
             let content: String = if stream {
                 parse_sse_payloads(&payload)
                     .iter()
@@ -7958,6 +7934,48 @@ mod tests {
                 assert!(c.contains("<|image_start|>") && c.contains("<|image_end|>"), "{c}");
                 assert!(c.ends_with("<|start|>assistant"));
             }
+        }
+    }
+
+    #[test]
+    fn inline_image_text_is_cleaned_and_refused_as_before() {
+        // The rule before the quick path for clean text.
+        let old = |payload: &str| {
+            let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            let known = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=';
+            (!clean.is_empty()
+                && clean.len().is_multiple_of(4)
+                && clean.bytes().all(known)
+                && clean.len() / 4 * 3 > clean.bytes().rev().take(2).take_while(|&b| b == b'=').count())
+            .then_some(clean)
+        };
+        let clean = "QUJD".repeat(1000);
+        for payload in [
+            clean.as_str(), "QUJD", "QUI=", "QQ==", "QU JD\r\nQUJD\t", "QUJD\u{a0}QUJD", "QUJ", "QUJD!UJD",
+            "QUJ\u{e9}", "QUJDQUJ-", "", " ", "\n", "Q=JD", "+/+/", "QUJD\0QUJ",
+        ] {
+            let got = parse_inline_image_b64(&format!("data:image/png;base64,{payload}")).ok();
+            assert_eq!(got, old(payload), "{payload:?}");
+        }
+        let limit = GLIMMER_MAX_IMAGE_BYTES / 3 * 4 + 4;
+        assert!(parse_inline_image_b64(&"A".repeat(limit)).is_err());
+    }
+
+    #[tokio::test]
+    async fn known_images_still_pass_every_check() {
+        let url = mock_vision_sidecar(2);
+        let known = "QUJDREVG";
+        let (counts, _) = ImageRowCache::shared().rows(&url, vec![Arc::from(known)]).await.unwrap();
+        assert_eq!(counts, [2]);
+        // Known bytes under a type, scheme or padding that is refused stay refused.
+        for bad in [
+            format!("data:text/plain;base64,{known}"),
+            format!("data:image/png,{known}"),
+            format!("https://example.com/{known}"),
+            format!("{known}A"),
+        ] {
+            let m = json!([{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": bad } }] }]);
+            assert!(collect_images_from_messages(m.as_array().unwrap()).is_empty(), "{bad}");
         }
     }
 

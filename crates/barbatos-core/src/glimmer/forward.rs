@@ -44,6 +44,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use barbatos_cuda_sys::{
@@ -110,13 +111,18 @@ pub struct GlimmerHiddenProbeSummary {
 /// Host-side bundle of vision-tower output rows destined for the prefill
 /// splice: `row_count * hidden` F32 values in row-major order, one row per
 /// `<|patch|>` (200092) position, in token-stream order.
+///
+/// The rows sit in shared blocks that never change, so a clone (a request, a slot, a cache
+/// entry) copies the row hashes but not the rows.
 #[derive(Clone, Debug)]
 pub struct GlimmerVisionEmbeddings {
-    pub data: Vec<f32>,
-    pub hidden: usize,
+    blocks: Vec<Arc<Vec<f32>>>,
+    /// Index of the first row of each block.
+    block_starts: Vec<usize>,
+    hidden: usize,
     /// Per-row 64-bit FNV-1a content hash so KV prefix reuse can verify
     /// bit-identical vision rows under identical `<|patch|>` token IDs.
-    pub row_hashes: Vec<u64>,
+    row_hashes: Vec<u64>,
 }
 
 fn hash_f32_row(row: &[f32]) -> u64 {
@@ -153,7 +159,12 @@ impl GlimmerVisionEmbeddings {
         for r in 0..n_rows {
             row_hashes.push(hash_f32_row(&data[r * hidden..(r + 1) * hidden]));
         }
-        Ok(Self { data, hidden, row_hashes })
+        Ok(Self {
+            blocks: vec![Arc::new(data)],
+            block_starts: vec![0],
+            hidden,
+            row_hashes,
+        })
     }
 
     /// Append rows for images that appear later in the token stream (a TIR continuation).
@@ -165,7 +176,10 @@ impl GlimmerVisionEmbeddings {
                 self.hidden
             );
         }
-        self.data.extend(later.data);
+        let rows = self.row_count();
+        self.blocks.extend(later.blocks);
+        self.block_starts
+            .extend(later.block_starts.iter().map(|start| rows + start));
         self.row_hashes.extend(later.row_hashes);
         Ok(())
     }
@@ -177,7 +191,7 @@ impl GlimmerVisionEmbeddings {
 
     #[inline]
     pub fn row_count(&self) -> usize {
-        self.data.len() / self.hidden
+        self.row_hashes.len()
     }
 
     #[inline]
@@ -185,15 +199,12 @@ impl GlimmerVisionEmbeddings {
         self.hidden
     }
 
-    #[inline]
-    pub fn as_slice(&self) -> &[f32] {
-        &self.data
-    }
-
     /// One row of tower output (`hidden` values), by splice order.
     #[inline]
     pub fn row(&self, idx: usize) -> &[f32] {
-        &self.data[idx * self.hidden..(idx + 1) * self.hidden]
+        let block = self.block_starts.partition_point(|&start| start <= idx) - 1;
+        let at = (idx - self.block_starts[block]) * self.hidden;
+        &self.blocks[block][at..at + self.hidden]
     }
 }
 
@@ -3771,6 +3782,31 @@ mod tests {
         assert!(GlimmerVisionEmbeddings::new(vec![0.0; 5], 4).is_err());
         assert!(GlimmerVisionEmbeddings::new(vec![], 4).is_err());
         assert!(GlimmerVisionEmbeddings::new(vec![0.0; 4], 0).is_err());
+    }
+
+    #[test]
+    fn appended_vision_blocks_read_like_one_block_and_clones_share_them() {
+        let all: Vec<f32> = (0..24).map(|x| x as f32 + 0.5).collect();
+        let whole = GlimmerVisionEmbeddings::new(all.clone(), 4).unwrap();
+        // Images of 1, 3 and 2 rows; the last two are joined first, as a tool round does.
+        let part = |rows: std::ops::Range<usize>| {
+            GlimmerVisionEmbeddings::new(all[rows.start * 4..rows.end * 4].to_vec(), 4).unwrap()
+        };
+        let mut tail = part(1..4);
+        tail.append(part(4..6)).unwrap();
+        let mut joined = part(0..1);
+        joined.append(tail).unwrap();
+        assert_eq!(joined.row_count(), whole.row_count());
+        for i in 0..whole.row_count() {
+            assert_eq!(joined.row(i), whole.row(i), "row {i}");
+            assert_eq!(joined.row_hash(i), whole.row_hash(i), "hash {i}");
+        }
+        assert_eq!(joined.row_hash(6), None);
+        assert!(joined.append(GlimmerVisionEmbeddings::new(vec![0.0; 3], 3).unwrap()).is_err());
+        let copy = joined.clone();
+        for i in 0..copy.row_count() {
+            assert!(std::ptr::eq(copy.row(i), joined.row(i)), "row {i} was copied");
+        }
     }
 
     #[test]
