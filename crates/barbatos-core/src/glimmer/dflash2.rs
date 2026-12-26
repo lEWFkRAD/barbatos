@@ -2027,6 +2027,19 @@ impl GlimmerDflash2Runtime {
         Ok(true)
     }
 
+    /// Addresses of the K and V rings of every layer. Slot `s` starts `s` rings into each.
+    pub fn ring_addrs(&self) -> Vec<u64> {
+        let kv = |r: &Dflash2Rings| [r.keys.device_addr(), r.values.device_addr()];
+        self.rings.iter().flat_map(kv).collect()
+    }
+
+    /// Set the committed length of a slot whose ring rows were written from outside.
+    pub fn restore_committed(&mut self, slot: usize, committed: usize) -> Result<()> {
+        self.validate_slot(slot)?;
+        self.slot_committed[slot] = committed;
+        Ok(())
+    }
+
     /// Explicitly zero the slot's ring buffers (optional; not required for
     /// correctness because stale cells are overwritten by commits).
     pub fn clear_slot_ring(&mut self, slot: usize, stream: &CudaStream) -> Result<()> {

@@ -552,8 +552,12 @@ pub enum GlimmerSlotState {
 }
 
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod keep;
 mod paging;
 pub use checkpoint::prompt_checkpoint_counts;
+#[cfg(target_os = "linux")]
+pub use keep::ChatKeeper;
 pub use paging::GLIMMER_KV_MIN_FREE_ENV;
 #[cfg(test)]
 mod drafter_tests;
@@ -2306,6 +2310,9 @@ pub struct GlimmerExecutor {
     kv_min_free: u64,
     /// Finished chats whose cache was given up to free GPU memory.
     kv_reclaimed_chats: u64,
+    /// Where idle chats go when the engine stops. `None`: they end with it.
+    #[cfg(target_os = "linux")]
+    keeper: Option<ChatKeeper>,
 }
 
 impl GlimmerExecutor {
@@ -2419,6 +2426,8 @@ impl GlimmerExecutor {
             checkpoints: checkpoint::Store::new(),
             kv_min_free: paging::min_free_from_env(),
             kv_reclaimed_chats: 0,
+            #[cfg(target_os = "linux")]
+            keeper: None,
         })
     }
 
@@ -3730,6 +3739,10 @@ impl GlimmerExecutor {
     /// Synchronize and drop graphs before process teardown.
     pub fn shutdown(&mut self) {
         let _ = self.stream.sync();
+        #[cfg(target_os = "linux")]
+        if let Some(keeper) = self.keeper.take() {
+            self.save_chats(&keeper);
+        }
         self.graph_cache.clear();
     }
 }

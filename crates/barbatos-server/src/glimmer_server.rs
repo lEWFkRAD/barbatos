@@ -25,6 +25,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+#[cfg(target_os = "linux")]
+use barbatos_core::glimmer::executor::ChatKeeper;
 use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
 use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
 use barbatos_core::glimmer::{
@@ -133,6 +135,10 @@ pub struct GlimmerServeConfig {
     pub dflash2_path: Option<PathBuf>,
     /// `BARBATOS_GLIMMER_CUDA_GRAPHS` (default `true`).
     pub cuda_graphs: bool,
+    /// `BARBATOS_GLIMMER_KEEP_CHATS_DIR`: directory in memory (tmpfs) where a clean stop leaves
+    /// the cache of the idle chats for the next start. `None` (default): chats end with the
+    /// engine. The files hold chat content; see `glimmer/executor/keep.rs`. Linux only.
+    pub keep_chats_dir: Option<PathBuf>,
     /// Headroom reserved for desktop / CUDA context (MiB).
     pub vram_reserve_mib: usize,
     /// Public model alias advertised on `/v1/models`.
@@ -149,6 +155,7 @@ impl Default for GlimmerServeConfig {
             disable_ablation: false,
             dflash2_path: None,
             cuda_graphs: true,
+            keep_chats_dir: None,
             vram_reserve_mib: 2048,
             model_alias: GLIMMER_DEFAULT_ALIAS.to_string(),
         }
@@ -260,6 +267,12 @@ impl GlimmerServeConfig {
         }
         if let Some(v) = lookup("BARBATOS_GLIMMER_CUDA_GRAPHS") {
             cfg.cuda_graphs = parse_env_bool(&v, cfg.cuda_graphs);
+        }
+        if let Some(v) = lookup("BARBATOS_GLIMMER_KEEP_CHATS_DIR") {
+            cfg.keep_chats_dir = match v.trim() {
+                "" | "0" | "off" => None,
+                dir => Some(PathBuf::from(dir)),
+            };
         }
         if let Some(v) = lookup("BARBATOS_GLIMMER_VRAM_RESERVE_MIB") {
             if let Ok(n) = v.trim().parse::<usize>() {
@@ -4890,6 +4903,8 @@ enum LiveWorkerJob {
     Turn(LiveTurnJob),
     Probe(LiveProbeJob),
     LoadOverlay(LiveLoadOverlayJob),
+    /// Wakes an idle worker to look at the shutdown flag.
+    Stop,
 }
 
 /// Incremental UTF-8 decoder for streamed token bytes.
@@ -5159,6 +5174,8 @@ pub struct LiveGlimmerEngine {
     job_tx: std::sync::mpsc::Sender<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
     started_at: Instant,
+    /// The GPU thread, if the process must wait for it to save chats.
+    saving_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveGlimmerEngine {
@@ -5213,10 +5230,19 @@ impl LiveGlimmerEngine {
         let (tok_tx, tok_rx) = std::sync::mpsc::channel::<Arc<GlimmerTokenizer>>();
         let worker_counters = Arc::clone(&counters);
         let worker_overlays = Arc::clone(&overlay_registry);
+        let keep_dir = cfg.keep_chats_dir.clone();
+        let packs: Vec<PathBuf> = std::iter::once(model_path.to_path_buf())
+            .chain(cfg.dflash2_path.clone())
+            .collect();
 
         let gpu_thread = std::thread::Builder::new()
             .name("barbatos-glimmer-gpu".to_string())
             .spawn(move || {
+                // First, so that the last engine's chats are off the directory at once.
+                #[cfg(target_os = "linux")]
+                let keeper = keep_dir.and_then(|dir| open_chat_keeper(&dir, &packs));
+                #[cfg(not(target_os = "linux"))]
+                let _ = (keep_dir, packs);
                 let init_res: Result<GlimmerExecutor> = (|| {
                     let _gpu =
                         barbatos_cuda_sys::init_device(0).context("initializing CUDA device 0")?;
@@ -5229,7 +5255,12 @@ impl LiveGlimmerEngine {
                     )
                 })();
                 match init_res {
-                    Ok(executor) => {
+                    #[allow(unused_mut)]
+                    Ok(mut executor) => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(keeper) = keeper {
+                            executor.keep_chats(keeper);
+                        }
                         let _ = ready_tx.send(Ok(()));
                         // Closed when the tokenizer failed: there is nothing to serve.
                         let Ok(worker_tok) = tok_rx.recv() else {
@@ -5305,6 +5336,7 @@ impl LiveGlimmerEngine {
             job_tx,
             counters,
             started_at: Instant::now(),
+            saving_worker: cfg.keep_chats_dir.is_some().then_some(gpu_thread),
         })
     }
 
@@ -5493,6 +5525,7 @@ fn take_live_worker_job<E: TurnExecutor>(
         LiveWorkerJob::LoadOverlay(ov_job) => {
             let _ = ov_job.reply.send(exec.load_overlay(&ov_job.path));
         }
+        LiveWorkerJob::Stop => {}
     }
 }
 
@@ -5844,6 +5877,31 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_chat_keeper(dir: &Path, packs: &[PathBuf]) -> Option<ChatKeeper> {
+    let packs: Vec<&Path> = packs.iter().map(PathBuf::as_path).collect();
+    ChatKeeper::open(dir, &packs)
+        .map_err(|e| {
+            tracing::warn!("chats will not outlive a restart, {}: {e:#}", dir.display());
+        })
+        .ok()
+}
+
+/// How long the process waits for the GPU thread to save chats, which limits itself to 5 s. The
+/// service manager kills the process 20 s after it asked it to stop.
+const WORKER_STOP_LIMIT: Duration = Duration::from_secs(8);
+
+async fn wait_for_worker(worker: &std::thread::JoinHandle<()>, limit: Duration) {
+    let start = Instant::now();
+    while !worker.is_finished() {
+        if start.elapsed() >= limit {
+            tracing::warn!("the GPU thread did not stop in time");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Serve Muse Glimmer standalone on `bind` (e.g. `127.0.0.1:8012`).
 pub async fn serve_glimmer_standalone(
     model_path: &Path,
@@ -5866,7 +5924,10 @@ pub async fn serve_glimmer_standalone(
             spec.root.display()
         );
     }
-    let engine = Arc::new(LiveGlimmerEngine::load(model_path, &cfg)?);
+    let mut engine = LiveGlimmerEngine::load(model_path, &cfg)?;
+    let saving_worker = engine.saving_worker.take();
+    let wake_worker = saving_worker.is_some().then(|| engine.job_tx.clone());
+    let engine = Arc::new(engine);
     let t = engine.telemetry();
     println!(
         "Listening on http://{bind} | model={} slots={} ctx={} kv={} ablation_rank={} recipe={} dflash2={} graphs={}",
@@ -5906,11 +5967,18 @@ pub async fn serve_glimmer_standalone(
         tokio::select! {
             _ = shutdown_signal() => {
                 shutdown_counters.shutdown.store(true, Ordering::Release);
+                // Save chats now, even if a slow client keeps its connection open.
+                if let Some(worker) = wake_worker {
+                    let _ = worker.send(LiveWorkerJob::Stop);
+                }
             }
             _ = shutdown_counters.fatal_notify.notified() => {}
         }
     })
     .await?;
+    if let Some(worker) = saving_worker {
+        wait_for_worker(&worker, WORKER_STOP_LIMIT).await;
+    }
     let fatal_code = exit_counters.fatal_cuda_code.load(Ordering::Acquire);
     if fatal_code != 0 {
         bail!("glimmer server exiting due to fatal CUDA error ({fatal_code})");
@@ -6367,6 +6435,7 @@ mod tests {
     #[test]
     fn config_defaults_match_contract() {
         let cfg = GlimmerServeConfig::from_lookup(0, None, &|_| None);
+        assert_eq!(cfg.keep_chats_dir, None, "off by default");
         assert_eq!(cfg.max_slots, 64);
         assert_eq!(cfg.max_ctx, 32_768);
         assert_eq!(cfg.prefill_chunk, 1024);

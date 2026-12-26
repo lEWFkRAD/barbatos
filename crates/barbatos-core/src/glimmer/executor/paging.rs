@@ -153,6 +153,23 @@ impl GlimmerExecutor {
         }
     }
 
+    /// Back tokens `0..end` of an empty slot with memory, but only from what is free beyond the
+    /// reserve for running chats.
+    pub(super) fn map_if_room(&mut self, slot: usize, end: usize) -> Result<bool> {
+        let Some(pages) = self.kv_pool.pages.as_ref() else {
+            return Ok(true);
+        };
+        let floor = floor_for(true, self.kv_min_free);
+        if !fits(free_vram(), 0, pages.bytes_for(end), floor) {
+            return Ok(false);
+        }
+        match self.kv_pool.map_slot(slot, end, &self.stream) {
+            Ok(()) => Ok(true),
+            Err(e) if is_out_of_memory(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Memory for a whole prompt in `slot`. Beside running chats it leaves the reserve alone.
     pub(super) fn reserve_prompt(&mut self, slot: usize, len: usize, donor: usize) -> Result<bool> {
         let beside_others = self.pool.slots.iter().any(|s| s.is_active());

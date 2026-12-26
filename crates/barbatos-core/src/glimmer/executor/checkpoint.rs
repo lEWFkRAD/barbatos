@@ -34,6 +34,11 @@ pub(super) fn drafter_recovers(len: usize, start: usize, tail: usize) -> bool {
     len.saturating_sub(start) >= tail
 }
 
+/// One window of K and V rows of every sliding-window layer.
+pub(super) fn buffer_bytes(l: &GlimmerKvLayout) -> usize {
+    l.n_swa * 2 * l.sliding_window * l.swa_tok_bytes as usize
+}
+
 // Buffers stay allocated until executor teardown. Only the slot's resettable
 // position grants access. All reuse and writes run on the executor stream.
 pub(super) struct Store {
@@ -58,6 +63,27 @@ impl Store {
     pub(super) fn enabled(&self) -> bool {
         self.remaining > 0 || !self.buffers.is_empty()
     }
+    /// Whether `slot` has a buffer now.
+    pub(super) fn reserve(&mut self, slot: usize, l: &GlimmerKvLayout) -> bool {
+        let n = buffer_bytes(l);
+        if let std::collections::hash_map::Entry::Vacant(x) = self.buffers.entry(slot) {
+            if n > self.remaining {
+                return false;
+            }
+            let Ok(b) = DeviceBuf::alloc(n) else {
+                self.remaining = 0;
+                return false;
+            };
+            self.remaining -= n;
+            x.insert(b);
+        }
+        true
+    }
+    /// Address of each slot's buffer.
+    pub(super) fn addrs(&self) -> std::collections::HashMap<usize, u64> {
+        let addr = |(slot, b): (&usize, &DeviceBuf)| (*slot, b.device_addr());
+        self.buffers.iter().map(addr).collect()
+    }
     pub(super) fn save(
         &mut self,
         kv: &GlimmerKvPoolGpu,
@@ -69,22 +95,10 @@ impl Store {
         let Some(p) = save_pos(s, tail, l.sliding_window, l.swa_cap) else {
             return Ok(());
         };
-        let n = l.n_swa * 2 * l.sliding_window * l.swa_tok_bytes as usize;
-        let buf = match self.buffers.entry(s.slot_id) {
-            std::collections::hash_map::Entry::Occupied(x) => x.into_mut(),
-            std::collections::hash_map::Entry::Vacant(x) => {
-                if n > self.remaining {
-                    return Ok(());
-                }
-                let Ok(b) = DeviceBuf::alloc(n) else {
-                    self.remaining = 0;
-                    return Ok(());
-                };
-                self.remaining -= n;
-                x.insert(b)
-            }
-        };
-        transfer(kv, buf, s.slot_id, p, false, stream)?;
+        if !self.reserve(s.slot_id, l) {
+            return Ok(());
+        }
+        transfer(kv, &self.buffers[&s.slot_id], s.slot_id, p, false, stream)?;
         s.checkpoint = Some(p);
         SAVED.fetch_add(1, Relaxed);
         Ok(())

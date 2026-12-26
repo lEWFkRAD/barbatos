@@ -162,6 +162,7 @@ dependencies = [
  "barbatos-rsi",
  "barbatos-tir",
  "image",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",
