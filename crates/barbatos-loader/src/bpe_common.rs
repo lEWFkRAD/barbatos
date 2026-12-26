@@ -3,9 +3,26 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 pub(crate) const MAX_VOCAB_ID: u32 = 1_000_000;
+
+/// Room for the states a pre-tokenizer regex builds as it meets new characters, per search
+/// direction and per thread that searches at the same time.
+///
+/// The regex crate allows 2 MB. Text in many scripts needs more, and once the crate has thrown its
+/// states away a few times it falls back to an engine about 200 times slower. The number
+/// of states is finite: random text over all of Unicode stops adding any before 10 MB, for the
+/// largest pattern here. Memory is only taken for states that text actually needs, so English,
+/// code and JSON stay under 1 MB.
+const PRETOKENIZER_CACHE_BYTES: usize = 16 << 20;
+
+/// Compile a pre-tokenizer pattern with enough cache for text in any mix of scripts.
+pub(crate) fn pretokenizer_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .dfa_size_limit(PRETOKENIZER_CACHE_BYTES)
+        .build()
+}
 
 /// Standard GPT-2 byte <-> printable Unicode bijection used by byte-level BPE vocabularies.
 pub(crate) fn gpt2_bytes_to_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -170,5 +187,64 @@ pub(crate) fn for_each_pretokenized_chunk<'a>(
             let step = text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             pos + step
         };
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The system allocator, counting allocations per thread so parallel tests do not mix.
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// Characters from the whole Basic Multilingual Plane in random company, 400 KB.
+    fn every_script() -> String {
+        let mut seed = 20_264u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        let between = ["", " ", "\n", "'s", "a", "A", "7", "  ", "/"];
+        let mut text = String::new();
+        while text.len() < 400_000 {
+            for _ in 0..=next(5) {
+                text.extend(char::from_u32(next(0x1_0000) as u32));
+            }
+            text.push_str(between[next(9) as usize]);
+        }
+        text
+    }
+
+    /// A regex that kept all its states has nothing to allocate when it reads the same text again.
+    /// One whose cache overflowed builds them anew, which is also what makes it give up.
+    pub(crate) fn assert_keeps_every_state(pre_regex: &Regex) {
+        let text = every_script();
+        for_each_pretokenized_chunk(pre_regex, &text, |_| {});
+        let before = ALLOCATIONS.with(Cell::get);
+        for_each_pretokenized_chunk(pre_regex, &text, |_| {});
+        let rebuilt = ALLOCATIONS.with(Cell::get) - before;
+        assert_eq!(rebuilt, 0, "the pre-tokenizer regex ran out of cache");
     }
 }

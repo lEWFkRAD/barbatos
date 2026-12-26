@@ -15,7 +15,8 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::bpe_common::{
-    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
+    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, pretokenizer_regex,
+    MAX_VOCAB_ID,
 };
 use crate::tokenizer::{ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
@@ -505,7 +506,7 @@ impl GlimmerTokenizer {
 
         // Pre-tokenizer regex from tokenizer.json (Rust `regex` has no lookahead;
         // `\s+(?!\S)` is emulated by `for_each_pretokenized_chunk`).
-        let pre_regex = Regex::new(
+        let pre_regex = pretokenizer_regex(
             r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+",
         )?;
 
@@ -2204,4 +2205,21 @@ mod tests {
         assert_eq!(calls.len(), 1, "expected exactly 1 complete call: {calls:?}");
     }
 
+    #[test]
+    fn text_in_every_script_fits_the_pretokenizer_cache() {
+        let assets = TokenizerAssets {
+            tokenizer_json: json!({
+                "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+            })
+            .to_string(),
+            vocab_json: String::new(),
+            merges_txt: String::new(),
+            token_type_json: None,
+            chat_template_jinja: String::new(),
+            tiktoken_model: None,
+            tokenizer_config_json: None,
+        };
+        let tok = GlimmerTokenizer::from_assets(&assets).unwrap();
+        crate::bpe_common::test_support::assert_keeps_every_state(&tok.pre_regex);
+    }
 }
