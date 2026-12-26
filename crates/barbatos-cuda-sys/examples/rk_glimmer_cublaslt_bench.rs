@@ -34,7 +34,10 @@ fn noise(n: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 fn noise16(n: usize, scale: f32) -> Vec<u16> {
-    noise(n, scale).iter().map(|x| (x.to_bits() >> 16) as u16).collect()
+    noise(n, scale)
+        .iter()
+        .map(|x| (x.to_bits() >> 16) as u16)
+        .collect()
 }
 
 fn capture(s: &CudaStream, f: &dyn Fn() -> i32) -> CudaGraphExec {
@@ -71,15 +74,25 @@ fn bench(s: &CudaStream, name: &str, out: &DeviceBuf, c: &dyn Fn() -> i32, r: &d
         v[v.len() / 10]
     };
     let (a, b) = (p10(&mut us[0]), p10(&mut us[1]));
-    let same = if bytes[0] == bytes[1] { "same bytes" } else { "BYTES DIFFER" };
-    println!("{name:<34} {a:>9.2} {b:>9.2} {:>+8.1}%  {same}", (b / a - 1.0) * 100.0);
+    let same = if bytes[0] == bytes[1] {
+        "same bytes"
+    } else {
+        "BYTES DIFFER"
+    };
+    println!(
+        "{name:<34} {a:>9.2} {b:>9.2} {:>+8.1}%  {same}",
+        (b / a - 1.0) * 100.0
+    );
 }
 
 fn main() {
     init_device(0).unwrap();
     rk::preload().unwrap();
     let s = CudaStream::new().unwrap();
-    println!("{:<34} {:>9} {:>9} {:>9}", "kernel (us per launch, p10)", "C++", "Rust", "delta");
+    println!(
+        "{:<34} {:>9} {:>9} {:>9}",
+        "kernel (us per launch, p10)", "C++", "Rust", "delta"
+    );
     macro_rules! ab {
         ($name:expr, $out:expr, $f:ident($($a:expr),* $(,)?)) => {
             // SAFETY: every buffer is sized for the shapes passed.
@@ -99,31 +112,92 @@ fn main() {
             let scales = pad(r.div_ceil(128) * 128 * (k as usize / 16).div_ceil(4) * 4);
             let out = up(&s, &vec![0u8; codes + scales + 256 + r * k as usize * 4]);
             let at = |off: usize| (out.as_ptr() as usize + off) as *mut std::ffi::c_void;
-            let (c, sc, g, xn) = (at(0), at(codes), at(codes + scales), at(codes + scales + 256));
+            let (c, sc, g, xn) = (
+                at(0),
+                at(codes),
+                at(codes + scales),
+                at(codes + scales + 256),
+            );
             if k == N_FF {
                 let gu = up(&s, &noise16(r * 2 * k as usize, 3.0));
                 for (tag, gs) in [("static", 0.0137f32), ("dynamic", 0.0)] {
-                    ab!(format!("swiglu_quant_bf16 {tag} rows={rows}"), out, barbatos_glimmer_lt_swiglu_quant_bf16_ex(
-                        gu.as_ptr(), gs, c.cast(), sc.cast(), g.cast(), rows, k, s.raw()));
+                    ab!(
+                        format!("swiglu_quant_bf16 {tag} rows={rows}"),
+                        out,
+                        barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+                            gu.as_ptr(),
+                            gs,
+                            c.cast(),
+                            sc.cast(),
+                            g.cast(),
+                            rows,
+                            k,
+                            s.raw()
+                        )
+                    );
                 }
                 continue;
             }
             let x = up(&s, &noise(r * k as usize, 3.0));
-            ab!(format!("quant_f32 rows={rows}"), out, barbatos_glimmer_lt_quant_f32(
-                x.as_ptr().cast(), c.cast(), sc.cast(), g.cast(), rows, k, s.raw()));
+            ab!(
+                format!("quant_f32 rows={rows}"),
+                out,
+                barbatos_glimmer_lt_quant_f32(
+                    x.as_ptr().cast(),
+                    c.cast(),
+                    sc.cast(),
+                    g.cast(),
+                    rows,
+                    k,
+                    s.raw()
+                )
+            );
             for (tag, gs) in [("static", 0.0137f32), ("dynamic", 0.0)] {
-                ab!(format!("rmsnorm_quant {tag} rows={rows}"), out, barbatos_glimmer_lt_rmsnorm_quant_f32(
-                    x.as_ptr().cast(), w.as_ptr().cast(), 1e-5, gs, xn.cast(), c.cast(), sc.cast(), g.cast(),
-                    rows, k, s.raw()));
+                ab!(
+                    format!("rmsnorm_quant {tag} rows={rows}"),
+                    out,
+                    barbatos_glimmer_lt_rmsnorm_quant_f32(
+                        x.as_ptr().cast(),
+                        w.as_ptr().cast(),
+                        1e-5,
+                        gs,
+                        xn.cast(),
+                        c.cast(),
+                        sc.cast(),
+                        g.cast(),
+                        rows,
+                        k,
+                        s.raw()
+                    )
+                );
             }
             // A zero post-norm weight keeps the residual stable across replays.
             let sub = up(&s, &noise16(r * k as usize, 2.0));
             let res = up(&s, &noise(r * k as usize, 4.0));
             for (tag, gs) in [("static", 0.0137f32), ("dynamic", 0.0)] {
-                ab!(format!("post_add_norm_quant {tag} rows={rows}"), out, barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
-                    sub.as_ptr(), zero_w.as_ptr().cast(), av.as_ptr().cast(), asc.as_ptr().cast(), 1, 1e-8,
-                    res.as_ptr().cast_mut().cast(), w.as_ptr().cast(), 1e-5, gs, xn.cast(), c.cast(), sc.cast(),
-                    g.cast(), rows, k, s.raw()));
+                ab!(
+                    format!("post_add_norm_quant {tag} rows={rows}"),
+                    out,
+                    barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+                        sub.as_ptr(),
+                        zero_w.as_ptr().cast(),
+                        av.as_ptr().cast(),
+                        asc.as_ptr().cast(),
+                        1,
+                        1e-8,
+                        res.as_ptr().cast_mut().cast(),
+                        w.as_ptr().cast(),
+                        1e-5,
+                        gs,
+                        xn.cast(),
+                        c.cast(),
+                        sc.cast(),
+                        g.cast(),
+                        rows,
+                        k,
+                        s.raw()
+                    )
+                );
             }
         }
     }

@@ -70,12 +70,7 @@ pub struct Dsv41GroupedWorkspace {
 extern "C" {
     // ---- Geometry / size helpers ----
     pub fn dsv41_quant_block_bytes(type_: i32) -> i32;
-    pub fn dsv41_expert_tensor_bytes(
-        type_: i32,
-        rows: i32,
-        cols: i32,
-        out_bytes: *mut u64,
-    ) -> i32;
+    pub fn dsv41_expert_tensor_bytes(type_: i32, rows: i32, cols: i32, out_bytes: *mut u64) -> i32;
     pub fn dsv41_expert_blob_bytes(
         desc: *const Dsv41ExpertDesc,
         n_embd: i32,
@@ -133,10 +128,7 @@ extern "C" {
         ring_bytes: u64,
     ) -> i32;
     pub fn dsv41_staging_destroy(ctx: *mut Dsv41StagingCtx) -> i32;
-    pub fn dsv41_shared_ring_create(
-        out_ring: *mut *mut Dsv41SharedRing,
-        ring_bytes: u64,
-    ) -> i32;
+    pub fn dsv41_shared_ring_create(out_ring: *mut *mut Dsv41SharedRing, ring_bytes: u64) -> i32;
     pub fn dsv41_shared_ring_destroy(ring: *mut Dsv41SharedRing) -> i32;
     pub fn dsv41_shared_ring_bytes(ring: *const Dsv41SharedRing) -> u64;
     pub fn dsv41_shared_ring_slot_bytes(ring: *const Dsv41SharedRing) -> u64;
@@ -194,10 +186,7 @@ extern "C" {
     ) -> i32;
 
     // ---- 4. UVA mapped-pinned host memory helpers ----
-    pub fn dsv41_host_get_device_ptr(
-        out_dev_ptr: *mut *mut c_void,
-        host_ptr: *mut c_void,
-    ) -> i32;
+    pub fn dsv41_host_get_device_ptr(out_dev_ptr: *mut *mut c_void, host_ptr: *mut c_void) -> i32;
     pub fn dsv41_malloc_mapped_pinned(
         out_host_ptr: *mut *mut c_void,
         out_dev_ptr: *mut *mut c_void,
@@ -212,9 +201,7 @@ extern "C" {
         n_expert: i32,
     ) -> i32;
     pub fn dsv41_grouped_ws_destroy(ws: *mut Dsv41GroupedWorkspace) -> i32;
-    pub fn dsv41_grouped_ws_cold_reads_dev_ptr(
-        ws: *const Dsv41GroupedWorkspace,
-    ) -> *mut u64;
+    pub fn dsv41_grouped_ws_cold_reads_dev_ptr(ws: *const Dsv41GroupedWorkspace) -> *mut u64;
     pub fn dsv41_grouped_ws_reset_cold_reads(
         ws: *mut Dsv41GroupedWorkspace,
         stream: *mut c_void,

@@ -223,9 +223,7 @@ impl Dsv41KvLayout {
         format: Dsv41KvFormat,
     ) -> Result<Self> {
         if max_slots == 0 || max_slots > MAX_SLOTS_LIMIT {
-            bail!(
-                "KV pool max_slots {max_slots} out of 1..={MAX_SLOTS_LIMIT}"
-            );
+            bail!("KV pool max_slots {max_slots} out of 1..={MAX_SLOTS_LIMIT}");
         }
         if context_len == 0 {
             bail!("KV pool context_len must be > 0");
@@ -264,9 +262,7 @@ impl Dsv41KvLayout {
 
         for (i, &layer) in geom.kv_source_layer_ids.iter().enumerate() {
             if layer >= n_layers {
-                bail!(
-                    "KV source layer {layer} out of range for n_layers {n_layers}"
-                );
+                bail!("KV source layer {layer} out of range for n_layers {n_layers}");
             }
             if geom.kv_source_layer_ids[..i].contains(&layer) {
                 bail!("duplicate KV source layer {layer}");
@@ -323,9 +319,7 @@ impl Dsv41KvLayout {
         let mut index_source_cache_idx = Vec::with_capacity(index_source_layers.len());
         for &layer in &index_source_layers {
             if layer >= n_layers {
-                bail!(
-                    "index source layer {layer} out of range for n_layers {n_layers}"
-                );
+                bail!("index source layer {layer} out of range for n_layers {n_layers}");
             }
             let kv_src = geom.kv_source(layer).ok_or_else(|| {
                 anyhow!("index source layer {layer} has no KV source at or below it")
@@ -355,11 +349,8 @@ impl Dsv41KvLayout {
             9,
             "indexer workspace per slot",
         )?;
-        let workspace_total_bytes = mul_u64(
-            workspace_per_slot_bytes,
-            slots,
-            "indexer workspace total",
-        )?;
+        let workspace_total_bytes =
+            mul_u64(workspace_per_slot_bytes, slots, "indexer workspace total")?;
 
         let total_bytes = add_u64(
             add_u64(
@@ -575,8 +566,8 @@ pub fn build_kv_pointer_tables(
 // ---------------------------------------------------------------------------
 
 fn alloc_zeroed_device(bytes: u64, stream: &CudaStream, what: &str) -> Result<DeviceBuf> {
-    let len = usize::try_from(bytes)
-        .map_err(|_| anyhow!("{what}: byte size {bytes} exceeds usize"))?;
+    let len =
+        usize::try_from(bytes).map_err(|_| anyhow!("{what}: byte size {bytes} exceeds usize"))?;
     let mut buf = DeviceBuf::alloc(len).with_context(|| format!("allocating {what} ({len} B)"))?;
     buf.zero_async(stream)
         .with_context(|| format!("zeroing {what}"))?;
@@ -635,9 +626,13 @@ pub struct Dsv41KvPoolGpu {
 
 impl Dsv41KvLayout {
     // Buffer index, source offset, destination offset, bytes.
-    fn prefix_plan(&self, src: usize, dst: usize, p: usize, geom: &DeepSeek41ModelGeometry)
-        -> Result<Vec<(usize, u64, u64, u64)>>
-    {
+    fn prefix_plan(
+        &self,
+        src: usize,
+        dst: usize,
+        p: usize,
+        geom: &DeepSeek41ModelGeometry,
+    ) -> Result<Vec<(usize, u64, u64, u64)>> {
         if src >= self.max_slots || dst >= self.max_slots || p > self.context_len {
             bail!("prefix slot or length out of bounds");
         }
@@ -645,11 +640,20 @@ impl Dsv41KvLayout {
             bail!("unsupported prefix KV layout");
         }
         let mut plan = Vec::new();
-        if src == dst { return Ok(plan); }
+        if src == dst {
+            return Ok(plan);
+        }
         let mut add = |buf, base: u64, stride: u64, bytes: u64| -> Result<()> {
-            if bytes > stride { bail!("prefix exceeds slot stride"); }
+            if bytes > stride {
+                bail!("prefix exceeds slot stride");
+            }
             if bytes != 0 {
-                plan.push((buf, base + src as u64 * stride, base + dst as u64 * stride, bytes));
+                plan.push((
+                    buf,
+                    base + src as u64 * stride,
+                    base + dst as u64 * stride,
+                    bytes,
+                ));
             }
             Ok(())
         };
@@ -660,10 +664,30 @@ impl Dsv41KvLayout {
         }
         for (i, c) in self.comp_sources.iter().enumerate() {
             let rows = (p / c.ratio) as u64;
-            add(1, self.comp_kv_offsets[i], c.kv_slot_stride, rows * self.comp_row_bytes as u64)?;
-            add(2, self.ik_offsets[i], c.ik_slot_stride, rows * self.idx_row_bytes as u64)?;
-            add(3, self.state_kv_offsets[i], c.state_slot_stride, c.state_slot_stride)?;
-            add(4, self.state_score_offsets[i], c.state_slot_stride, c.state_slot_stride)?;
+            add(
+                1,
+                self.comp_kv_offsets[i],
+                c.kv_slot_stride,
+                rows * self.comp_row_bytes as u64,
+            )?;
+            add(
+                2,
+                self.ik_offsets[i],
+                c.ik_slot_stride,
+                rows * self.idx_row_bytes as u64,
+            )?;
+            add(
+                3,
+                self.state_kv_offsets[i],
+                c.state_slot_stride,
+                c.state_slot_stride,
+            )?;
+            add(
+                4,
+                self.state_score_offsets[i],
+                c.state_slot_stride,
+                c.state_slot_stride,
+            )?;
         }
         Ok(plan)
     }
@@ -672,14 +696,29 @@ impl Dsv41KvLayout {
 impl Dsv41KvPoolGpu {
     /// Caller pins an exact checkpoint and fences both slots through completion.
     pub fn copy_prefix_from_slot(
-        &self, src: usize, dst: usize, prefix_len: usize,
-        geom: &DeepSeek41ModelGeometry, stream: &CudaStream,
+        &self,
+        src: usize,
+        dst: usize,
+        prefix_len: usize,
+        geom: &DeepSeek41ModelGeometry,
+        stream: &CudaStream,
     ) -> Result<()> {
-        let buffers = [&self.swa, &self.comp_kv, &self.index_keys, &self.state_kv, &self.state_score];
+        let buffers = [
+            &self.swa,
+            &self.comp_kv,
+            &self.index_keys,
+            &self.state_kv,
+            &self.state_score,
+        ];
         let plan = self.layout.prefix_plan(src, dst, prefix_len, geom)?;
         for &(i, from, to, n) in &plan {
-            let end = from.max(to).checked_add(n).context("prefix offset overflow")?;
-            if end > buffers[i].bytes() as u64 || buffers[i].device_addr().checked_add(end).is_none() {
+            let end = from
+                .max(to)
+                .checked_add(n)
+                .context("prefix offset overflow")?;
+            if end > buffers[i].bytes() as u64
+                || buffers[i].device_addr().checked_add(end).is_none()
+            {
                 bail!("prefix exceeds device buffer {i}");
             }
         }
@@ -688,25 +727,23 @@ impl Dsv41KvPoolGpu {
             // SAFETY: validated disjoint slots and all allocation bounds above.
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(
-                    (base + to) as *mut _, (base + from) as *const _, n as usize, stream.raw(),
+                    (base + to) as *mut _,
+                    (base + from) as *const _,
+                    n as usize,
+                    stream.raw(),
                 )
-            }).context("copying prefix KV")?;
+            })
+            .context("copying prefix KV")?;
         }
         Ok(())
     }
 
     pub fn new(layout: &Dsv41KvLayout, stream: &CudaStream) -> Result<Self> {
         let swa = alloc_zeroed_device(layout.swa_total_bytes, stream, "KV SWA rings")?;
-        let comp_kv = alloc_zeroed_device(
-            layout.comp_kv_total_bytes,
-            stream,
-            "KV compressed caches",
-        )?;
-        let index_keys = alloc_zeroed_device(
-            layout.index_keys_total_bytes,
-            stream,
-            "KV index-key caches",
-        )?;
+        let comp_kv =
+            alloc_zeroed_device(layout.comp_kv_total_bytes, stream, "KV compressed caches")?;
+        let index_keys =
+            alloc_zeroed_device(layout.index_keys_total_bytes, stream, "KV index-key caches")?;
         let state_kv = alloc_zeroed_device(
             layout.state_kv_total_bytes,
             stream,
@@ -717,11 +754,8 @@ impl Dsv41KvPoolGpu {
             stream,
             "KV compressor state (score)",
         )?;
-        let indexer_workspace = alloc_zeroed_device(
-            layout.workspace_total_bytes,
-            stream,
-            "KV indexer workspace",
-        )?;
+        let indexer_workspace =
+            alloc_zeroed_device(layout.workspace_total_bytes, stream, "KV indexer workspace")?;
 
         let bases = Dsv41KvBaseAddrs {
             swa: swa.device_addr(),
@@ -731,21 +765,10 @@ impl Dsv41KvPoolGpu {
             state_score: state_score.device_addr(),
         };
         let tables = build_kv_pointer_tables(layout, &bases)?;
-        let slot_swa_ptrs = upload_u64_table(
-            &tables.slot_swa_ptrs,
-            stream,
-            "KV slot_swa_ptrs table",
-        )?;
-        let slot_kv_ptrs = upload_u64_table(
-            &tables.slot_kv_ptrs,
-            stream,
-            "KV slot_kv_ptrs table",
-        )?;
-        let slot_ik_ptrs = upload_u64_table(
-            &tables.slot_ik_ptrs,
-            stream,
-            "KV slot_ik_ptrs table",
-        )?;
+        let slot_swa_ptrs =
+            upload_u64_table(&tables.slot_swa_ptrs, stream, "KV slot_swa_ptrs table")?;
+        let slot_kv_ptrs = upload_u64_table(&tables.slot_kv_ptrs, stream, "KV slot_kv_ptrs table")?;
+        let slot_ik_ptrs = upload_u64_table(&tables.slot_ik_ptrs, stream, "KV slot_ik_ptrs table")?;
         let slot_state_kv_ptrs = upload_u64_table(
             &tables.slot_state_kv_ptrs,
             stream,
@@ -829,8 +852,7 @@ impl Dsv41KvPoolGpu {
             return None;
         }
         Some(
-            self.slot_state_kv_ptrs.device_addr()
-                + (source_idx * self.layout.max_slots * 8) as u64,
+            self.slot_state_kv_ptrs.device_addr() + (source_idx * self.layout.max_slots * 8) as u64,
         )
     }
 
@@ -945,10 +967,7 @@ pub struct Dsv41ExpertSplitPlan {
 /// Partition one layer's expert descriptors into hot (tier 0, VRAM) and cold
 /// (tier 1, pinned host RAM) slabs. Handles uniform v5/v7 layers and v8 hybrid
 /// layers with per-expert types and blob sizes.
-pub fn plan_expert_split(
-    descs: &[ExpertBlobDesc],
-    hot: &[bool],
-) -> Result<Dsv41ExpertSplitPlan> {
+pub fn plan_expert_split(descs: &[ExpertBlobDesc], hot: &[bool]) -> Result<Dsv41ExpertSplitPlan> {
     if descs.len() != hot.len() {
         bail!(
             "expert split: descs len {} != hot mask len {}",
@@ -1090,9 +1109,7 @@ pub fn staging_ring_sizing(
     };
     let n_slots = ring_bytes / slot_bytes;
     if n_slots < 1 {
-        bail!(
-            "staging ring {ring_bytes} B cannot hold one expert slot of {slot_bytes} B"
-        );
+        bail!("staging ring {ring_bytes} B cannot hold one expert slot of {slot_bytes} B");
     }
     let num_slots = usize::try_from(n_slots)
         .map_err(|_| anyhow!("staging ring slot count {n_slots} exceeds usize"))?;
@@ -1283,9 +1300,7 @@ impl MappedPinnedBuf {
         let mut dev_raw: *mut std::ffi::c_void = std::ptr::null_mut();
         let rc = unsafe { ffi::dsv41_malloc_mapped_pinned(&mut host_raw, &mut dev_raw, bytes) };
         if rc != 0 || host_raw.is_null() || dev_raw.is_null() {
-            bail!(
-                "dsv41_malloc_mapped_pinned failed (rc={rc}, bytes={bytes})"
-            );
+            bail!("dsv41_malloc_mapped_pinned failed (rc={rc}, bytes={bytes})");
         }
         Ok(Self {
             host_ptr: host_raw as *mut u8,
@@ -1361,10 +1376,7 @@ pub struct Dsv41LayerTensorNames {
 impl Dsv41LayerTensorNames {
     pub fn for_layer(geom: &DeepSeek41ModelGeometry, layer: usize) -> Result<Self> {
         if layer >= geom.n_layers {
-            bail!(
-                "layer {layer} out of range for n_layers {}",
-                geom.n_layers
-            );
+            bail!("layer {layer} out of range for n_layers {}", geom.n_layers);
         }
         let p = format!("blk.{layer}.");
         let owns_cache = geom.owns_cache(layer);
@@ -1455,9 +1467,7 @@ pub fn hybrid_hot_mask_from_meta(
                     anyhow!("meta.hybrid.hot_experts[{l}] contains a non-integer id")
                 })? as usize;
                 if id >= n_expert {
-                    bail!(
-                        "meta.hybrid.hot_experts[{l}] expert id {id} >= n_expert {n_expert}"
-                    );
+                    bail!("meta.hybrid.hot_experts[{l}] expert id {id} >= n_expert {n_expert}");
                 }
                 if masks[l][id] {
                     bail!("meta.hybrid.hot_experts[{l}] repeats expert id {id}");
@@ -1481,9 +1491,7 @@ pub fn hybrid_hot_mask_from_meta(
                     anyhow!("meta.hybrid.hot_experts[{l}] contains a non-integer id")
                 })? as usize;
                 if id >= n_expert {
-                    bail!(
-                        "meta.hybrid.hot_experts[{l}] expert id {id} >= n_expert {n_expert}"
-                    );
+                    bail!("meta.hybrid.hot_experts[{l}] expert id {id} >= n_expert {n_expert}");
                 }
                 masks[l][id] = true;
             }
@@ -1544,10 +1552,7 @@ fn dominant_quant(
 
 /// Detect whether the pack's experts are per-expert hybrid (v8) by comparing
 /// each expert descriptor against expert 0 of its layer.
-pub fn detect_hybrid_pack(
-    pack: &BasaltContainer,
-    geom: &DeepSeek41ModelGeometry,
-) -> Result<bool> {
+pub fn detect_hybrid_pack(pack: &BasaltContainer, geom: &DeepSeek41ModelGeometry) -> Result<bool> {
     for l in 0..geom.n_layers {
         let first = pack
             .expert_descriptor(l, 0)
@@ -1950,10 +1955,7 @@ pub fn q5_k_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 /// ggml `dequantize_row_q5_K` bit-for-bit.
 pub fn dequantize_q5_k_block(block: &[u8], out: &mut [f32; Q5_K_BLOCK_VALUES]) -> Result<()> {
     if block.len() != Q5_K_BLOCK_BYTES {
-        bail!(
-            "Q5_K block length {} != {Q5_K_BLOCK_BYTES}",
-            block.len()
-        );
+        bail!("Q5_K block length {} != {Q5_K_BLOCK_BYTES}", block.len());
     }
     let d = fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     let dmin = fp16_to_f32(u16::from_le_bytes([block[2], block[3]]));
@@ -2207,8 +2209,9 @@ fn upload_dense_q8_0_soa(
         .checked_mul(cols)
         .ok_or_else(|| anyhow!("{what} tensor '{name}' element count overflow ({rows}x{cols})"))?;
     let vals = read_dense_f32(pack, name, elems, what)?;
-    let soa = f32_to_q8_0_soa(&vals, rows, cols)
-        .with_context(|| format!("quantizing {what} tensor '{name}' to Q8_0 SoA ({rows}x{cols})"))?;
+    let soa = f32_to_q8_0_soa(&vals, rows, cols).with_context(|| {
+        format!("quantizing {what} tensor '{name}' to Q8_0 SoA ({rows}x{cols})")
+    })?;
     let len = soa.len();
     let dev = upload_bytes(&soa, stream, &format!("{what} tensor '{name}'"))?;
     Ok((dev, len))
@@ -2403,13 +2406,17 @@ fn upload_layer_dense(
     let engram_head_dim = geom.engram_head_dim;
     let hc_fn_elems = 24 * hc_mult * h;
 
-    let (hc_attn_fn, b) = upload_dense_f32(pack, &names.hc_attn_fn, hc_fn_elems, stream, "hc_attn_fn")?;
+    let (hc_attn_fn, b) =
+        upload_dense_f32(pack, &names.hc_attn_fn, hc_fn_elems, stream, "hc_attn_fn")?;
     take(b);
-    let (hc_attn_scale, b) = upload_dense_f32(pack, &names.hc_attn_scale, 3, stream, "hc_attn_scale")?;
+    let (hc_attn_scale, b) =
+        upload_dense_f32(pack, &names.hc_attn_scale, 3, stream, "hc_attn_scale")?;
     take(b);
-    let (hc_attn_base, b) = upload_dense_f32(pack, &names.hc_attn_base, 24, stream, "hc_attn_base")?;
+    let (hc_attn_base, b) =
+        upload_dense_f32(pack, &names.hc_attn_base, 24, stream, "hc_attn_base")?;
     take(b);
-    let (hc_ffn_fn, b) = upload_dense_f32(pack, &names.hc_ffn_fn, hc_fn_elems, stream, "hc_ffn_fn")?;
+    let (hc_ffn_fn, b) =
+        upload_dense_f32(pack, &names.hc_ffn_fn, hc_fn_elems, stream, "hc_ffn_fn")?;
     take(b);
     let (hc_ffn_scale, b) = upload_dense_f32(pack, &names.hc_ffn_scale, 3, stream, "hc_ffn_scale")?;
     take(b);
@@ -2421,9 +2428,11 @@ fn upload_layer_dense(
     let (ffn_norm, b) = upload_dense_f32(pack, &names.ffn_norm, h, stream, "ffn_norm")?;
     take(b);
 
-    let (attn_q_a, b) = upload_dense_q8_0_soa(pack, &names.attn_q_a, q_lora, h, stream, "attn_q_a")?;
+    let (attn_q_a, b) =
+        upload_dense_q8_0_soa(pack, &names.attn_q_a, q_lora, h, stream, "attn_q_a")?;
     take(b);
-    let (attn_q_a_norm, b) = upload_dense_f32(pack, &names.attn_q_a_norm, q_lora, stream, "attn_q_a_norm")?;
+    let (attn_q_a_norm, b) =
+        upload_dense_f32(pack, &names.attn_q_a_norm, q_lora, stream, "attn_q_a_norm")?;
     take(b);
     let (attn_q_b, b, attn_q_b_gscale, attn_q_b_type) = if nvfp4_dense {
         let (d, b, g) = upload_dense_nvfp4(
@@ -2531,20 +2540,10 @@ fn upload_layer_dense(
                 (Some(kv), Some(norm), gate, 8, gate_ty)
             }
             (None, None) => (None, None, None, 0, 0),
-            _ => bail!(
-                "layer {layer}: geometry declares inconsistent compressor tensor names"
-            ),
+            _ => bail!("layer {layer}: geometry declares inconsistent compressor tensor names"),
         };
 
-    let (
-        indexer_attn_q_b,
-        indexer_attn_k,
-        indexer_k_norm,
-        indexer_proj,
-        iqb_ty,
-        ik_ty,
-        ipj_ty,
-    ) = {
+    let (indexer_attn_q_b, indexer_attn_k, indexer_k_norm, indexer_proj, iqb_ty, ik_ty, ipj_ty) = {
         let (iqb, iqb_ty) = match &names.indexer_attn_q_b {
             Some(n) => {
                 let (d, b) = upload_dense_q8_0_soa(
@@ -2623,12 +2622,24 @@ fn upload_layer_dense(
         };
 
     let (ffn_gate_shexp, b, ffn_gate_shexp_gscale, ffn_gate_shexp_type) = if nvfp4_dense {
-        let (d, b, g) =
-            upload_dense_nvfp4(pack, &names.ffn_gate_shexp, n_ff, h, stream, "ffn_gate_shexp")?;
+        let (d, b, g) = upload_dense_nvfp4(
+            pack,
+            &names.ffn_gate_shexp,
+            n_ff,
+            h,
+            stream,
+            "ffn_gate_shexp",
+        )?;
         (d, b, g, 40)
     } else {
-        let (d, b) =
-            upload_dense_q8_0_soa(pack, &names.ffn_gate_shexp, n_ff, h, stream, "ffn_gate_shexp")?;
+        let (d, b) = upload_dense_q8_0_soa(
+            pack,
+            &names.ffn_gate_shexp,
+            n_ff,
+            h,
+            stream,
+            "ffn_gate_shexp",
+        )?;
         (d, b, 0.0, 8)
     };
     take(b);
@@ -2643,20 +2654,38 @@ fn upload_layer_dense(
     };
     take(b);
     let (ffn_down_shexp, b, ffn_down_shexp_gscale, ffn_down_shexp_type) = if nvfp4_dense {
-        let (d, b, g) =
-            upload_dense_nvfp4(pack, &names.ffn_down_shexp, h, n_ff, stream, "ffn_down_shexp")?;
+        let (d, b, g) = upload_dense_nvfp4(
+            pack,
+            &names.ffn_down_shexp,
+            h,
+            n_ff,
+            stream,
+            "ffn_down_shexp",
+        )?;
         (d, b, g, 40)
     } else {
-        let (d, b) =
-            upload_dense_q8_0_soa(pack, &names.ffn_down_shexp, h, n_ff, stream, "ffn_down_shexp")?;
+        let (d, b) = upload_dense_q8_0_soa(
+            pack,
+            &names.ffn_down_shexp,
+            h,
+            n_ff,
+            stream,
+            "ffn_down_shexp",
+        )?;
         (d, b, 0.0, 8)
     };
     take(b);
 
-    let (ffn_gate_inp, b) =
-        upload_dense_f32(pack, &names.ffn_gate_inp, n_expert * h, stream, "ffn_gate_inp")?;
+    let (ffn_gate_inp, b) = upload_dense_f32(
+        pack,
+        &names.ffn_gate_inp,
+        n_expert * h,
+        stream,
+        "ffn_gate_inp",
+    )?;
     take(b);
-    let (exp_probs_b, b) = upload_dense_f32(pack, &names.exp_probs_b, n_expert, stream, "exp_probs_b")?;
+    let (exp_probs_b, b) =
+        upload_dense_f32(pack, &names.exp_probs_b, n_expert, stream, "exp_probs_b")?;
     take(b);
 
     let lw = Dsv41LayerWeights {
@@ -2908,13 +2937,13 @@ pub fn fit_hot_experts_to_actual_vram_budget(
                     "fit_hot_experts_to_actual_vram_budget: layer {l} expert {i} has zero blob bytes"
                 );
             }
-            total_all_bytes = total_all_bytes
-                .checked_add(b)
-                .ok_or_else(|| anyhow!("fit_hot_experts_to_actual_vram_budget: byte sum overflow"))?;
+            total_all_bytes = total_all_bytes.checked_add(b).ok_or_else(|| {
+                anyhow!("fit_hot_experts_to_actual_vram_budget: byte sum overflow")
+            })?;
         }
-        total_experts = total_experts
-            .checked_add(blobs.len())
-            .ok_or_else(|| anyhow!("fit_hot_experts_to_actual_vram_budget: expert count overflow"))?;
+        total_experts = total_experts.checked_add(blobs.len()).ok_or_else(|| {
+            anyhow!("fit_hot_experts_to_actual_vram_budget: expert count overflow")
+        })?;
     }
 
     let n_layers = layer_ranked_blobs.len();
@@ -3042,11 +3071,8 @@ fn build_tier_manager(
     if !summary.hybrid {
         let ranked_blobs = ranked_layer_expert_blobs(pack, geom, cfg.profile.as_ref())?;
         let cap = resolve_max_hot_per_layer(cfg, geom.n_expert);
-        let fit = fit_hot_experts_to_actual_vram_budget(
-            &ranked_blobs,
-            avail_expert_vram_bytes,
-            cap,
-        )?;
+        let fit =
+            fit_hot_experts_to_actual_vram_budget(&ranked_blobs, avail_expert_vram_bytes, cap)?;
         if !fit.feasible {
             bail!(
                 "DeepSeek-V4.1 VRAM budget: no room for hot experts after fixed {:.2} GiB, \
@@ -3106,13 +3132,8 @@ fn build_tier_manager(
             feasible: true,
             notes,
         };
-        TierManager::new(
-            plan,
-            cfg.profile.as_ref(),
-            zipf,
-            cfg.ring_bytes_per_layer,
-        )
-        .map_err(|e| anyhow!("building tier manager failed: {e}"))
+        TierManager::new(plan, cfg.profile.as_ref(), zipf, cfg.ring_bytes_per_layer)
+            .map_err(|e| anyhow!("building tier manager failed: {e}"))
     } else {
         let masks = summary
             .hybrid_hot_masks
@@ -3155,8 +3176,8 @@ fn build_tier_manager(
         let hot_total: usize = hot_counts.iter().sum();
         let cold_total = geom.n_layers * geom.n_expert - hot_total;
         let cold_ram_bytes = cold_bytes.min(ram_usable);
-        let vram_free_after = effective_total_vram_bytes
-            .saturating_sub(fixed_with_reserve.saturating_add(hot_bytes));
+        let vram_free_after =
+            effective_total_vram_bytes.saturating_sub(fixed_with_reserve.saturating_add(hot_bytes));
         let plan = ExpertPlacementPlan {
             hot_quant: summary.hot_quant,
             cold_quant: summary.cold_quant,
@@ -3192,13 +3213,8 @@ fn build_tier_manager(
                 }
             }
         }
-        TierManager::new(
-            plan,
-            Some(&profile),
-            zipf,
-            cfg.ring_bytes_per_layer,
-        )
-        .map_err(|e| anyhow!("building hybrid tier manager failed: {e}"))
+        TierManager::new(plan, Some(&profile), zipf, cfg.ring_bytes_per_layer)
+            .map_err(|e| anyhow!("building hybrid tier manager failed: {e}"))
     }
 }
 
@@ -3339,13 +3355,8 @@ impl Dsv41Weights {
             .n_vocab
             .checked_mul(geom.n_embd)
             .ok_or_else(|| anyhow!("token_embd element count overflow"))?;
-        let (token_embd, b) = upload_dense_bf16(
-            &pack,
-            "token_embd.weight",
-            emb_elems,
-            stream,
-            "token_embd",
-        )?;
+        let (token_embd, b) =
+            upload_dense_bf16(&pack, "token_embd.weight", emb_elems, stream, "token_embd")?;
         dense_vram_bytes += b;
 
         // ---- Per-layer dense upload (experts attached once VRAM is measured) ----
@@ -3360,12 +3371,8 @@ impl Dsv41Weights {
         }
 
         // ---- Multi-session KV pool ----
-        let kv_layout = Dsv41KvLayout::compute(
-            &geom,
-            cfg.max_slots,
-            cfg.context_len,
-            cfg.kv_format,
-        )?;
+        let kv_layout =
+            Dsv41KvLayout::compute(&geom, cfg.max_slots, cfg.context_len, cfg.kv_format)?;
         let kv_pool = Dsv41KvPoolGpu::new(&kv_layout, stream)?;
         let kv_bytes = kv_layout.total_bytes;
         let kv_ptr_table_bytes = (kv_layout.swa_ptr_table_len
@@ -3392,11 +3399,8 @@ impl Dsv41Weights {
             cfg.ring_bytes_per_layer.max(96 * 1024 * 1024)
         };
         let rings_budget_bytes = shared_ring_bytes;
-        let nominal_total = TierBudget::rtx_pro_6000_multi_session(
-            cfg.max_slots,
-            cfg.context_len,
-        )
-        .vram_bytes;
+        let nominal_total =
+            TierBudget::rtx_pro_6000_multi_session(cfg.max_slots, cfg.context_len).vram_bytes;
         let live_vram = probe_live_vram();
         let (effective_total_vram_bytes, avail_expert_vram_bytes) = match live_vram {
             Some((free_now, _total_now)) => {
@@ -3462,9 +3466,7 @@ impl Dsv41Weights {
         let mut actual_descs_dev_bytes = 0usize;
         for l in layer_order {
             let lw = &mut layers[l];
-            let hot_mask: Vec<bool> = (0..geom.n_expert)
-                .map(|e| tier.hot.is_hot(l, e))
-                .collect();
+            let hot_mask: Vec<bool> = (0..geom.n_expert).map(|e| tier.hot.is_hot(l, e)).collect();
             let (vram_b, ram_b) = attach_layer_experts(
                 &pack,
                 &geom,
@@ -3626,7 +3628,9 @@ fn open_engram_prefetcher(
     let mut ecfg = EngramPrefetcherConfig::new(pack.path().to_path_buf(), offsets);
     ecfg.sector_bytes = cfg.engram_sector_bytes;
     ecfg.l14_cache_mib = std::env::var("BARBATOS_DSV41_ENGRAM_L14_MIB")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
     ecfg.prefer_direct = cfg.engram_prefer_direct;
     ecfg.workers_per_layer = cfg.engram_workers_per_layer;
     ecfg.bounce_slots = cfg.engram_bounce_slots;
@@ -3645,8 +3649,13 @@ mod tests {
     fn prefix_copy_byte_bounds() {
         let g = flash_1214_geometry();
         let l = Dsv41KvLayout::compute(&g, 4, 8192, Dsv41KvFormat::Fp8).unwrap();
-        let limits = [l.swa_total_bytes, l.comp_kv_total_bytes, l.index_keys_total_bytes,
-                      l.state_kv_total_bytes, l.state_score_total_bytes];
+        let limits = [
+            l.swa_total_bytes,
+            l.comp_kv_total_bytes,
+            l.index_keys_total_bytes,
+            l.state_kv_total_bytes,
+            l.state_score_total_bytes,
+        ];
         for p in [0, 1, 2, 127, 128, 129, 135, 136, 137, 8191, 8192] {
             let mut totals = [0u64; 5];
             for (i, a, b, n) in l.prefix_plan(3, 0, p, &g).unwrap() {
@@ -3654,8 +3663,15 @@ mod tests {
                 totals[i] += n;
             }
             let rows = (3 * (p / 2) + p) as u64;
-            let state = l.comp_sources.iter().map(|c| c.state_slot_stride).sum::<u64>();
-            assert_eq!(totals, [40 * 136 * 528, rows * 288, rows * 80, state, state]);
+            let state = l
+                .comp_sources
+                .iter()
+                .map(|c| c.state_slot_stride)
+                .sum::<u64>();
+            assert_eq!(
+                totals,
+                [40 * 136 * 528, rows * 288, rows * 80, state, state]
+            );
         }
         assert!(l.prefix_plan(0, 0, 1, &g).unwrap().is_empty());
         assert!(l.prefix_plan(4, 0, 1, &g).is_err());
@@ -3807,8 +3823,14 @@ mod tests {
         let ctx = 131_072u64;
         assert_eq!(l128.swa_layer_bytes, 136 * 528);
         assert_eq!(l128.swa_total_bytes, 40 * slots * 136 * 528);
-        assert_eq!(l128.comp_kv_total_bytes, slots * (3 * (ctx / 2 + 1) * 288 + (ctx + 1) * 288));
-        assert_eq!(l128.index_keys_total_bytes, slots * (3 * (ctx / 2 + 1) * 80 + (ctx + 1) * 80));
+        assert_eq!(
+            l128.comp_kv_total_bytes,
+            slots * (3 * (ctx / 2 + 1) * 288 + (ctx + 1) * 288)
+        );
+        assert_eq!(
+            l128.index_keys_total_bytes,
+            slots * (3 * (ctx / 2 + 1) * 80 + (ctx + 1) * 80)
+        );
         assert_eq!(l128.state_kv_total_bytes, slots * 14_336);
         assert_eq!(l128.state_score_total_bytes, slots * 14_336);
         assert_eq!(l128.state_total_bytes, slots * 28_672);
@@ -3829,7 +3851,10 @@ mod tests {
         assert_eq!(layout.comp_sources[3].rows, 131_073);
         // The eight indexer passes alias the four physical key caches; the
         // post-20 passes score layer 20's cache.
-        assert_eq!(layout.index_source_layers, vec![2, 8, 14, 20, 24, 28, 32, 36]);
+        assert_eq!(
+            layout.index_source_layers,
+            vec![2, 8, 14, 20, 24, 28, 32, 36]
+        );
         assert_eq!(layout.index_source_cache_idx, vec![0, 1, 2, 3, 3, 3, 3, 3]);
         assert_eq!(layout.source_index_for_layer(20), Some(3));
         assert_eq!(layout.source_index_for_layer(24), None);
@@ -3877,10 +3902,7 @@ mod tests {
             assert_eq!(t.slot_ik_ptrs[s * 4], ik0);
             assert_eq!(t.slot_ik_ptrs[s * 4 + 2], ik0 + 2 * src.ik_slot_stride);
             assert_eq!(t.slot_state_kv_ptrs[s * 4], sk0);
-            assert_eq!(
-                t.slot_state_kv_ptrs[s * 4 + 1],
-                sk0 + src.state_slot_stride
-            );
+            assert_eq!(t.slot_state_kv_ptrs[s * 4 + 1], sk0 + src.state_slot_stride);
             assert_eq!(t.slot_state_score_ptrs[s * 4], ss0);
             assert_eq!(
                 t.slot_state_score_ptrs[s * 4 + 1],
@@ -3897,9 +3919,13 @@ mod tests {
         assert_eq!(l.comp_row_bytes, 1024);
         assert_eq!(l.idx_row_bytes, 256);
         assert_eq!(l.swa_layer_bytes, 136 * 1024);
-        assert_eq!(l.per_slot_bytes, fp8_kv_bytes_per_session(8_192) + (1024 - 528) * 136 * 40
-            + (1024 - 288) * (3 * (8192 / 2 + 1) + 8193)
-            + (256 - 80) * (3 * (8192 / 2 + 1) + 8193));
+        assert_eq!(
+            l.per_slot_bytes,
+            fp8_kv_bytes_per_session(8_192)
+                + (1024 - 528) * 136 * 40
+                + (1024 - 288) * (3 * (8192 / 2 + 1) + 8193)
+                + (256 - 80) * (3 * (8192 / 2 + 1) + 8193)
+        );
         assert!(Dsv41KvLayout::compute(&geom, 0, 8_192, Dsv41KvFormat::Fp8).is_err());
         assert!(Dsv41KvLayout::compute(&geom, 33, 8_192, Dsv41KvFormat::Fp8).is_ok());
         assert!(Dsv41KvLayout::compute(&geom, 64, 8_192, Dsv41KvFormat::Fp8).is_ok());
@@ -3926,15 +3952,11 @@ mod tests {
             }
             for e in hot_n..384 {
                 assert_eq!(plan.hot_offset[e], None);
-                assert_eq!(
-                    plan.cold_offset[e],
-                    Some((e - hot_n) as u64 * blob)
-                );
+                assert_eq!(plan.cold_offset[e], Some((e - hot_n) as u64 * blob));
             }
             let vram_base = 0x7f00_0000_0000u64;
             let ram_base = 0x7f80_0000_0000u64;
-            let out =
-                materialize_expert_descriptors(&plan, &descs, vram_base, ram_base).unwrap();
+            let out = materialize_expert_descriptors(&plan, &descs, vram_base, ram_base).unwrap();
             assert_eq!(out.len(), 384);
             for (e, d) in out.iter().enumerate() {
                 let (base, off, tier) = if e < hot_n {
@@ -3973,7 +3995,10 @@ mod tests {
         let hot_blob = role_bytes(16) * 2 + role_bytes(17);
         let cold_blob = role_bytes(19) * 3;
         assert_eq!(plan.vram_bytes, 250 * hot_blob);
-        assert_eq!(plan.ram_bytes, 133 * cold_blob + (role_bytes(19) * 2 + role_bytes(29)));
+        assert_eq!(
+            plan.ram_bytes,
+            133 * cold_blob + (role_bytes(19) * 2 + role_bytes(29))
+        );
         assert_eq!(plan.hot_offset[249], Some(249 * hot_blob));
         assert_eq!(plan.cold_offset[250], Some(0));
 
@@ -3992,10 +4017,7 @@ mod tests {
         assert_eq!(last.type_gate, 19);
         assert_eq!(last.type_up, 29);
         assert_eq!(last.type_down, 19);
-        assert_eq!(
-            last.ptr_gate,
-            0x9000 + plan.cold_offset[383].unwrap()
-        );
+        assert_eq!(last.ptr_gate, 0x9000 + plan.cold_offset[383].unwrap());
         assert_eq!(last.ptr_up, last.ptr_gate + role_bytes(19));
         assert_eq!(last.ptr_down, last.ptr_up + role_bytes(29));
     }
@@ -4193,7 +4215,9 @@ mod tests {
         let obj_meta = serde_json::json!({
             "hybrid": {"enabled": true, "hot_experts": {"0": [4, 5]}}
         });
-        let m = hybrid_hot_mask_from_meta(&obj_meta, 2, 384).unwrap().unwrap();
+        let m = hybrid_hot_mask_from_meta(&obj_meta, 2, 384)
+            .unwrap()
+            .unwrap();
         assert!(m[0][4] && m[0][5] && !m[0][0]);
         assert!(!m[1].iter().any(|&h| h));
 
@@ -4530,12 +4554,48 @@ mod tests {
             for e in 0..N_EXPERTS {
                 let ty = match l {
                     0..=16 => 19,
-                    17..=18 => if e % 4 == 0 { 22 } else { 19 },
-                    19..=25 => if e % 2 == 0 { 16 } else { 19 },
-                    26..=27 => if e % 2 == 0 { 29 } else { 19 },
-                    28..=34 => if e % 2 == 0 { 16 } else { 29 },
-                    35..=37 => if e % 2 == 0 { 29 } else { 19 },
-                    _ => if e % 3 == 0 { 22 } else { 16 },
+                    17..=18 => {
+                        if e % 4 == 0 {
+                            22
+                        } else {
+                            19
+                        }
+                    }
+                    19..=25 => {
+                        if e % 2 == 0 {
+                            16
+                        } else {
+                            19
+                        }
+                    }
+                    26..=27 => {
+                        if e % 2 == 0 {
+                            29
+                        } else {
+                            19
+                        }
+                    }
+                    28..=34 => {
+                        if e % 2 == 0 {
+                            16
+                        } else {
+                            29
+                        }
+                    }
+                    35..=37 => {
+                        if e % 2 == 0 {
+                            29
+                        } else {
+                            19
+                        }
+                    }
+                    _ => {
+                        if e % 3 == 0 {
+                            22
+                        } else {
+                            16
+                        }
+                    }
                 };
                 blobs.push(blob_for(ty));
             }
@@ -4559,7 +4619,10 @@ mod tests {
         assert_eq!(fit.hot_bytes, recomputed);
         let min = *fit.hot_experts_per_layer.iter().min().unwrap();
         let max = *fit.hot_experts_per_layer.iter().max().unwrap();
-        assert!(min < max, "mixed blob sizes must change per-layer hot counts");
+        assert!(
+            min < max,
+            "mixed blob sizes must change per-layer hot counts"
+        );
         let allocated = dense + kv + rings + scratch + fit.hot_bytes;
         assert!(allocated <= total - reserve);
         // Cold tier must fit the 62 GiB host with its 12 GiB reserve.
@@ -4570,8 +4633,7 @@ mod tests {
     #[test]
     fn hot_fit_respects_cap_budget_and_rejects_bad_inputs() {
         let layers = vec![vec![10_000_000u64; 4], vec![1_000_000u64; 4]];
-        let fit =
-            fit_hot_experts_to_actual_vram_budget(&layers, 12_000_000, Some(2)).unwrap();
+        let fit = fit_hot_experts_to_actual_vram_budget(&layers, 12_000_000, Some(2)).unwrap();
         assert_eq!(fit.hot_experts_per_layer, vec![1, 2]);
         assert_eq!(fit.hot_experts_total, 3);
         assert_eq!(fit.hot_bytes, 12_000_000);
@@ -4580,8 +4642,7 @@ mod tests {
         assert_eq!(fit.cold_bytes, 44_000_000 - 12_000_000);
 
         // Per-layer cap applies even when budget is unlimited.
-        let capped =
-            fit_hot_experts_to_actual_vram_budget(&layers, u64::MAX, Some(1)).unwrap();
+        let capped = fit_hot_experts_to_actual_vram_budget(&layers, u64::MAX, Some(1)).unwrap();
         assert_eq!(capped.hot_experts_per_layer, vec![1, 1]);
         assert_eq!(capped.hot_experts_total, 2);
 

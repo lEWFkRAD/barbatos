@@ -674,11 +674,7 @@ impl SlotPool {
             }
             cands.push((score, s.waiting_since, s.id, s.priority, promoted));
         }
-        cands.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let selected: Vec<_> = cands.into_iter().take(limit).collect();
         let mut slots = Vec::with_capacity(selected.len());
         let mut interactive = 0usize;
@@ -790,10 +786,8 @@ mod tests {
     fn wide_concurrency_fits_kv_budget() {
         const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
         // 64 concurrent sessions at 64K compressed FP8 KV ~= 3.96 GiB.
-        let p64_64k = SlotPool::new(
-            SlotPoolConfig::for_context(65_536).with_max_slots(64),
-        )
-        .unwrap();
+        let p64_64k =
+            SlotPool::new(SlotPoolConfig::for_context(65_536).with_max_slots(64)).unwrap();
         assert_eq!(p64_64k.max_slots(), 64);
         let gib_64_64k = p64_64k.kv_bytes_total() as f64 / GIB;
         assert!(
@@ -802,10 +796,8 @@ mod tests {
         );
 
         // 32 concurrent sessions at 128K compressed FP8 KV ~= 3.96 GiB.
-        let p32_128k = SlotPool::new(
-            SlotPoolConfig::for_context(131_072).with_max_slots(32),
-        )
-        .unwrap();
+        let p32_128k =
+            SlotPool::new(SlotPoolConfig::for_context(131_072).with_max_slots(32)).unwrap();
         assert_eq!(p32_128k.max_slots(), 32);
         let gib_32_128k = p32_128k.kv_bytes_total() as f64 / GIB;
         assert!(
@@ -814,17 +806,12 @@ mod tests {
         );
 
         // 64 sessions at 128K is also allowed (~7.92 GiB) within the 95 GiB card.
-        let p64_128k = SlotPool::new(
-            SlotPoolConfig::for_context(131_072).with_max_slots(64),
-        )
-        .unwrap();
+        let p64_128k =
+            SlotPool::new(SlotPoolConfig::for_context(131_072).with_max_slots(64)).unwrap();
         let gib_64_128k = p64_128k.kv_bytes_total() as f64 / GIB;
         assert!(gib_64_128k > 7.8 && gib_64_128k < 8.0);
         assert_eq!(MAX_SLOTS_LIMIT, 64);
-        assert!(SlotPool::new(
-            SlotPoolConfig::for_context(131_072).with_max_slots(65)
-        )
-        .is_err());
+        assert!(SlotPool::new(SlotPoolConfig::for_context(131_072).with_max_slots(65)).is_err());
     }
 
     #[test]

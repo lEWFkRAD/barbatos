@@ -18,36 +18,36 @@ use crate::traits::{
 /// MXFP8 row type used by the packer (32 values -> 33 bytes).
 pub fn ggml_block_geometry(type_id: i32) -> Option<(u64, u64)> {
     Some(match type_id {
-        0 => (1, 4),     // F32
-        1 => (1, 2),     // F16
-        2 => (32, 18),   // Q4_0
-        3 => (32, 20),   // Q4_1
-        6 => (32, 22),   // Q5_0
-        7 => (32, 24),   // Q5_1
-        8 => (32, 34),   // Q8_0
-        9 => (32, 36),   // Q8_1
-        10 => (256, 84), // Q2_K
-        11 => (256, 110),// Q3_K
-        12 => (256, 144),// Q4_K
-        13 => (256, 176),// Q5_K
-        14 => (256, 210),// Q6_K
-        15 => (256, 292),// Q8_K
-        16 => (256, 66), // IQ2_XXS
-        17 => (256, 74), // IQ2_XS
-        18 => (256, 98), // IQ3_XXS
-        19 => (256, 50), // IQ1_S
-        20 => (32, 18),  // IQ4_NL
-        21 => (256, 110),// IQ3_S
-        22 => (256, 82), // IQ2_S
-        23 => (256, 136),// IQ4_XS
-        29 => (256, 56), // IQ1_M
-        30 => (1, 2),    // BF16
-        39 => (32, 17),  // MXFP4
-        40 => (64, 36),  // NVFP4
-        42 => (64, 18),  // Q2_0
-        43 => (32, 33),  // MXFP8 (packer Engram row type)
-        44 => (1, 1),    // F8_E4M3
-        46 => (128, 132),// MXFP8 (GGUF native)
+        0 => (1, 4),      // F32
+        1 => (1, 2),      // F16
+        2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
+        8 => (32, 34),    // Q8_0
+        9 => (32, 36),    // Q8_1
+        10 => (256, 84),  // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66),  // IQ2_XXS
+        17 => (256, 74),  // IQ2_XS
+        18 => (256, 98),  // IQ3_XXS
+        19 => (256, 50),  // IQ1_S
+        20 => (32, 18),   // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82),  // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        29 => (256, 56),  // IQ1_M
+        30 => (1, 2),     // BF16
+        39 => (32, 17),   // MXFP4
+        40 => (64, 36),   // NVFP4
+        42 => (64, 18),   // Q2_0
+        43 => (32, 33),   // MXFP8 (packer Engram row type)
+        44 => (1, 1),     // F8_E4M3
+        46 => (128, 132), // MXFP8 (GGUF native)
         _ => return None,
     })
 }
@@ -99,7 +99,8 @@ pub fn engram_row_bytes(type_id: i32, row_values: u32) -> Option<u32> {
 }
 
 fn as_u64(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_i64().filter(|x| *x >= 0).map(|x| x as u64))
+    v.as_u64()
+        .or_else(|| v.as_i64().filter(|x| *x >= 0).map(|x| x as u64))
 }
 
 fn as_usize(v: &Value) -> Option<usize> {
@@ -170,32 +171,24 @@ fn meta_or_kv_value<'a>(
     geometry_value(meta, kv, key)
 }
 
-fn required_usize(
-    meta: &Value,
-    kv: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<usize> {
+fn required_usize(meta: &Value, kv: &serde_json::Map<String, Value>, key: &str) -> Result<usize> {
     geometry_value(meta, kv, key)
         .and_then(as_usize)
         .ok_or_else(|| anyhow!("missing or invalid DeepSeek-V4.1 geometry key '{key}'"))
 }
 
-fn parse_token_map(
-    meta: &Value,
-    kv: &serde_json::Map<String, Value>,
-) -> Result<Vec<i32>> {
+fn parse_token_map(meta: &Value, kv: &serde_json::Map<String, Value>) -> Result<Vec<i32>> {
     // Sidecar section `engram/token_map` (little-endian i32) is preferred when present.
     // The packer currently stores it in `gguf_kv` as `deepseek41.engram.token_map`
     // and records the pointer in `meta.engram.token_map`.
-    let mut source = meta
-        .get("engram")
-        .and_then(|e| e.get("token_map"))
-        .cloned();
+    let mut source = meta.get("engram").and_then(|e| e.get("token_map")).cloned();
     if let Some(Value::String(s)) = &source {
         if let Some(rest) = s.strip_prefix("gguf_kv:") {
             source = kv.get(rest).cloned();
         } else if let Some(rest) = s.strip_prefix("meta.") {
-            source = meta.pointer(&format!("/{}", rest.replace('.', "/"))).cloned();
+            source = meta
+                .pointer(&format!("/{}", rest.replace('.', "/")))
+                .cloned();
         }
     }
     if source.is_none() {
@@ -277,8 +270,9 @@ pub fn parse_engram(
             }
         }
     }
-    let computed_row_bytes = engram_row_bytes(type_id, row_values)
-        .ok_or_else(|| anyhow!("Engram type_id {type_id} does not divide row_values {row_values}"))?;
+    let computed_row_bytes = engram_row_bytes(type_id, row_values).ok_or_else(|| {
+        anyhow!("Engram type_id {type_id} does not divide row_values {row_values}")
+    })?;
     let row_bytes = em
         .get("row_bytes")
         .and_then(as_u64)
@@ -305,9 +299,7 @@ pub fn parse_engram(
     }
     if let Some(meta_bytes) = em.get("bytes").and_then(as_u64) {
         if meta_bytes != bytes_needed {
-            bail!(
-                "meta.engram.bytes {meta_bytes} != rows*row_bytes {bytes_needed}"
-            );
+            bail!("meta.engram.bytes {meta_bytes} != rows*row_bytes {bytes_needed}");
         }
     }
 
@@ -353,8 +345,7 @@ pub fn parse_engram(
 
     let rows_per_layer: Vec<u64> = if let Some(v) = em.get("num_embeddings").and_then(as_u64_vec) {
         v
-    } else if let Some(v) = geometry_value(meta, kv, "engram.num_embeddings").and_then(as_u64_vec)
-    {
+    } else if let Some(v) = geometry_value(meta, kv, "engram.num_embeddings").and_then(as_u64_vec) {
         v
     } else if layer_ids.len() == 1 {
         vec![rows]
@@ -398,7 +389,8 @@ pub fn parse_engram(
             }
             // Real packs store offsets globally cumulative across the table; the
             // prototype's single-layer tests use local offsets. Accept both forms.
-            let global_ok = off >= base && off.checked_add(pr).is_some_and(|end| end <= base + rows_e);
+            let global_ok =
+                off >= base && off.checked_add(pr).is_some_and(|end| end <= base + rows_e);
             let local_ok = off.checked_add(pr).is_some_and(|end| end <= rows_e);
             if !global_ok && !local_ok {
                 bail!(
@@ -501,9 +493,7 @@ pub fn parse_geometry(
                 .ok_or_else(|| anyhow!("attention.compress_ratios is not a byte array"))?;
             if raw.len() == n_layers {
                 raw
-            } else if raw.len() == n_layers + 3
-                && raw[n_layers..].iter().all(|&x| x == 0)
-            {
+            } else if raw.len() == n_layers + 3 && raw[n_layers..].iter().all(|&x| x == 0) {
                 // Live 1214 GGUF metadata appends three trailing zeros for the
                 // DSpark target layers; they are not extra layer entries.
                 raw[..n_layers].to_vec()
@@ -522,15 +512,14 @@ pub fn parse_geometry(
         }
     }
 
-    let kv_source_layer_ids = match geometry_value(meta, kv, "attention.kv_source_layers")
-        .and_then(as_usize_vec)
-    {
-        Some(v) => v,
-        None => [2usize, 8, 14, 20]
-            .into_iter()
-            .filter(|&l| l < n_layers)
-            .collect(),
-    };
+    let kv_source_layer_ids =
+        match geometry_value(meta, kv, "attention.kv_source_layers").and_then(as_usize_vec) {
+            Some(v) => v,
+            None => [2usize, 8, 14, 20]
+                .into_iter()
+                .filter(|&l| l < n_layers)
+                .collect(),
+        };
     let index_source_layer_ids =
         match geometry_value(meta, kv, "attention.indexer.source_layers").and_then(as_usize_vec) {
             Some(v) => v,
@@ -548,27 +537,17 @@ pub fn parse_geometry(
     let index_topk = geometry_value(meta, kv, "attention.indexer.top_k")
         .and_then(as_usize)
         .unwrap_or(512);
-    let candidate_source_layer_id = geometry_value(
-        meta,
-        kv,
-        "attention.indexer.candidate_source_layer",
-    )
-    .and_then(as_usize)
-    .unwrap_or(20);
-    let candidate_topk_blocks = geometry_value(
-        meta,
-        kv,
-        "attention.indexer.candidate_top_k_blocks",
-    )
-    .and_then(as_usize)
-    .unwrap_or(2048);
-    let candidate_block_size = geometry_value(
-        meta,
-        kv,
-        "attention.indexer.candidate_block_size",
-    )
-    .and_then(as_usize)
-    .unwrap_or(8);
+    let candidate_source_layer_id =
+        geometry_value(meta, kv, "attention.indexer.candidate_source_layer")
+            .and_then(as_usize)
+            .unwrap_or(20);
+    let candidate_topk_blocks =
+        geometry_value(meta, kv, "attention.indexer.candidate_top_k_blocks")
+            .and_then(as_usize)
+            .unwrap_or(2048);
+    let candidate_block_size = geometry_value(meta, kv, "attention.indexer.candidate_block_size")
+        .and_then(as_usize)
+        .unwrap_or(8);
 
     let hc_mult = geometry_value(meta, kv, "hyper_connection.count")
         .and_then(as_usize)
@@ -712,9 +691,7 @@ pub fn parse_experts_layout(
         });
     if let Some(ne) = meta_layout.and_then(|v| v.get("n_expert")).and_then(as_u64) {
         if ne as usize != n_expert {
-            bail!(
-                "meta.experts_layout.n_expert {ne} != geometry.n_expert {n_expert}"
-            );
+            bail!("meta.experts_layout.n_expert {ne} != geometry.n_expert {n_expert}");
         }
     }
 
@@ -854,8 +831,7 @@ pub fn parse_experts_layout(
 
     if version == 8 {
         let mut layer_specs: Vec<Option<ExpertLayerSpec>> = vec![None; n_layers];
-        let mut blobs: Vec<Vec<Option<ExpertBlobDesc>>> =
-            vec![vec![None; n_expert]; n_layers];
+        let mut blobs: Vec<Vec<Option<ExpertBlobDesc>>> = vec![vec![None; n_expert]; n_layers];
         for (layer, expert, gate_type, up_type, down_type, offset, blob_bytes) in records_v8 {
             if layer >= n_layers {
                 bail!("experts.layout v8 layer {layer} out of range");
@@ -884,10 +860,9 @@ pub fn parse_experts_layout(
                     exp_sec.bytes
                 );
             }
-            let file_offset = exp_sec
-                .offset
-                .checked_add(offset)
-                .ok_or_else(|| anyhow!("experts.layout v8 ({layer},{expert}) file_offset overflow"))?;
+            let file_offset = exp_sec.offset.checked_add(offset).ok_or_else(|| {
+                anyhow!("experts.layout v8 ({layer},{expert}) file_offset overflow")
+            })?;
             if blobs[layer][expert].is_some() {
                 bail!("duplicate expert ({layer},{expert}) in experts.layout v8");
             }
@@ -1043,10 +1018,7 @@ pub fn parse_dspark(
     let sec = sections
         .get(section_name)
         .ok_or_else(|| anyhow!("meta.dspark references missing section '{section_name}'"))?;
-    let bytes = dm
-        .get("bytes")
-        .and_then(as_u64)
-        .unwrap_or(sec.bytes);
+    let bytes = dm.get("bytes").and_then(as_u64).unwrap_or(sec.bytes);
     if bytes != sec.bytes {
         bail!(
             "meta.dspark.bytes {bytes} != '{section_name}' section size {}",
@@ -1117,9 +1089,7 @@ pub fn parse_dspark(
             let offset: u64 = parts[4].parse()?;
             let blob: u64 = parts[5].parse()?;
             if blob != blob_bytes {
-                bail!(
-                    "dspark experts layout stage {stage} blob_bytes {blob} != meta {blob_bytes}"
-                );
+                bail!("dspark experts layout stage {stage} blob_bytes {blob} != meta {blob_bytes}");
             }
             let stage_bytes = (n_expert as u64)
                 .checked_mul(blob)
@@ -1175,15 +1145,9 @@ pub fn parse_dspark(
                 .get("original_expert_bytes")
                 .and_then(as_u64)
                 .unwrap_or(0),
-            nvfp4_expert_bytes: nv
-                .get("nvfp4_expert_bytes")
-                .and_then(as_u64)
-                .unwrap_or(0),
+            nvfp4_expert_bytes: nv.get("nvfp4_expert_bytes").and_then(as_u64).unwrap_or(0),
             saved_bytes: nv.get("saved_bytes").and_then(as_u64).unwrap_or(0),
-            dspark_gguf_bytes: nv
-                .get("dspark_gguf_bytes")
-                .and_then(as_u64)
-                .unwrap_or(0),
+            dspark_gguf_bytes: nv.get("dspark_gguf_bytes").and_then(as_u64).unwrap_or(0),
             kept_tensors: nv
                 .get("kept_tensors")
                 .and_then(|v| v.as_array())
@@ -1296,7 +1260,8 @@ impl EngramHashParams {
                     return Err(format!("zero prime at column {i}"));
                 }
                 let off = self.offsets[i];
-                let global_ok = off >= base && off.checked_add(pr).is_some_and(|x| x <= base + rows);
+                let global_ok =
+                    off >= base && off.checked_add(pr).is_some_and(|x| x <= base + rows);
                 let local_ok = off.checked_add(pr).is_some_and(|x| x <= rows);
                 if !global_ok && !local_ok {
                     return Err(format!(
@@ -1547,7 +1512,9 @@ impl SlotEngramSnapshot {
         let tail_len = self.prefix_tail.len();
         let end = self.prefix_len as usize;
         if prompt[end - tail_len..end] != self.prefix_tail[..] {
-            return Err("prompt prefix tail differs from snapshot: refusing stale Engram history".into());
+            return Err(
+                "prompt prefix tail differs from snapshot: refusing stale Engram history".into(),
+            );
         }
         let mut st = EngramTokenState::new(self.state.n_gram)?;
         st.set_from_prefix(prompt, self.prefix_len)?;
@@ -1868,7 +1835,14 @@ mod tests {
         text.push_str(&lines);
         LayoutBuild {
             version: 7,
-            columns: vec!["layer", "gu_type", "d_type", "offset", "blob_bytes", "up_type"],
+            columns: vec![
+                "layer",
+                "gu_type",
+                "d_type",
+                "offset",
+                "blob_bytes",
+                "up_type",
+            ],
             text,
             experts,
             specs,
@@ -1920,7 +1894,12 @@ mod tests {
         }
     }
 
-    fn write_pack(path: &Path, layout: &LayoutBuild, dspark: Option<Value>, dspark_sections: &[(&str, Vec<u8>)]) {
+    fn write_pack(
+        path: &Path,
+        layout: &LayoutBuild,
+        dspark: Option<Value>,
+        dspark_sections: &[(&str, Vec<u8>)],
+    ) {
         let mut meta = base_meta(
             layout.version,
             &layout.columns,
@@ -1945,10 +1924,7 @@ mod tests {
         for (name, data) in dspark_sections {
             sections.push(((*name).to_string(), data.clone()));
         }
-        sections.push((
-            "meta".into(),
-            serde_json::to_vec(&meta).unwrap(),
-        ));
+        sections.push(("meta".into(), serde_json::to_vec(&meta).unwrap()));
         write_basalt(path, &sections);
     }
 
@@ -1976,9 +1952,12 @@ mod tests {
         let mut rows = vec![0u8; 3 * 144];
         pack.read_engram_rows_raw(&[0, 5, 23], &mut rows).unwrap();
         for (k, rid) in [0usize, 5, 23].iter().enumerate() {
-            assert_eq!(&rows[k * 144..(k + 1) * 144], &engram_raw[rid * 144..(rid + 1) * 144]);
+            assert_eq!(
+                &rows[k * 144..(k + 1) * 144],
+                &engram_raw[rid * 144..(rid + 1) * 144]
+            );
         }
-        assert!(pack.read_engram_rows_raw(&[24], &mut vec![0u8; 144]).is_err());
+        assert!(pack.read_engram_rows_raw(&[24], &mut [0u8; 144]).is_err());
 
         // Prefix-safe hash: every split of a prompt reproduces the full pass,
         // for both Engram layers; snapshots reject a mutated prefix tail.
@@ -1999,9 +1978,7 @@ mod tests {
                 let mut st = EngramTokenState::new(4).unwrap();
                 st.set_from_prefix(&prompt, split as u64).unwrap();
                 let prev = if split == 0 { None } else { Some(st.prev()) };
-                let tail = p
-                    .row_ids(e, &prompt[split..], split as i64, prev)
-                    .unwrap();
+                let tail = p.row_ids(e, &prompt[split..], split as i64, prev).unwrap();
                 assert_eq!(tail, full[split * N_COLS..], "split {split} layer {e}");
                 assert_eq!(
                     st.rows_for_block(&p, e, &prompt[split..]).unwrap(),
@@ -2072,7 +2049,13 @@ mod tests {
         let blob1 = 3 * role_bytes(29);
         assert_eq!(l0.blob_bytes, blob0);
         assert_eq!(pack.expert_layer(1).unwrap().blob_bytes, blob1);
-        assert_eq!((pack.expert_layer(1).unwrap().gu_type, pack.expert_layer(1).unwrap().up_type), (29, 29));
+        assert_eq!(
+            (
+                pack.expert_layer(1).unwrap().gu_type,
+                pack.expert_layer(1).unwrap().up_type
+            ),
+            (29, 29)
+        );
 
         let exp_sec = pack.sections().get("experts").unwrap();
         for spec in &layout.specs {
@@ -2081,16 +2064,20 @@ mod tests {
                 (d.gate_type, d.up_type, d.down_type),
                 (spec.gate, spec.up, spec.down)
             );
-            assert_eq!((d.gate_bytes, d.up_bytes, d.down_bytes), (
-                role_bytes(spec.gate),
-                role_bytes(spec.up),
-                role_bytes(spec.down)
-            ));
+            assert_eq!(
+                (d.gate_bytes, d.up_bytes, d.down_bytes),
+                (
+                    role_bytes(spec.gate),
+                    role_bytes(spec.up),
+                    role_bytes(spec.down)
+                )
+            );
             assert_eq!(d.blob_bytes, spec.blob);
             assert_eq!(d.section_offset, spec.offset);
             assert_eq!(d.file_offset, exp_sec.offset + spec.offset);
             let mut got = vec![0u8; spec.blob as usize];
-            pack.read_expert_blob_into(spec.layer, spec.expert, &mut got).unwrap();
+            pack.read_expert_blob_into(spec.layer, spec.expert, &mut got)
+                .unwrap();
             let off = spec.offset as usize;
             assert_eq!(
                 got.as_slice(),
@@ -2118,7 +2105,10 @@ mod tests {
             assert_eq!(s.blob_bytes, blob);
             assert!(!s.per_expert);
             let d = pack.expert_descriptor(l, 3).unwrap();
-            assert_eq!(d.section_offset, l as u64 * N_EXPERT as u64 * blob + 3 * blob);
+            assert_eq!(
+                d.section_offset,
+                l as u64 * N_EXPERT as u64 * blob + 3 * blob
+            );
             assert_eq!(d.gate_bytes, role_bytes(29));
         }
         assert_engram_and_hash(&pack, &engram_bytes());
@@ -2143,16 +2133,17 @@ mod tests {
         }
         for spec in &layout.specs {
             let d = pack.expert_descriptor(spec.layer, spec.expert).unwrap();
-            assert_eq!((d.gate_type, d.up_type, d.down_type), (spec.gate, spec.up, spec.down));
+            assert_eq!(
+                (d.gate_type, d.up_type, d.down_type),
+                (spec.gate, spec.up, spec.down)
+            );
             assert_eq!(d.blob_bytes, spec.blob);
             assert_eq!(d.section_offset, spec.offset);
             assert_eq!(d.file_offset, exp_sec.offset + spec.offset);
-            assert_eq!(
-                d.gate_bytes + d.up_bytes + d.down_bytes,
-                d.blob_bytes
-            );
+            assert_eq!(d.gate_bytes + d.up_bytes + d.down_bytes, d.blob_bytes);
             let mut got = vec![0u8; spec.blob as usize];
-            pack.read_expert_blob_into(spec.layer, spec.expert, &mut got).unwrap();
+            pack.read_expert_blob_into(spec.layer, spec.expert, &mut got)
+                .unwrap();
             let off = spec.offset as usize;
             assert_eq!(
                 got.as_slice(),
@@ -2193,7 +2184,10 @@ mod tests {
         assert_eq!(ds.bytes, 64);
         assert_eq!(ds.architecture, "dflash");
         assert!(ds.nvfp4.is_none());
-        assert_eq!(ds.file_offset, pack.sections().get("dspark/gguf").unwrap().offset);
+        assert_eq!(
+            ds.file_offset,
+            pack.sections().get("dspark/gguf").unwrap().offset
+        );
         let _ = std::fs::remove_file(&path);
 
         // NVFP4 repacked dspark with two stages, 4 experts, blob 36 bytes.
@@ -2250,8 +2244,18 @@ mod tests {
         assert_eq!(ds.stage_layout[0].section_offset, 0);
         assert_eq!(ds.stage_layout[0].file_offset, nv_sec.offset);
         assert_eq!(ds.stage_layout[1].section_offset, N_EXPERT as u64 * blob);
-        assert_eq!(ds.stage_layout[1].file_offset, nv_sec.offset + N_EXPERT as u64 * blob);
-        assert_eq!((ds.stage_layout[0].gate_type, ds.stage_layout[0].up_type, ds.stage_layout[0].down_type), (40, 40, 40));
+        assert_eq!(
+            ds.stage_layout[1].file_offset,
+            nv_sec.offset + N_EXPERT as u64 * blob
+        );
+        assert_eq!(
+            (
+                ds.stage_layout[0].gate_type,
+                ds.stage_layout[0].up_type,
+                ds.stage_layout[0].down_type
+            ),
+            (40, 40, 40)
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2262,31 +2266,56 @@ mod tests {
         let path = unique_tmp("no_engram");
         let mut sections = vec![
             ("experts".to_string(), layout.experts.clone()),
-            ("experts.layout".to_string(), layout.text.clone().into_bytes()),
+            (
+                "experts.layout".to_string(),
+                layout.text.clone().into_bytes(),
+            ),
             ("gguf".to_string(), vec![0u8; 8192]),
         ];
-        let meta = base_meta(layout.version, &layout.columns, layout.experts.len() as u64, None);
+        let meta = base_meta(
+            layout.version,
+            &layout.columns,
+            layout.experts.len() as u64,
+            None,
+        );
         sections.push(("meta".to_string(), serde_json::to_vec(&meta).unwrap()));
         write_basalt(&path, &sections);
-        let err = BasaltContainer::open(&path).err().expect("missing engram must fail");
+        let err = BasaltContainer::open(&path)
+            .err()
+            .expect("missing engram must fail");
         assert!(err.to_string().contains("engram"), "unexpected: {err}");
         let _ = std::fs::remove_file(&path);
 
         // Compress ratios of a wrong length must fail loudly.
         let path = unique_tmp("bad_ratios");
-        let mut meta = base_meta(layout.version, &layout.columns, layout.experts.len() as u64, None);
+        let mut meta = base_meta(
+            layout.version,
+            &layout.columns,
+            layout.experts.len() as u64,
+            None,
+        );
         meta["geometry"]["attention.compress_ratios"] = serde_json::json!([0, 2, 1, 0, 0, 0]);
-        meta["gguf_kv"]["deepseek41.attention.compress_ratios"] = serde_json::json!([0, 2, 1, 0, 0, 0]);
+        meta["gguf_kv"]["deepseek41.attention.compress_ratios"] =
+            serde_json::json!([0, 2, 1, 0, 0, 0]);
         write_pack_with_meta(&path, &layout, meta);
-        let err = BasaltContainer::open(&path).err().expect("bad ratios must fail");
-        assert!(err.to_string().contains("compress_ratios"), "unexpected: {err}");
+        let err = BasaltContainer::open(&path)
+            .err()
+            .expect("bad ratios must fail");
+        assert!(
+            err.to_string().contains("compress_ratios"),
+            "unexpected: {err}"
+        );
         let _ = std::fs::remove_file(&path);
 
         // A v7 layout blob_bytes that disagrees with the type geometry must fail.
         let path = unique_tmp("bad_blob");
         let mut bad_layout = layout.clone_for_bad_blob();
         bad_layout.text = bad_layout.text.replacen(
-            &format!("{} 0 {} ", 29, role_bytes(29) + role_bytes(16) + role_bytes(19)),
+            &format!(
+                "{} 0 {} ",
+                29,
+                role_bytes(29) + role_bytes(16) + role_bytes(19)
+            ),
             &format!("{} 0 {} ", 29, 12345),
             1,
         );
@@ -2304,7 +2333,9 @@ mod tests {
         }
         bad_layout.text = rebuilt;
         write_pack(&path, &bad_layout, None, &[]);
-        let err = BasaltContainer::open(&path).err().expect("bad blob must fail");
+        let err = BasaltContainer::open(&path)
+            .err()
+            .expect("bad blob must fail");
         assert!(err.to_string().contains("blob_bytes"), "unexpected: {err}");
         let _ = std::fs::remove_file(&path);
     }
@@ -2355,8 +2386,8 @@ mod tests {
         assert_eq!(
             a,
             vec![
-                19, 1019, 2085, 3085, 4059, 5059, 19, 1019, 2085, 3085, 4059, 5059, 27,
-                1027, 2086, 3086, 4056, 5056, 6, 1004, 2063, 3063, 4070, 5070
+                19, 1019, 2085, 3085, 4059, 5059, 19, 1019, 2085, 3085, 4059, 5059, 27, 1027, 2086,
+                3086, 4056, 5056, 6, 1004, 2063, 3063, 4070, 5070
             ]
         );
         let b = p.row_ids(0, &[3, 4], 4, Some(&[1, 2, 3])).unwrap();
@@ -2368,8 +2399,8 @@ mod tests {
         assert_eq!(
             c,
             vec![
-                29, 1029, 2080, 3080, 4062, 5062, 44, 1044, 2106, 3106, 4004, 5004, 21,
-                1021, 2083, 3083, 4061, 5061
+                29, 1029, 2080, 3080, 4062, 5062, 44, 1044, 2106, 3106, 4004, 5004, 21, 1021, 2083,
+                3083, 4061, 5061
             ]
         );
         let d = p.row_ids(0, &[0, 1], 0, None).unwrap();

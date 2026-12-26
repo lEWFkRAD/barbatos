@@ -541,7 +541,9 @@ impl DeepSeek41ModelGeometry {
     }
 
     pub fn dspark_target_slot(&self, layer: usize) -> Option<usize> {
-        self.dspark_target_layer_ids.iter().position(|&l| l == layer)
+        self.dspark_target_layer_ids
+            .iter()
+            .position(|&l| l == layer)
     }
 
     /// Number of dense (non-routed-expert) parameters in one layer.

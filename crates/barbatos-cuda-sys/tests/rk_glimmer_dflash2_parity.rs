@@ -26,8 +26,18 @@ pub const MAX_ROWS: usize = 16 * MAX_BATCH;
 
 /// Workspace regions in order, with their F32 count per row.
 const REGIONS: [(&str, usize); 12] = [
-    ("x", H), ("z", H), ("a", H), ("dyn", 1664), ("q", Q), ("k", D), ("v", D), ("att", Q),
-    ("gate", I), ("up", I), ("logits", V), ("scratch", 24448),
+    ("x", H),
+    ("z", H),
+    ("a", H),
+    ("dyn", 1664),
+    ("q", Q),
+    ("k", D),
+    ("v", D),
+    ("att", Q),
+    ("gate", I),
+    ("up", I),
+    ("logits", V),
+    ("scratch", 24448),
 ];
 
 struct Rng(u64);
@@ -47,7 +57,9 @@ impl Rng {
         (0..n).map(|_| self.f(center, spread)).collect()
     }
     fn bf16s(&mut self, n: usize, spread: f32) -> Vec<u16> {
-        (0..n).map(|_| (self.f(0.0, spread).to_bits() >> 16) as u16).collect()
+        (0..n)
+            .map(|_| (self.f(0.0, spread).to_bits() >> 16) as u16)
+            .collect()
     }
     /// 36-byte NVFP4 blocks with moderate positive scales.
     fn nvfp4(&mut self, out_dim: usize, in_dim: usize) -> Vec<u8> {
@@ -97,18 +109,36 @@ impl Weight {
         // SAFETY: both outputs have the sizes the C ABI reports for this shape.
         unsafe {
             let codes = DeviceBuf::alloc(lt::barbatos_glimmer_lt_weight_codes_bytes(m, n)).unwrap();
-            let scales = DeviceBuf::alloc(lt::barbatos_glimmer_lt_weight_scales_bytes(m, n)).unwrap();
-            let (c, sc) = (codes.as_ptr().cast_mut().cast(), scales.as_ptr().cast_mut().cast());
-            check(lt::barbatos_glimmer_lt_convert_weight(raw.as_ptr(), c, sc, m, n, s.raw())).unwrap();
+            let scales =
+                DeviceBuf::alloc(lt::barbatos_glimmer_lt_weight_scales_bytes(m, n)).unwrap();
+            let (c, sc) = (
+                codes.as_ptr().cast_mut().cast(),
+                scales.as_ptr().cast_mut().cast(),
+            );
+            check(lt::barbatos_glimmer_lt_convert_weight(
+                raw.as_ptr(),
+                c,
+                sc,
+                m,
+                n,
+                s.raw(),
+            ))
+            .unwrap();
             s.sync().unwrap();
             Self { raw, codes, scales }
         }
     }
     fn m(&self, scale: f32) -> GdfMatrix {
-        GdfMatrix { data: self.raw.as_ptr().cast(), scale }
+        GdfMatrix {
+            data: self.raw.as_ptr().cast(),
+            scale,
+        }
     }
     fn lt(&self) -> GdfLtMatrix {
-        GdfLtMatrix { codes: self.codes.as_ptr().cast(), scales: self.scales.as_ptr().cast() }
+        GdfLtMatrix {
+            codes: self.codes.as_ptr().cast(),
+            scales: self.scales.as_ptr().cast(),
+        }
     }
 }
 
@@ -136,10 +166,24 @@ impl Model {
         let mut keep = Vec::new();
         // The large matrices are shared between layers with a different scale in each.
         let shapes = [
-            (H, 5 * H), (V, H), (V, H), (Q, H), (D, H), (D, H), (H, Q), (I, H), (I, H), (H, I),
+            (H, 5 * H),
+            (V, H),
+            (V, H),
+            (Q, H),
+            (D, H),
+            (D, H),
+            (H, Q),
+            (I, H),
+            (I, H),
+            (H, I),
         ];
-        let w: Vec<Weight> = shapes.iter().map(|&(m, n)| Weight::new(&s, &mut rng, m, n)).collect();
-        let [fc, embed, head, q, k, v, o, gate, upw, downw] = &w[..] else { unreachable!() };
+        let w: Vec<Weight> = shapes
+            .iter()
+            .map(|&(m, n)| Weight::new(&s, &mut rng, m, n))
+            .collect();
+        let [fc, embed, head, q, k, v, o, gate, upw, downw] = &w[..] else {
+            unreachable!()
+        };
         let mut hold = |b: DeviceBuf| {
             let p = b.as_ptr();
             keep.push(b);
@@ -148,7 +192,13 @@ impl Model {
         let ring_half = SLOTS * RING_CAP * D;
         let ring_init = rng.bf16s(GDF_LAYERS * 2 * ring_half, 1.0);
         let (rings, pristine_rings) = (up(&s, &ring_init), up(&s, &ring_init));
-        let ring = |i: usize| rings.as_ptr().cast_mut().cast::<u16>().wrapping_add(i * ring_half);
+        let ring = |i: usize| {
+            rings
+                .as_ptr()
+                .cast_mut()
+                .cast::<u16>()
+                .wrapping_add(i * ring_half)
+        };
         let unit = |n: usize| 0.5 / (n as f32).sqrt();
         let layers: [GdfLayer; GDF_LAYERS] = std::array::from_fn(|l| {
             let g = 1.0 + 0.1 * l as f32;
@@ -158,16 +208,34 @@ impl Model {
             let base = [f(4 * H, 0.3, 0.5), f(4 * H, 0.3, 0.5)];
             let mut p = || hold(up(&s, &rng.bf16s(1664 * H, 0.004))).cast::<u16>();
             GdfLayer {
-                q: q.m(unit(H) * g), k: k.m(unit(H) * g), v: v.m(unit(H) * g), o: o.m(unit(Q) * g),
-                gate: gate.m(unit(H) * g), up: upw.m(unit(H) * g), down: downw.m(unit(I) * g),
-                q_lt: q.lt(), k_lt: k.lt(), v_lt: v.lt(), o_lt: o.lt(), gate_lt: gate.lt(),
-                up_lt: upw.lt(), down_lt: downw.lt(),
-                input_norm, post_norm, qn, kn, base, projection: [p(), p()],
-                keys: ring(2 * l), values: ring(2 * l + 1),
+                q: q.m(unit(H) * g),
+                k: k.m(unit(H) * g),
+                v: v.m(unit(H) * g),
+                o: o.m(unit(Q) * g),
+                gate: gate.m(unit(H) * g),
+                up: upw.m(unit(H) * g),
+                down: downw.m(unit(I) * g),
+                q_lt: q.lt(),
+                k_lt: k.lt(),
+                v_lt: v.lt(),
+                o_lt: o.lt(),
+                gate_lt: gate.lt(),
+                up_lt: upw.lt(),
+                down_lt: downw.lt(),
+                input_norm,
+                post_norm,
+                qn,
+                kn,
+                base,
+                projection: [p(), p()],
+                keys: ring(2 * l),
+                values: ring(2 * l + 1),
             }
         });
         // SAFETY: the context lives as long as the process.
-        let lt_ctx = unsafe { lt::barbatos_glimmer_lt_create(lt::BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES) };
+        let lt_ctx = unsafe {
+            lt::barbatos_glimmer_lt_create(lt::BARBATOS_GLIMMER_LT_DEFAULT_WORKSPACE_BYTES)
+        };
         assert!(!lt_ctx.is_null());
         // SAFETY: scalar argument.
         let ws_bytes = unsafe { cpp::barbatos_glimmer_df2_workspace_bytes(MAX_BATCH as i32) };
@@ -206,7 +274,18 @@ impl Model {
             ring_cap: RING_CAP as i32,
         };
         let taps = up(&s, &taps);
-        Self { s, desc, workspace, ids, rings, pristine_rings, taps, slot_ids, _keep: keep, _weights: w }
+        Self {
+            s,
+            desc,
+            workspace,
+            ids,
+            rings,
+            pristine_rings,
+            taps,
+            slot_ids,
+            _keep: keep,
+            _weights: w,
+        }
     }
 
     pub fn d(&self) -> *const c_void {
@@ -224,14 +303,39 @@ impl Model {
         }
     }
 
-    pub fn commit_slot(&self, ported: bool, n: i32, strides: [i32; 2], slot: i32, pos0: i32) -> i32 {
+    pub fn commit_slot(
+        &self,
+        ported: bool,
+        n: i32,
+        strides: [i32; 2],
+        slot: i32,
+        pos0: i32,
+    ) -> i32 {
         let (t, [a, b]) = (self.taps.as_ptr().cast(), strides);
         // SAFETY: callers keep every strided row inside `taps`.
         unsafe {
             if ported {
-                rust::barbatos_glimmer_df2_commit_slot(self.d(), n, t, a, b, slot, pos0, self.s.raw())
+                rust::barbatos_glimmer_df2_commit_slot(
+                    self.d(),
+                    n,
+                    t,
+                    a,
+                    b,
+                    slot,
+                    pos0,
+                    self.s.raw(),
+                )
             } else {
-                cpp::barbatos_glimmer_df2_commit_slot(self.d(), n, t, a, b, slot, pos0, self.s.raw())
+                cpp::barbatos_glimmer_df2_commit_slot(
+                    self.d(),
+                    n,
+                    t,
+                    a,
+                    b,
+                    slot,
+                    pos0,
+                    self.s.raw(),
+                )
             }
         }
     }
@@ -264,14 +368,24 @@ impl Model {
     fn state_after(&mut self, rings: bool, f: impl Fn(&Self) -> i32) -> [Vec<u8>; 3] {
         let s = &self.s;
         // A fixed fill makes missed or stray writes visible.
-        self.workspace.copy_from_host_async(&vec![0xa5; self.workspace.bytes()], s).unwrap();
-        self.ids.copy_from_host_async(&vec![0xff; self.ids.bytes()], s).unwrap();
+        self.workspace
+            .copy_from_host_async(&vec![0xa5; self.workspace.bytes()], s)
+            .unwrap();
+        self.ids
+            .copy_from_host_async(&vec![0xff; self.ids.bytes()], s)
+            .unwrap();
         if rings {
-            self.rings.copy_from_device_async(&self.pristine_rings, s).unwrap();
+            self.rings
+                .copy_from_device_async(&self.pristine_rings, s)
+                .unwrap();
         }
         s.sync().unwrap();
         check(f(self)).unwrap();
-        let r = if rings { down(&self.s, &self.rings) } else { Vec::new() };
+        let r = if rings {
+            down(&self.s, &self.rings)
+        } else {
+            Vec::new()
+        };
         [down(&self.s, &self.workspace), down(&self.s, &self.ids), r]
     }
 
@@ -280,7 +394,13 @@ impl Model {
     }
 
     /// C++ twice, Rust once. Returns whether the Rust state is exact.
-    fn case(&mut self, name: &str, rows: usize, rings: bool, f: impl Fn(&Self, bool) -> i32) -> bool {
+    fn case(
+        &mut self,
+        name: &str,
+        rows: usize,
+        rings: bool,
+        f: impl Fn(&Self, bool) -> i32,
+    ) -> bool {
         if !Self::selected(name) {
             return true;
         }
@@ -290,7 +410,11 @@ impl Model {
         assert_live(&a[0], rows);
         let control = describe(&a, &a2, rows);
         let port = describe(&a, &r, rows);
-        let note = if control.is_empty() { String::new() } else { format!("  [C++ vs itself:{control}]") };
+        let note = if control.is_empty() {
+            String::new()
+        } else {
+            format!("  [C++ vs itself:{control}]")
+        };
         if port.is_empty() {
             println!("exact  {name}{note}");
         } else {
@@ -307,13 +431,21 @@ fn assert_live(workspace: &[u8], rows: usize) {
     for (name, per_row) in &REGIONS[..10] {
         let end = at + rows * per_row * 4;
         let written = || {
-            let words = workspace[at..end].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            let words = workspace[at..end]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()));
             words.filter(|&w| w != 0xa5a5_a5a5).map(f32::from_bits)
         };
         // These can hold BF16 pairs or token ids, where an F32 view means nothing.
         if !matches!(*name, "up" | "z" | "gate") && written().next().is_some() {
-            assert!(written().all(f32::is_finite), "{name} has non-finite values");
-            assert!(written().filter(|v| v.abs() > 1e-6).count() * 2 > written().count(), "{name} is mostly zero");
+            assert!(
+                written().all(f32::is_finite),
+                "{name} has non-finite values"
+            );
+            assert!(
+                written().filter(|v| v.abs() > 1e-6).count() * 2 > written().count(),
+                "{name} is mostly zero"
+            );
         }
         at = end;
     }
@@ -323,9 +455,19 @@ fn assert_live(workspace: &[u8], rows: usize) {
 fn describe(a: &[Vec<u8>; 3], b: &[Vec<u8>; 3], rows: usize) -> String {
     let mut out = String::new();
     let mut cmp = |name: &str, x: &[u8], y: &[u8]| {
-        let pairs = || x.chunks(4).zip(y.chunks(4)).enumerate().filter(|(_, (p, q))| p != q);
+        let pairs = || {
+            x.chunks(4)
+                .zip(y.chunks(4))
+                .enumerate()
+                .filter(|(_, (p, q))| p != q)
+        };
         if x != y {
-            out += &format!(" {name}({} of {}, first {})", pairs().count(), x.len() / 4, pairs().next().unwrap().0);
+            out += &format!(
+                " {name}({} of {}, first {})",
+                pairs().count(),
+                x.len() / 4,
+                pairs().next().unwrap().0
+            );
         }
     };
     let mut at = 0;
@@ -348,7 +490,20 @@ fn dflash2_parity() {
     let mut bad = 0;
     let mut distinct = std::collections::BTreeSet::<i32>::new();
     for (lt, fast, shapes) in [
-        (1, 1, &[(1, 15), (1, 1), (2, 7), (3, 5), (4, 1), (4, 2), (4, 15), (8, 15)][..]),
+        (
+            1,
+            1,
+            &[
+                (1, 15),
+                (1, 1),
+                (2, 7),
+                (3, 5),
+                (4, 1),
+                (4, 2),
+                (4, 15),
+                (8, 15),
+            ][..],
+        ),
         (0, 1, &[(1, 15), (1, 1), (4, 3)][..]),
         (0, 0, &[(1, 15), (2, 1)][..]),
     ] {
@@ -361,14 +516,20 @@ fn dflash2_parity() {
                 }
                 m.desc.slot_ids = if mapped { slot_ids } else { std::ptr::null() };
                 let name = format!("forward b={b} k={k} lt={lt} fast={fast} mapped={mapped}");
-                bad += usize::from(!m.case(&name, 16 * b as usize, false, |m, r| m.forward(r, b, k)));
+                bad +=
+                    usize::from(!m.case(&name, 16 * b as usize, false, |m, r| m.forward(r, b, k)));
                 if !Model::selected(&name) {
                     continue;
                 }
-                let ids: Vec<i32> =
-                    down(&m.s, &m.ids).chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+                let ids: Vec<i32> = down(&m.s, &m.ids)
+                    .chunks(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
                 let (used, rest) = ids.split_at((b * k) as usize);
-                assert!(used.iter().all(|i| (0..V as i32).contains(i)), "bad draft tokens {used:?}");
+                assert!(
+                    used.iter().all(|i| (0..V as i32).contains(i)),
+                    "bad draft tokens {used:?}"
+                );
                 distinct.extend(used);
                 assert!(rest.iter().all(|&i| i == -1), "wrote past the draft tokens");
             }
@@ -376,35 +537,68 @@ fn dflash2_parity() {
     }
     // The rerank only leaves its choice behind, so the choices have to vary to test it.
     println!("{} distinct draft tokens", distinct.len());
-    assert!(distinct.len() > 50 || std::env::var_os("RK_CASE").is_some(), "draft tokens barely vary");
+    assert!(
+        distinct.len() > 50 || std::env::var_os("RK_CASE").is_some(),
+        "draft tokens barely vary"
+    );
     m.desc.slot_ids = slot_ids;
     let engine = [H as i32, (MAX_ROWS * H) as i32];
     let packed = [5 * H as i32, H as i32];
     for (lt, fast) in [(1, 1), (0, 1), (0, 0)] {
         (m.desc.lt, m.desc.fast) = (lt, fast);
-        for (n, strides, slot, pos0) in
-            [(1, engine, 0, 0), (3, packed, 1, 77), (4, engine, 3, 4094), (100, packed, 2, 10_000), (128, engine, 0, 4000)]
-        {
+        for (n, strides, slot, pos0) in [
+            (1, engine, 0, 0),
+            (3, packed, 1, 77),
+            (4, engine, 3, 4094),
+            (100, packed, 2, 10_000),
+            (128, engine, 0, 4000),
+        ] {
             if fast == 0 && n > 4 {
                 continue;
             }
-            let name = format!("commit_slot n={n} strides={strides:?} slot={slot} pos={pos0} lt={lt} fast={fast}");
-            bad += usize::from(!m.case(&name, n as usize, true, |m, r| m.commit_slot(r, n, strides, slot, pos0)));
+            let name = format!(
+                "commit_slot n={n} strides={strides:?} slot={slot} pos={pos0} lt={lt} fast={fast}"
+            );
+            bad += usize::from(!m.case(&name, n as usize, true, |m, r| {
+                m.commit_slot(r, n, strides, slot, pos0)
+            }));
         }
     }
     (m.desc.lt, m.desc.fast) = (1, 1);
     for n in [2i32, 37, 128] {
-        let rows = up(&m.s, &(0..n).map(|r| (r * 53 + 11) % MAX_ROWS as i32).collect::<Vec<_>>());
-        let pairs = up(&m.s, &(0..n).flat_map(|r| [r % SLOTS as i32, 4090 + r]).collect::<Vec<_>>());
+        let rows = up(
+            &m.s,
+            &(0..n)
+                .map(|r| (r * 53 + 11) % MAX_ROWS as i32)
+                .collect::<Vec<_>>(),
+        );
+        let pairs = up(
+            &m.s,
+            &(0..n)
+                .flat_map(|r| [r % SLOTS as i32, 4090 + r])
+                .collect::<Vec<_>>(),
+        );
         let name = format!("commit_indexed n={n}");
-        bad += usize::from(!m.case(&name, n as usize, true, |m, r| m.commit_indexed(r, n, &rows, &pairs)));
+        bad += usize::from(!m.case(&name, n as usize, true, |m, r| {
+            m.commit_indexed(r, n, &rows, &pairs)
+        }));
     }
-    for (slot, lo, hi) in [(0, 0, 4096), (3, 100, 101), (1, 4000, 4200), (2, 9, 9), (2, 5, 100_000)] {
+    for (slot, lo, hi) in [
+        (0, 0, 4096),
+        (3, 100, 101),
+        (1, 4000, 4200),
+        (2, 9, 9),
+        (2, 5, 100_000),
+    ] {
         let name = format!("clear_cells slot={slot} {lo}..{hi}");
         bad += usize::from(!m.case(&name, 16, true, |m, r| m.clear(r, slot, lo, hi)));
     }
     for (b, k) in [(0, 1), (33, 1), (1, 0), (1, 16)] {
-        assert_eq!((m.forward(false, b, k), m.forward(true, b, k)), (1, 1), "b={b} k={k} must be rejected");
+        assert_eq!(
+            (m.forward(false, b, k), m.forward(true, b, k)),
+            (1, 1),
+            "b={b} k={k} must be rejected"
+        );
     }
     assert_eq!(bad, 0, "{bad} cases are not bit-exact");
 }

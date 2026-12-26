@@ -87,14 +87,22 @@ impl Kernel {
     /// A kernel its C++ version launches through `barbatos_launch_pdl`: it may start while its
     /// producer drains, and calls `pdl_wait` before touching dependent memory.
     pub(crate) const fn new(name: &'static str) -> Self {
-        Self { name, early_start: true, f: OnceLock::new() }
+        Self {
+            name,
+            early_start: true,
+            f: OnceLock::new(),
+        }
     }
 
     /// A kernel its C++ version launches with `<<<>>>`, strictly after its producer. These load
     /// inputs through the non-coherent cache, which is only safe if nothing is still being written
     /// when the kernel starts. `pdl_wait` alone does not make that safe.
     pub(crate) const fn serial(name: &'static str) -> Self {
-        Self { name, early_start: false, f: OnceLock::new() }
+        Self {
+            name,
+            early_start: false,
+            f: OnceLock::new(),
+        }
     }
 
     fn resolve(&self) -> Result<Function, i32> {
@@ -127,8 +135,11 @@ impl Kernel {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let mut attr =
-            LaunchAttribute { id: PROGRAMMATIC_STREAM_SERIALIZATION, _pad: 0, value: [1, 0, 0, 0, 0, 0, 0, 0] };
+        let mut attr = LaunchAttribute {
+            id: PROGRAMMATIC_STREAM_SERIALIZATION,
+            _pad: 0,
+            value: [1, 0, 0, 0, 0, 0, 0, 0],
+        };
         let config = LaunchConfig {
             grid,
             block: [block, 1, 1],

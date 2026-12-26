@@ -46,15 +46,15 @@ use barbatos_loader::BasaltContainer;
 use barbatos_rsi::{DenseOverlayHandle, DenseOverlayRegistry};
 
 use super::dflash2::{
-    adaptive_draft_k, df2_ring_intact, ring_slots_for, verify_drafts_greedy,
-    GlimmerDflash2Runtime, DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH, DF2_RING_SLOTS_LIMIT,
+    adaptive_draft_k, df2_ring_intact, ring_slots_for, verify_drafts_greedy, GlimmerDflash2Runtime,
+    DF2_MAX_BATCH, DF2_MAX_DRAFT_K, DF2_PACK_PATH, DF2_RING_SLOTS_LIMIT,
 };
+pub use super::forward::GlimmerHiddenProbeSummary;
 use super::forward::{
     forward_batch, forward_batch_with_graph_cache, forward_batch_with_graph_cache_vision_overlay,
     forward_batch_with_vision_overlay, probe_last_token_hidden_and_logits_from_pos, ForwardBatch,
     GlimmerSampleMode, GlimmerVisionEmbeddings, VisionSpliceRow,
 };
-pub use super::forward::GlimmerHiddenProbeSummary;
 use super::graphs::{cuda_graphs_enabled_by_env, GlimmerGraphCache};
 use super::kv_pool::{
     paged_kv_from_env, GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPoolConfig, GlimmerKvPoolGpu,
@@ -63,11 +63,11 @@ use super::scratch::{
     prefill_chunk_from_env, read_pinned_i32, GlimmerSampleParamsGpu, GlimmerScratch,
     GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_PENALTY_CAP,
 };
+use super::weights::{GlimmerGeometry, GlimmerWeights, GlimmerWeightsConfig};
 use crate::qwen4::loop_guard::{
     RepetitionLoopGuard, QWEN4_LOOP_MAX_PERIOD, QWEN4_LOOP_MIN_SPAN, QWEN4_LOOP_SINGLE_TOK_CAP,
     QWEN4_LOOP_WINDOW,
 };
-use super::weights::{GlimmerGeometry, GlimmerWeights, GlimmerWeightsConfig};
 
 /// Length in bytes of one `barbatos_sample_topkp_f32` per-row params block.
 const SAMPLE_PARAM_BYTES: usize = std::mem::size_of::<GlimmerSampleParamsGpu>();
@@ -152,7 +152,7 @@ pub fn resolve_dflash2_ring_slots(
     let Some(req) = override_slots else {
         return default;
     };
-    let hi = max_slots.min(DF2_RING_SLOTS_LIMIT).max(1);
+    let hi = max_slots.clamp(1, DF2_RING_SLOTS_LIMIT);
     let lo = default.min(hi);
     req.clamp(lo, hi)
 }
@@ -261,7 +261,13 @@ fn plan_tap_commits(
             s.prompt.len().saturating_sub(ring_cap)
         };
         let skip = live_from.saturating_sub(pos).min(n);
-        commits.push(TapCommit { slot, pos, skip, rows: n - skip, row0: first_row });
+        commits.push(TapCommit {
+            slot,
+            pos,
+            skip,
+            rows: n - skip,
+            row0: first_row,
+        });
     }
     commits
 }
@@ -320,11 +326,7 @@ impl GlimmerSamplingParams {
     /// argmax after sparse presence/frequency penalties are applied.
     pub fn to_gpu_with_seed(&self, per_row: bool, step_seed: u64) -> GlimmerSampleParamsGpu {
         let greedy = !(self.temperature > 0.0 && self.temperature.is_finite());
-        let inv_temp = if greedy {
-            1.0
-        } else {
-            1.0 / self.temperature
-        };
+        let inv_temp = if greedy { 1.0 } else { 1.0 / self.temperature };
         GlimmerSampleParamsGpu {
             inv_temp,
             min_p: if greedy {
@@ -571,11 +573,7 @@ pub struct GlimmerSlotRequest {
 }
 
 impl GlimmerSlotRequest {
-    pub fn new(
-        prompt: Vec<i32>,
-        sampling: GlimmerSamplingParams,
-        max_new_tokens: usize,
-    ) -> Self {
+    pub fn new(prompt: Vec<i32>, sampling: GlimmerSamplingParams, max_new_tokens: usize) -> Self {
         Self {
             prompt,
             sampling,
@@ -1048,15 +1046,14 @@ pub fn commit_step(
                 let loop_hit = tok >= 0 && s.loop_guard.push_and_check(tok as u32).is_some();
                 let pos_now = s.pos;
                 let gen_len = s.generated.len();
-                let reason = stop_reason_for(tok, stop, gen_len, s.max_new_tokens).or_else(|| {
-                    if loop_hit {
+                let reason =
+                    stop_reason_for(tok, stop, gen_len, s.max_new_tokens).or(if loop_hit {
                         Some(GlimmerStopReason::LoopGuard)
                     } else if pos_now as usize >= max_ctx {
                         Some(GlimmerStopReason::ContextLimit)
                     } else {
                         None
-                    }
-                });
+                    });
                 if let Some(r) = reason {
                     s.state = GlimmerSlotState::Finished;
                     s.stop_reason = Some(r);
@@ -1174,7 +1171,10 @@ struct Interleave {
 impl Interleave {
     fn from_env() -> Self {
         let number = |key: &str, fallback: usize| {
-            std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
         };
         if number("BARBATOS_GLIMMER_INTERLEAVE_PREFILL", 0) != 1 {
             return Self::default();
@@ -1188,43 +1188,75 @@ impl Interleave {
 
     // Separate round robins: a normal turn carries every decoder and exactly
     // one prompt. Reserve its row even at scratch_rows == max_slots.
-    fn normal(&mut self, slots: &[GlimmerSlotRuntime], rows: usize, chunk: usize,
-              ctx: usize, headroom: usize) -> Option<GlimmerStepBatch> {
+    fn normal(
+        &mut self,
+        slots: &[GlimmerSlotRuntime],
+        rows: usize,
+        chunk: usize,
+        ctx: usize,
+        headroom: usize,
+    ) -> Option<GlimmerStepBatch> {
         self.used = 0;
-        if self.steps == 0 || !slots.iter().any(|s| s.state == GlimmerSlotState::Decode) { return None; }
-        let id = (0..slots.len()).map(|i| (self.prefill + i) % slots.len())
+        if self.steps == 0 || !slots.iter().any(|s| s.state == GlimmerSlotState::Decode) {
+            return None;
+        }
+        let id = (0..slots.len())
+            .map(|i| (self.prefill + i) % slots.len())
             .find(|&i| slots[i].state == GlimmerSlotState::Prefill)?;
         self.prefill = (id + 1) % slots.len();
         let mut batch = GlimmerStepBatch::default();
         for s in slots.iter().filter(|s| s.state == GlimmerSlotState::Decode) {
-            batch.rows.extend(plan_step_batch(std::slice::from_ref(s), 1, 1, ctx).rows);
+            batch
+                .rows
+                .extend(plan_step_batch(std::slice::from_ref(s), 1, 1, ctx).rows);
         }
         let budget = rows.saturating_sub(batch.len()).min(chunk).min(self.chunk);
-        batch.rows.extend(plan_step_batch_with_max_chunk(
-            &slots[id..=id], budget, chunk, ctx, headroom,
-        ).rows);
+        batch.rows.extend(
+            plan_step_batch_with_max_chunk(&slots[id..=id], budget, chunk, ctx, headroom).rows,
+        );
         Some(batch)
     }
 
-    fn speculate(&mut self, slots: &[GlimmerSlotRuntime], lens: &[usize], ctx: usize,
-                 rows: usize, b: usize, k: usize, rate: f64, rings: usize) -> Option<Dflash2SpecPlan> {
+    fn speculate(
+        &mut self,
+        slots: &[GlimmerSlotRuntime],
+        lens: &[usize],
+        ctx: usize,
+        rows: usize,
+        b: usize,
+        k: usize,
+        rate: f64,
+        rings: usize,
+    ) -> Option<Dflash2SpecPlan> {
         if self.used >= self.steps || !slots.iter().any(|s| s.state == GlimmerSlotState::Prefill) {
             return None;
         }
-        let selected: Vec<_> = (0..slots.len()).map(|i| &slots[(self.decode + i) % slots.len()])
-            .filter(|s| s.state == GlimmerSlotState::Decode && s.slot_id < rings && s.pos > 0
-                && lens.get(s.slot_id) == Some(&(s.pos as usize))
-                && s.max_new_tokens.saturating_sub(s.generated.len()) >= 2
-                && s.pos as usize + 2 < ctx)
-            .take(b.min(DF2_MAX_BATCH).min(rows / 2)).collect();
+        let selected: Vec<_> = (0..slots.len())
+            .map(|i| &slots[(self.decode + i) % slots.len()])
+            .filter(|s| {
+                s.state == GlimmerSlotState::Decode
+                    && s.slot_id < rings
+                    && s.pos > 0
+                    && lens.get(s.slot_id) == Some(&(s.pos as usize))
+                    && s.max_new_tokens.saturating_sub(s.generated.len()) >= 2
+                    && s.pos as usize + 2 < ctx
+            })
+            .take(b.min(DF2_MAX_BATCH).min(rows / 2))
+            .collect();
         let n = selected.len();
         let last = selected.last()?.slot_id;
-        let mut draft_k = adaptive_draft_k(n, rate).min(k).min(DF2_MAX_DRAFT_K).min(rows / n - 1);
+        let mut draft_k = adaptive_draft_k(n, rate)
+            .min(k)
+            .min(DF2_MAX_DRAFT_K)
+            .min(rows / n - 1);
         for s in &selected {
-            draft_k = draft_k.min(s.max_new_tokens - s.generated.len() - 1)
+            draft_k = draft_k
+                .min(s.max_new_tokens - s.generated.len() - 1)
                 .min(ctx - s.pos as usize - 2);
         }
-        if draft_k == 0 { return None; }
+        if draft_k == 0 {
+            return None;
+        }
         self.used += 1;
         self.decode = (last + 1) % slots.len();
         Some(Dflash2SpecPlan {
@@ -1550,7 +1582,10 @@ impl GlimmerSlotPool {
         overlay_handle: Option<Arc<DenseOverlayHandle>>,
     ) -> Result<()> {
         if slot >= self.max_slots {
-            bail!("GlimmerSlotPool: slot {slot} out of range {}", self.max_slots);
+            bail!(
+                "GlimmerSlotPool: slot {slot} out of range {}",
+                self.max_slots
+            );
         }
         if prompt.is_empty() {
             bail!("GlimmerSlotPool: cannot admit an empty prompt");
@@ -1586,7 +1621,10 @@ impl GlimmerSlotPool {
         // vision embedding hash in the donor slot.
         let vision_row_map = validate_vision_prompt(prompt, vision.as_ref())?;
         let s = &mut self.slots[slot];
-        if matches!(s.state, GlimmerSlotState::Prefill | GlimmerSlotState::Decode) {
+        if matches!(
+            s.state,
+            GlimmerSlotState::Prefill | GlimmerSlotState::Decode
+        ) {
             bail!("GlimmerSlotPool: slot {slot} is already active");
         }
         s.reset();
@@ -1613,9 +1651,12 @@ impl GlimmerSlotPool {
         sampling: GlimmerSamplingParams,
         max_new_tokens: usize,
     ) -> Result<usize> {
-        let slot = self
-            .free_slot()
-            .ok_or_else(|| anyhow!("GlimmerSlotPool: no free slots (max_slots={})", self.max_slots))?;
+        let slot = self.free_slot().ok_or_else(|| {
+            anyhow!(
+                "GlimmerSlotPool: no free slots (max_slots={})",
+                self.max_slots
+            )
+        })?;
         self.admit_at(slot, prompt, sampling, max_new_tokens, 0)?;
         Ok(slot)
     }
@@ -1863,7 +1904,7 @@ impl GlimmerSlotPool {
                 slot: s.slot_id,
                 matched_len: capped,
             };
-            if best_any.map_or(true, |b| capped > b.matched_len) {
+            if best_any.is_none_or(|b| capped > b.matched_len) {
                 best_any = Some(cand);
             }
             if checkpoint::needs_restore(s, capped, sliding_window, swa_cap) {
@@ -1872,7 +1913,7 @@ impl GlimmerSlotPool {
             if let Some((committed, ring_cap, df2_win)) = df2_state {
                 if s.slot_id < committed.len()
                     && df2_ring_intact(committed[s.slot_id], capped, ring_cap, df2_win)
-                    && best_synced.map_or(true, |b| capped > b.matched_len)
+                    && best_synced.is_none_or(|b| capped > b.matched_len)
                 {
                     best_synced = Some(cand);
                 }
@@ -1883,7 +1924,11 @@ impl GlimmerSlotPool {
         }
         match (best_synced, best_any) {
             (Some(bs), Some(ba)) => {
-                if ba.matched_len >= bs.matched_len.saturating_add(GLIMMER_DF2_UNSYNCED_REUSE_MIN) {
+                if ba.matched_len
+                    >= bs
+                        .matched_len
+                        .saturating_add(GLIMMER_DF2_UNSYNCED_REUSE_MIN)
+                {
                     Some(ba)
                 } else {
                     Some(bs)
@@ -1981,7 +2026,7 @@ impl GlimmerPrefixDecision {
     /// (zero bytes copied), and a DFlash-2 ring can be reused the same way.
     #[inline]
     pub fn zero_copy(&self) -> bool {
-        self.donor.map_or(false, |d| d.slot == self.slot)
+        self.donor.is_some_and(|d| d.slot == self.slot)
     }
 }
 
@@ -2087,7 +2132,8 @@ pub fn plan_prefix_admit_vision_df2_overlay(
     let ring_slots = dflash2_ring_slots.unwrap_or(0).min(pool.slots.len());
     // Only apply DFlash-2 donor hygiene when this turn can land in a ring-backed
     // slot; overflow turns (`active >= ring_slots`) run non-speculatively anyway.
-    let target_wants_df2 = req_overlay_id == 0 && ring_slots > 0 && pool.stats().active < ring_slots;
+    let target_wants_df2 =
+        req_overlay_id == 0 && ring_slots > 0 && pool.stats().active < ring_slots;
     let effective_df2 = if target_wants_df2 { df2_state } else { None };
     let donor = if reuse_prefix && prompt.len() > min_prefix + 1 {
         pool.find_prefix_match_bounded_vision_df2_overlay(
@@ -2205,7 +2251,7 @@ impl GlimmerExecutorConfig {
         } else {
             self.max_rows
         };
-        want.min(GLIMMER_MAX_ROWS).max(1)
+        want.clamp(1, GLIMMER_MAX_ROWS)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -2320,12 +2366,7 @@ impl GlimmerExecutor {
         config: GlimmerExecutorConfig,
         stream: CudaStream,
     ) -> Result<Self> {
-        Self::new_with_overlay_registry(
-            pack,
-            config,
-            stream,
-            Arc::new(DenseOverlayRegistry::new()),
-        )
+        Self::new_with_overlay_registry(pack, config, stream, Arc::new(DenseOverlayRegistry::new()))
     }
 
     pub fn new_with_overlay_registry(
@@ -2334,14 +2375,9 @@ impl GlimmerExecutor {
         stream: CudaStream,
         overlay_registry: Arc<DenseOverlayRegistry>,
     ) -> Result<Self> {
-        let resolved_dflash2_path = config
-            .dflash2_path
-            .clone()
-            .or_else(dflash2_path_from_env);
+        let resolved_dflash2_path = config.dflash2_path.clone().or_else(dflash2_path_from_env);
         config.dflash2_path = resolved_dflash2_path.clone();
-        config.dflash2_max_k = config
-            .dflash2_max_k
-            .clamp(1, DF2_MAX_DRAFT_K);
+        config.dflash2_max_k = config.dflash2_max_k.clamp(1, DF2_MAX_DRAFT_K);
         let dflash2_max_b = dflash2_max_b_from_env();
         if resolved_dflash2_path.is_some() {
             config.capture_taps = true;
@@ -2354,9 +2390,8 @@ impl GlimmerExecutor {
         };
         let weights = GlimmerWeights::load(pack, &wcfg, &stream)?;
         let max_rows = config.scratch_rows();
-        let kv_cfg =
-            GlimmerKvPoolConfig::new(config.max_slots, config.max_ctx, max_rows)
-                .with_format(config.kv_format);
+        let kv_cfg = GlimmerKvPoolConfig::new(config.max_slots, config.max_ctx, max_rows)
+            .with_format(config.kv_format);
         let layout = GlimmerKvLayout::compute(&geom, &kv_cfg)?;
         let kv_pool = if config.paged_kv {
             GlimmerKvPoolGpu::new_paged(layout, &stream)?
@@ -2385,10 +2420,9 @@ impl GlimmerExecutor {
             Some(path) => {
                 let ring_slots = dflash2_ring_slots_from_env(config.max_slots, dflash2_max_b);
                 Some(
-                    GlimmerDflash2Runtime::load(path, &weights, ring_slots, &stream)
-                        .with_context(|| {
-                            format!("loading glimmer dflash2 pack {}", path.display())
-                        })?,
+                    GlimmerDflash2Runtime::load(path, &weights, ring_slots, &stream).with_context(
+                        || format!("loading glimmer dflash2 pack {}", path.display()),
+                    )?,
                 )
             }
             None => None,
@@ -2453,7 +2487,11 @@ impl GlimmerExecutor {
     /// Telemetry triple `(steps, accepted_drafts, proposed_drafts)`.
     #[inline]
     pub fn dflash2_stats(&self) -> (u64, u64, u64) {
-        (self.dflash2_steps, self.dflash2_accepted, self.dflash2_proposed)
+        (
+            self.dflash2_steps,
+            self.dflash2_accepted,
+            self.dflash2_proposed,
+        )
     }
 
     /// Rolling acceptance rate fed to [`adaptive_draft_k`]: optimistic `1.0`
@@ -2525,13 +2563,7 @@ impl GlimmerExecutor {
                 );
             }
         }
-        self.admit_with_vision_and_overlay(
-            prompt,
-            sampling,
-            max_new_tokens,
-            vision,
-            req_overlay_id,
-        )
+        self.admit_with_vision_and_overlay(prompt, sampling, max_new_tokens, vision, req_overlay_id)
     }
 
     /// Whether a text-only turn on the base model should wait for a slot that is still
@@ -2617,13 +2649,16 @@ impl GlimmerExecutor {
             }
             // The last idle chat may be the one to copy from. Then read the prompt again instead.
             if donor == plan.slot || self.pool.slots[donor].is_active() {
-                bail!("not enough free GPU memory for a prompt of {} tokens", prompt.len());
+                bail!(
+                    "not enough free GPU memory for a prompt of {} tokens",
+                    prompt.len()
+                );
             }
             self.drop_idle_chat(donor)?;
         };
         let slot = decision.slot;
         let mut start_pos = decision.start_pos;
-        let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
+        let in_ring = dflash2_ring_slots.is_some_and(|rs| slot < rs);
 
         // Reuse target KV: zero-copy when the donor IS the target slot
         // (Finished self-reuse), otherwise D2D-copy the matched prefix. A
@@ -2640,7 +2675,11 @@ impl GlimmerExecutor {
             if restore {
                 if overlay_id == 0 {
                     if let Some(df2) = self.dflash2.as_mut().filter(|_| in_ring) {
-                        if checkpoint::drafter_recovers(prompt.len(), start_pos, df2.sliding_window()) {
+                        if checkpoint::drafter_recovers(
+                            prompt.len(),
+                            start_pos,
+                            df2.sliding_window(),
+                        ) {
                             df2.clear_slot_ring(slot, &self.stream)?;
                             df2.advance_committed_only(slot, 0, start_pos)?;
                             df2_synced = true;
@@ -2652,12 +2691,8 @@ impl GlimmerExecutor {
             } else if let Some(df2) = self.dflash2.as_mut() {
                 if in_ring && overlay_id == 0 {
                     if m.slot < df2.ring_slots() {
-                        df2_synced = df2.copy_slot_ring_from(
-                            m.slot,
-                            slot,
-                            m.matched_len,
-                            &self.stream,
-                        )?;
+                        df2_synced =
+                            df2.copy_slot_ring_from(m.slot, slot, m.matched_len, &self.stream)?;
                     }
                     if !df2_synced {
                         // Read the drafter's window again if the target still holds the
@@ -2682,7 +2717,8 @@ impl GlimmerExecutor {
                 .pool
                 .window_from(m.slot, slot, start_pos, window, swa_cap);
             if restore {
-                self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
+                self.checkpoints
+                    .restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
             } else if !decision.zero_copy() && start_pos > 0 {
                 // Bring every row the donor ring holds for the prefix, not only the newest
                 // window, so this slot can serve later turns that share less of the prompt.
@@ -2787,16 +2823,21 @@ impl GlimmerExecutor {
                 .collect();
             // Every verify row is sampled, so both the flat-row and sample-row
             // capacities bound the verification batch.
-            let max_rows_budget = self.scratch.max_rows.min(self.scratch.sizes.max_sample_rows);
+            let max_rows_budget = self
+                .scratch
+                .max_rows
+                .min(self.scratch.sizes.max_sample_rows);
             let rate = self.dflash2_rolling_accept_rate();
-            let ring_slots = self
-                .dflash2
-                .as_ref()
-                .map(|d| d.ring_slots())
-                .unwrap_or(0);
+            let ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots()).unwrap_or(0);
             if let Some(plan) = self.interleave.speculate(
-                &self.pool.slots, &committed_lens, self.config.max_ctx, max_rows_budget,
-                self.dflash2_max_b, self.config.dflash2_max_k, rate, ring_slots,
+                &self.pool.slots,
+                &committed_lens,
+                self.config.max_ctx,
+                max_rows_budget,
+                self.dflash2_max_b,
+                self.config.dflash2_max_k,
+                rate,
+                ring_slots,
             ) {
                 let out = self.step_speculative(&plan)?;
                 self.interleaved_spec_steps += 1;
@@ -2829,13 +2870,23 @@ impl GlimmerExecutor {
             .swa_cap
             .saturating_sub(self.weights.geometry.sliding_window)
             .max(1);
-        let mixed = self.interleave.normal(&self.pool.slots, max_rows,
-            self.config.prefill_chunk, self.config.max_ctx, max_chunk_per_slot);
-        let interleaved = mixed.is_some() && self.pool.slots.iter()
-            .any(|s| s.state == GlimmerSlotState::Decode);
-        let batch = mixed.unwrap_or_else(|| self.pool.plan_with_max_chunk(
-            max_rows, self.config.prefill_chunk, max_chunk_per_slot,
-        ));
+        let mixed = self.interleave.normal(
+            &self.pool.slots,
+            max_rows,
+            self.config.prefill_chunk,
+            self.config.max_ctx,
+            max_chunk_per_slot,
+        );
+        let interleaved = mixed.is_some()
+            && self
+                .pool
+                .slots
+                .iter()
+                .any(|s| s.state == GlimmerSlotState::Decode);
+        let batch = mixed.unwrap_or_else(|| {
+            self.pool
+                .plan_with_max_chunk(max_rows, self.config.prefill_chunk, max_chunk_per_slot)
+        });
         if batch.is_empty() {
             return Ok(GlimmerStepOutput::default());
         }
@@ -2853,18 +2904,10 @@ impl GlimmerExecutor {
         // drafter weights once per chat.
         let one_commit = batch_slot_counts(&batch).0 > self.dflash2_max_b;
         let has_df2_taps = self.dflash2.is_some() && self.scratch.tap_out.is_some();
-        let ring_slots = self
-            .dflash2
-            .as_ref()
-            .map(|d| d.ring_slots())
-            .unwrap_or(0);
+        let ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots()).unwrap_or(0);
         // Slots >= ring_slots run normal target decode; if the batch has no
         // ring-backed slot at all, skip the tap copy entirely.
-        let ring_cap = self
-            .dflash2
-            .as_ref()
-            .map(|d| d.ring_cap())
-            .unwrap_or(0);
+        let ring_cap = self.dflash2.as_ref().map(|d| d.ring_cap()).unwrap_or(0);
         let any_ring_slot = batch.rows.iter().any(|r| r.slot < ring_slots);
         // Only capture GPU tap copies when at least one ring-backed row lies within
         // the live final `ring_cap` window of its prompt (or is already decoding).
@@ -2941,8 +2984,7 @@ impl GlimmerExecutor {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(&p as *const _ as *const u8, SAMPLE_PARAM_BYTES)
                 };
-                raw[k * SAMPLE_PARAM_BYTES..(k + 1) * SAMPLE_PARAM_BYTES]
-                    .copy_from_slice(bytes);
+                raw[k * SAMPLE_PARAM_BYTES..(k + 1) * SAMPLE_PARAM_BYTES].copy_from_slice(bytes);
 
                 if s.sampling.has_penalties() && !s.generated.is_empty() {
                     let pp = s.sampling.presence_penalty;
@@ -2990,9 +3032,8 @@ impl GlimmerExecutor {
             )?;
             // Upload per-row penalty counts (and sparse tables when non-empty).
             let cnt_bytes = n_sample * std::mem::size_of::<i32>();
-            let cnt_src = unsafe {
-                std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes)
-            };
+            let cnt_src =
+                unsafe { std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes) };
             self.scratch.penalty_counts_pinned.as_mut_slice()[..cnt_bytes].copy_from_slice(cnt_src);
             copy_pinned_h2d(
                 &mut self.scratch.penalty_counts_dev,
@@ -3002,10 +3043,10 @@ impl GlimmerExecutor {
             )?;
             if any_penalty {
                 let tbl_bytes = n_sample * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
-                let ids_src = unsafe {
-                    std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes)
-                };
-                self.scratch.penalty_ids_pinned.as_mut_slice()[..tbl_bytes].copy_from_slice(ids_src);
+                let ids_src =
+                    unsafe { std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes) };
+                self.scratch.penalty_ids_pinned.as_mut_slice()[..tbl_bytes]
+                    .copy_from_slice(ids_src);
                 copy_pinned_h2d(
                     &mut self.scratch.penalty_ids_dev,
                     self.scratch.penalty_ids_pinned.as_ptr(),
@@ -3173,7 +3214,8 @@ impl GlimmerExecutor {
             for row in batch.rows.iter().filter(|r| r.sample) {
                 let state = &mut self.pool.slots[row.slot];
                 if state.state == GlimmerSlotState::Prefill {
-                    self.checkpoints.save(&self.kv_pool, state, tail, &self.stream)?;
+                    self.checkpoints
+                        .save(&self.kv_pool, state, tail, &self.stream)?;
                 }
             }
         }
@@ -3186,7 +3228,9 @@ impl GlimmerExecutor {
             &self.stop,
             self.config.max_ctx,
         )?;
-        if interleaved { self.interleaved_prefill_steps += 1; }
+        if interleaved {
+            self.interleaved_prefill_steps += 1;
+        }
         for o in &outputs {
             if o.finished {
                 self.pool.touch(o.slot);
@@ -3254,11 +3298,7 @@ impl GlimmerExecutor {
         {
             bail!("glimmer dflash2 step_speculative: malformed plan");
         }
-        let ring_slots = self
-            .dflash2
-            .as_ref()
-            .map(|d| d.ring_slots())
-            .unwrap_or(0);
+        let ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots()).unwrap_or(0);
         if plan.slots.iter().any(|&s| s >= ring_slots) {
             bail!(
                 "glimmer dflash2 step_speculative: plan slot outside drafter rings (ring_slots={ring_slots})"
@@ -3310,8 +3350,7 @@ impl GlimmerExecutor {
                 tokens.push(tok);
             }
         }
-        self.scratch
-            .validate_batch(total_rows, total_rows)?;
+        self.scratch.validate_batch(total_rows, total_rows)?;
         upload_i32_meta(
             &mut self.scratch.tokens_dev,
             &mut self.scratch.tokens_pinned,
@@ -3357,9 +3396,9 @@ impl GlimmerExecutor {
                 let fp = s.sampling.frequency_penalty;
                 for j in 0..row_stride {
                     let r = i * row_stride + j;
-                    let step_idx = pos_i
-                        .wrapping_add(j as u64)
-                        .wrapping_add(((base_gen_len + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let step_idx = pos_i.wrapping_add(j as u64).wrapping_add(
+                        ((base_gen_len + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    );
                     let step_seed = GlimmerSamplingParams::seed_for_step(s.sampling.seed, step_idx);
                     let p = s.sampling.to_gpu_with_seed(true, step_seed);
                     let bytes = unsafe {
@@ -3430,11 +3469,9 @@ impl GlimmerExecutor {
                 &self.stream,
             )?;
             let cnt_bytes = total_rows * std::mem::size_of::<i32>();
-            let cnt_src = unsafe {
-                std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes)
-            };
-            self.scratch.penalty_counts_pinned.as_mut_slice()[..cnt_bytes]
-                .copy_from_slice(cnt_src);
+            let cnt_src =
+                unsafe { std::slice::from_raw_parts(pen_counts.as_ptr() as *const u8, cnt_bytes) };
+            self.scratch.penalty_counts_pinned.as_mut_slice()[..cnt_bytes].copy_from_slice(cnt_src);
             copy_pinned_h2d(
                 &mut self.scratch.penalty_counts_dev,
                 self.scratch.penalty_counts_pinned.as_ptr(),
@@ -3443,9 +3480,8 @@ impl GlimmerExecutor {
             )?;
             if any_penalty {
                 let tbl_bytes = total_rows * GLIMMER_PENALTY_CAP * std::mem::size_of::<i32>();
-                let ids_src = unsafe {
-                    std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes)
-                };
+                let ids_src =
+                    unsafe { std::slice::from_raw_parts(pen_ids.as_ptr() as *const u8, tbl_bytes) };
                 self.scratch.penalty_ids_pinned.as_mut_slice()[..tbl_bytes]
                     .copy_from_slice(ids_src);
                 copy_pinned_h2d(
@@ -3528,11 +3564,9 @@ impl GlimmerExecutor {
             let window = &verify_argmax[base..base + row_stride];
             let pos_i = plan.positions[i];
             let verdict = {
-                let s = self
-                    .pool
-                    .slots
-                    .get_mut(slot)
-                    .ok_or_else(|| anyhow!("glimmer dflash2 speculative: slot {slot} out of range"))?;
+                let s = self.pool.slots.get_mut(slot).ok_or_else(|| {
+                    anyhow!("glimmer dflash2 speculative: slot {slot} out of range")
+                })?;
                 if s.state != GlimmerSlotState::Decode || s.pos != pos_i {
                     bail!(
                         "glimmer dflash2 speculative: slot {slot} state/pos changed (state={:?}, pos={}, expected {pos_i})",
@@ -3540,14 +3574,7 @@ impl GlimmerExecutor {
                         s.pos
                     );
                 }
-                apply_speculative_verdict(
-                    s,
-                    pos_i,
-                    &proposals[i],
-                    window,
-                    &self.stop,
-                    max_ctx,
-                )?
+                apply_speculative_verdict(s, pos_i, &proposals[i], window, &self.stop, max_ctx)?
             };
             accepted_total += verdict.n_accepted as u64;
             for (m, &tok) in verdict.emitted.iter().enumerate() {
@@ -3664,15 +3691,28 @@ impl GlimmerExecutor {
             None
         };
         if !self.reserve_prompt(slot, tokens.len(), donor.map_or(slot, |m| m.slot))? {
-            bail!("glimmer probe: not enough free GPU memory for {} tokens", tokens.len());
+            bail!(
+                "glimmer probe: not enough free GPU memory for {} tokens",
+                tokens.len()
+            );
         }
         let start_pos = if let Some(m) = donor {
             {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
-                if checkpoint::needs_restore(&self.pool.slots[m.slot], m.matched_len,
-                    self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap) {
-                    self.checkpoints.restore(&self.kv_pool, m.slot, slot, m.matched_len, &self.stream)?;
+                if checkpoint::needs_restore(
+                    &self.pool.slots[m.slot],
+                    m.matched_len,
+                    self.kv_pool.layout.sliding_window,
+                    self.kv_pool.swa_cap,
+                ) {
+                    self.checkpoints.restore(
+                        &self.kv_pool,
+                        m.slot,
+                        slot,
+                        m.matched_len,
+                        &self.stream,
+                    )?;
                 }
                 m.matched_len
             }
@@ -3955,7 +3995,10 @@ mod tests {
     #[test]
     fn eot_ends_the_turn_but_eom_does_not() {
         let cfg = stop_cfg();
-        assert_eq!(stop_reason_for(200_001, &cfg, 1, 100), Some(GlimmerStopReason::Eos));
+        assert_eq!(
+            stop_reason_for(200_001, &cfg, 1, 100),
+            Some(GlimmerStopReason::Eos)
+        );
         // <|eom|> is a sub-message boundary, never a stop.
         assert_eq!(stop_reason_for(200_008, &cfg, 1, 100), None);
         assert!(cfg.ends_submessage(200_008));
@@ -3965,13 +4008,22 @@ mod tests {
         assert_eq!(stop_reason_for(42, &cfg, 5, 100), None);
         // Max tokens stops on the last allowed token.
         assert_eq!(stop_reason_for(42, &cfg, 9, 10), None);
-        assert_eq!(stop_reason_for(42, &cfg, 10, 10), Some(GlimmerStopReason::MaxTokens));
+        assert_eq!(
+            stop_reason_for(42, &cfg, 10, 10),
+            Some(GlimmerStopReason::MaxTokens)
+        );
         // eos wins over max tokens.
-        assert_eq!(stop_reason_for(200_001, &cfg, 10, 10), Some(GlimmerStopReason::Eos));
+        assert_eq!(
+            stop_reason_for(200_001, &cfg, 10, 10),
+            Some(GlimmerStopReason::Eos)
+        );
         // Extra stop tokens stop.
         let mut c2 = cfg.clone();
         c2.extra_stops.push(999);
-        assert_eq!(stop_reason_for(999, &c2, 1, 100), Some(GlimmerStopReason::StopToken));
+        assert_eq!(
+            stop_reason_for(999, &c2, 1, 100),
+            Some(GlimmerStopReason::StopToken)
+        );
     }
 
     #[test]
@@ -4369,8 +4421,18 @@ mod tests {
         // sample on a non-final row of a segment is rejected
         let bad = GlimmerStepBatch {
             rows: vec![
-                GlimmerBatchRow { slot: 0, token: 1, pos: 0, sample: true },
-                GlimmerBatchRow { slot: 0, token: 2, pos: 1, sample: false },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 1,
+                    pos: 0,
+                    sample: true,
+                },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 2,
+                    pos: 1,
+                    sample: false,
+                },
             ],
             overlay_id: 0,
         };
@@ -4378,9 +4440,24 @@ mod tests {
         // non-contiguous slot segments rejected
         let bad = GlimmerStepBatch {
             rows: vec![
-                GlimmerBatchRow { slot: 0, token: 1, pos: 0, sample: true },
-                GlimmerBatchRow { slot: 1, token: 1, pos: 0, sample: true },
-                GlimmerBatchRow { slot: 0, token: 1, pos: 1, sample: true },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 1,
+                    pos: 0,
+                    sample: true,
+                },
+                GlimmerBatchRow {
+                    slot: 1,
+                    token: 1,
+                    pos: 0,
+                    sample: true,
+                },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 1,
+                    pos: 1,
+                    sample: true,
+                },
             ],
             overlay_id: 0,
         };
@@ -4388,22 +4465,42 @@ mod tests {
         // position gap rejected
         let bad = GlimmerStepBatch {
             rows: vec![
-                GlimmerBatchRow { slot: 0, token: 1, pos: 0, sample: false },
-                GlimmerBatchRow { slot: 0, token: 1, pos: 2, sample: true },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 1,
+                    pos: 0,
+                    sample: false,
+                },
+                GlimmerBatchRow {
+                    slot: 0,
+                    token: 1,
+                    pos: 2,
+                    sample: true,
+                },
             ],
             overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // pos >= max_ctx rejected
         let bad = GlimmerStepBatch {
-            rows: vec![GlimmerBatchRow { slot: 0, token: 1, pos: 4096, sample: true }],
+            rows: vec![GlimmerBatchRow {
+                slot: 0,
+                token: 1,
+                pos: 4096,
+                sample: true,
+            }],
             overlay_id: 0,
         };
         assert!(bad.validate(64, 4096).is_err());
         // rows > max_rows rejected
         let bad = GlimmerStepBatch {
             rows: (0..3)
-                .map(|i| GlimmerBatchRow { slot: i, token: 1, pos: 0, sample: true })
+                .map(|i| GlimmerBatchRow {
+                    slot: i,
+                    token: 1,
+                    pos: 0,
+                    sample: true,
+                })
                 .collect(),
             overlay_id: 0,
         };
@@ -4414,9 +4511,13 @@ mod tests {
     fn slot_pool_admit_release_and_stats() {
         let mut pool = GlimmerSlotPool::new(4, 4096);
         assert_eq!(pool.stats().free, 4);
-        let s0 = pool.admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 16).unwrap();
+        let s0 = pool
+            .admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         assert_eq!(s0, 0);
-        let s1 = pool.admit(&[4, 5], GlimmerSamplingParams::greedy(), 16).unwrap();
+        let s1 = pool
+            .admit(&[4, 5], GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         assert_eq!(s1, 1);
         let st = pool.stats();
         assert_eq!(st.active, 2);
@@ -4431,19 +4532,24 @@ mod tests {
         assert!(pool
             .admit(&vec![1; 4097], GlimmerSamplingParams::greedy(), 4)
             .is_err());
-        assert!(pool.admit(&[1], GlimmerSamplingParams::greedy(), 0).is_err());
+        assert!(pool
+            .admit(&[1], GlimmerSamplingParams::greedy(), 0)
+            .is_err());
         // Release frees the slot.
         pool.release(0);
         assert_eq!(pool.stats().free, 3);
         assert_eq!(
-            pool.admit(&[9], GlimmerSamplingParams::greedy(), 4).unwrap(),
+            pool.admit(&[9], GlimmerSamplingParams::greedy(), 4)
+                .unwrap(),
             0
         );
         // Fill the pool, then recycling picks a Finished slot.
         pool.release(0);
         pool.release(1);
         for i in 0..4 {
-            let _ = pool.admit(&[i as i32 + 1], GlimmerSamplingParams::greedy(), 4).unwrap();
+            let _ = pool
+                .admit(&[i as i32 + 1], GlimmerSamplingParams::greedy(), 4)
+                .unwrap();
         }
         assert_eq!(pool.free_slot(), None);
         pool.finish(2, GlimmerStopReason::Eos);
@@ -4456,14 +4562,18 @@ mod tests {
         let mut pool = GlimmerSlotPool::new(4, 4096);
         let shared: Vec<i32> = (0..40).collect();
         // Slot 0: finished with a 40+5-token sequence starting with `shared`.
-        let s0 = pool.admit(&shared, GlimmerSamplingParams::greedy(), 16).unwrap();
+        let s0 = pool
+            .admit(&shared, GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         pool.slots[s0].state = GlimmerSlotState::Finished;
         pool.slots[s0].prompt_cursor = shared.len();
         pool.slots[s0].pos = shared.len() as i32;
         pool.slots[s0].generated = vec![100, 101, 102];
         // Slot 1: decoding a different prefix of length 30.
         let other: Vec<i32> = (0..30).collect();
-        let s1 = pool.admit(&other, GlimmerSamplingParams::greedy(), 16).unwrap();
+        let s1 = pool
+            .admit(&other, GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         pool.slots[s1].state = GlimmerSlotState::Decode;
         pool.slots[s1].prompt_cursor = 30;
         pool.slots[s1].pos = 30;
@@ -4480,7 +4590,10 @@ mod tests {
         assert_eq!(m2.slot, 1);
         assert_eq!(m2.matched_len, 30);
         // No match when the only candidate is the excluded slot.
-        assert_eq!(pool.find_prefix_match(&prompt, Some(0), 0).map(|m| m.slot), Some(1));
+        assert_eq!(
+            pool.find_prefix_match(&prompt, Some(0), 0).map(|m| m.slot),
+            Some(1)
+        );
         // A prompt equal to slot 0's whole prompt: slot 0 wins (lcp 40) but the
         // reuse is capped at prompt.len() - 1 so >= 1 token is always fed.
         let m3 = pool.find_prefix_match(&shared, None, 16).unwrap();
@@ -4488,7 +4601,9 @@ mod tests {
         assert_eq!(m3.matched_len, 39, "must feed >= 1 prompt token");
         // Free/prefill slots never donate.
         let mut pool2 = GlimmerSlotPool::new(2, 4096);
-        let _ = pool2.admit(&shared, GlimmerSamplingParams::greedy(), 16).unwrap();
+        let _ = pool2
+            .admit(&shared, GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         assert_eq!(pool2.find_prefix_match(&shared, None, 0), None);
     }
 
@@ -4509,7 +4624,10 @@ mod tests {
             ..cfg.clone()
         };
         assert_eq!(c.scratch_rows(), 2048);
-        assert!(c.validate().is_err(), "prefill_chunk 4096 > scratch_rows 2048");
+        assert!(
+            c.validate().is_err(),
+            "prefill_chunk 4096 > scratch_rows 2048"
+        );
         let c = GlimmerExecutorConfig {
             max_rows: 128,
             max_slots: 640 - 1,
@@ -4543,12 +4661,42 @@ mod tests {
         assert_eq!(c640.scratch_rows(), 640);
         c640.validate().unwrap();
         // invalid pieces
-        assert!(GlimmerExecutorConfig { max_slots: 0, ..cfg.clone() }.validate().is_err());
-        assert!(GlimmerExecutorConfig { max_ctx: 0, ..cfg.clone() }.validate().is_err());
-        assert!(GlimmerExecutorConfig { prefill_chunk: 0, ..cfg.clone() }.validate().is_err());
-        assert!(GlimmerExecutorConfig { prefill_chunk: 4096, ..cfg.clone() }.validate().is_err());
-        assert!(GlimmerExecutorConfig { max_rows: 4096, ..cfg.clone() }.validate().is_err());
-        assert!(GlimmerExecutorConfig { max_new_tokens_default: 0, ..cfg }.validate().is_err());
+        assert!(GlimmerExecutorConfig {
+            max_slots: 0,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GlimmerExecutorConfig {
+            max_ctx: 0,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GlimmerExecutorConfig {
+            prefill_chunk: 0,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GlimmerExecutorConfig {
+            prefill_chunk: 4096,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GlimmerExecutorConfig {
+            max_rows: 4096,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GlimmerExecutorConfig {
+            max_new_tokens_default: 0,
+            ..cfg
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -4596,7 +4744,8 @@ mod tests {
             pool.release(id);
         }
         assert_eq!(
-            pool.admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 8).unwrap(),
+            pool.admit(&[1, 2, 3], GlimmerSamplingParams::greedy(), 8)
+                .unwrap(),
             0
         );
     }
@@ -4616,7 +4765,11 @@ mod tests {
         ];
         let b = plan_step_batch_with_max_chunk(&slots, 2048, 2048, 4096, headroom);
         b.validate(2048, 4096).unwrap();
-        assert_eq!(b.len(), 2 * headroom, "each slot clamped to swa_cap - window");
+        assert_eq!(
+            b.len(),
+            2 * headroom,
+            "each slot clamped to swa_cap - window"
+        );
         assert_eq!(b.rows[0].slot, 0);
         assert_eq!(b.rows[headroom - 1].slot, 0);
         assert_eq!(b.rows[headroom].slot, 1);
@@ -4657,16 +4810,27 @@ mod tests {
     fn interleave_long_prompt_and_transition() {
         let mut slots = spec_slots(3, 10, 1000);
         slots.push(admitted(3, &vec![7; 100000], 20));
-        let mut policy = Interleave { steps: 2, chunk: 512, ..Default::default() };
+        let mut policy = Interleave {
+            steps: 2,
+            chunk: 512,
+            ..Default::default()
+        };
         for round in 0..196 {
             let lens: Vec<_> = slots.iter().map(|s| s.pos as usize).collect();
             for turn in 0..3 {
                 let plan = policy.speculate(&slots, &lens, 262144, 128, 8, 15, 0.9, 20);
-                assert_eq!(plan.map(|p| p.slots), (turn < 2).then_some(vec![0,1,2]));
+                assert_eq!(plan.map(|p| p.slots), (turn < 2).then_some(vec![0, 1, 2]));
             }
             let batch = policy.normal(&slots, 1024, 1024, 262144, 4096).unwrap();
             assert!((4..=515).contains(&batch.len()));
-            commit_step(&mut slots, &batch, &vec![1000 + round; batch.n_sample()], &stop_cfg(), 262144).unwrap();
+            commit_step(
+                &mut slots,
+                &batch,
+                &vec![1000 + round; batch.n_sample()],
+                &stop_cfg(),
+                262144,
+            )
+            .unwrap();
         }
         assert_eq!(slots[3].state, GlimmerSlotState::Decode);
         assert_eq!(slots[3].pos, 100000);
@@ -4680,25 +4844,40 @@ mod tests {
         let mut lens = vec![10; 21];
         lens[2] = usize::MAX;
         lens[3] = 9;
-        for i in 21..24 { slots.push(admitted(i, &[7; 200], 10)); }
+        for i in 21..24 {
+            slots.push(admitted(i, &[7; 200], 10));
+        }
         let mut policy = Interleave::default();
-        assert!(policy.speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20).is_none());
-        assert_eq!(policy.normal(&slots, 24, 64, 4096, 8).unwrap_or_else(||
-            plan_step_batch_with_max_chunk(&slots, 24, 64, 4096, 8)),
-            plan_step_batch(&slots, 24, 64, 4096));
+        assert!(policy
+            .speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20)
+            .is_none());
+        assert_eq!(
+            policy
+                .normal(&slots, 24, 64, 4096, 8)
+                .unwrap_or_else(|| plan_step_batch_with_max_chunk(&slots, 24, 64, 4096, 8)),
+            plan_step_batch(&slots, 24, 64, 4096)
+        );
         policy.steps = 1;
         policy.chunk = 32;
         let mut seen = [false; 21];
         for i in 21..24 {
-            let plan = policy.speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20).unwrap();
+            let plan = policy
+                .speculate(&slots, &lens, 4096, 128, 8, 15, 0.9, 20)
+                .unwrap();
             assert_eq!(plan.slots.len(), 8);
-            for id in plan.slots { seen[id] = true; }
+            for id in plan.slots {
+                seen[id] = true;
+            }
             let batch = policy.normal(&slots, 24, 64, 4096, 8).unwrap();
             assert_eq!(batch.len(), 24);
             assert!(batch.rows[21..].iter().all(|r| r.slot == i));
-            for id in 0..21 { assert_eq!(batch.rows[id].slot, id); }
+            for id in 0..21 {
+                assert_eq!(batch.rows[id].slot, id);
+            }
         }
-        for id in 0..21 { assert_eq!(seen[id], !matches!(id, 1..=3 | 20)); }
+        for id in 0..21 {
+            assert_eq!(seen[id], !matches!(id, 1..=3 | 20));
+        }
     }
 
     #[test]
@@ -4713,7 +4892,8 @@ mod tests {
         assert_eq!(plan.positions, vec![10]);
 
         // max_k caps adaptive (B=1 high rate adaptive cap is 15).
-        let p15 = can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 100, 0.9, 16).unwrap();
+        let p15 =
+            can_speculate_batch(true, &slots, &committed, 4096, 64, 16, 100, 0.9, 16).unwrap();
         assert_eq!(p15.draft_k, 15);
         assert_eq!(p15.rows, 16);
 
@@ -4757,7 +4937,10 @@ mod tests {
         let at_zero = spec_slots(1, 0, 100);
         assert!(can_speculate_batch(true, &at_zero, &[0], 4096, 64, 16, 8, 0.9, 16).is_none());
         // remaining budget >= 2 both at max_new and via generated.len().
-        assert!(can_speculate_batch(true, &spec_slots(1, 10, 1), &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
+        assert!(
+            can_speculate_batch(true, &spec_slots(1, 10, 1), &[10], 4096, 64, 16, 8, 0.9, 16)
+                .is_none()
+        );
         let mut used = spec_slots(1, 10, 5);
         used[0].generated = vec![1, 2, 3, 4];
         assert!(can_speculate_batch(true, &used, &[10], 4096, 64, 16, 8, 0.9, 16).is_none());
@@ -4776,8 +4959,12 @@ mod tests {
         sampled[0].sampling.top_k = 1;
         assert!(can_speculate_batch(true, &sampled, &[10], 4096, 64, 16, 8, 0.9, 16).is_some());
         // Context bound: pos + k + 1 < max_ctx (strict).
-        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 1, 64, 16, 8, 0.9, 16).is_none());
-        assert!(can_speculate_batch(true, &slots, &committed, 10 + 8 + 2, 64, 16, 8, 0.9, 16).is_some());
+        assert!(
+            can_speculate_batch(true, &slots, &committed, 10 + 8 + 1, 64, 16, 8, 0.9, 16).is_none()
+        );
+        assert!(
+            can_speculate_batch(true, &slots, &committed, 10 + 8 + 2, 64, 16, 8, 0.9, 16).is_some()
+        );
         // Row budget clamps draft_k to floor(max_rows / n) - 1 instead of
         // rejecting: B=4 @ rate 0.5 wants k=5 (24 rows).
         let b4c = vec![10usize; 4];
@@ -4866,8 +5053,9 @@ mod tests {
             }
             let committed_before = 10usize;
             let pos_before = s.pos;
-            let v = apply_speculative_verdict(&mut s, pos_before, &draft, &verify, &stop_cfg(), 4096)
-                .unwrap();
+            let v =
+                apply_speculative_verdict(&mut s, pos_before, &draft, &verify, &stop_cfg(), 4096)
+                    .unwrap();
             assert_eq!(v.n_accepted, accepted);
             assert_eq!(v.emitted.len(), accepted + 1);
             // Valid KV/tap rows are rows 0..=accepted (anchor + accepted drafts).
@@ -4882,7 +5070,10 @@ mod tests {
             expected.push(verify[accepted]);
             assert_eq!(v.emitted, expected);
             let committed_after = committed_before + v.n_commit;
-            assert_eq!(committed_after, s.pos as usize, "drafter committed == slot pos");
+            assert_eq!(
+                committed_after, s.pos as usize,
+                "drafter committed == slot pos"
+            );
             // Every committed tap row maps to positions pos_i .. new_pos.
             assert_eq!(v.new_pos as usize - pos_before as usize, v.n_commit);
         }
@@ -5013,9 +5204,10 @@ mod tests {
         for (k, &p) in img_positions.iter().enumerate() {
             assert_eq!(map[p], k as u32, "pos {p}");
         }
-        assert!(map.iter().enumerate().all(|(p, &m)| {
-            m == u32::MAX || img_positions.contains(&p)
-        }));
+        assert!(map
+            .iter()
+            .enumerate()
+            .all(|(p, &m)| { m == u32::MAX || img_positions.contains(&p) }));
 
         // Multi-chunk prefill with prefill_chunk = 2048: the first chunk sees
         // image rows 0..3 at their exact batch rows, the second chunk rows 3..5.
@@ -5077,7 +5269,8 @@ mod tests {
         let mut pool = GlimmerSlotPool::new(12, 16384);
         // Slot 0: Finished at pos=150, but drafter ring is unsynced (committed=0, e.g. post-burst).
         let short_p: Vec<i32> = (1..=150).collect();
-        pool.admit_at(0, &short_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.admit_at(0, &short_p, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
         pool.slots[0].pos = 150;
         pool.slots[0].state = GlimmerSlotState::Finished;
 
@@ -5098,16 +5291,21 @@ mod tests {
             GLIMMER_MIN_PREFIX_REUSE,
         )
         .unwrap();
-        assert_eq!(d1.donor, None, "short unsynced stub must not poison DFlash-2");
+        assert_eq!(
+            d1.donor, None,
+            "short unsynced stub must not poison DFlash-2"
+        );
         assert_eq!(d1.start_pos, 0);
 
         // Slot 1: synced at 100 tokens; Slot 9 (outside ring): unsynced at 150 tokens.
         // Synced donor must win because extra_saved (50) < 2048.
         let p100: Vec<i32> = (1..=100).collect();
-        pool.admit_at(1, &p100, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.admit_at(1, &p100, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
         pool.slots[1].pos = 100;
         pool.slots[1].state = GlimmerSlotState::Finished;
-        pool.admit_at(9, &short_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.admit_at(9, &short_p, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
         pool.slots[9].pos = 150;
         pool.slots[9].state = GlimmerSlotState::Finished;
         let mut committed2 = vec![0usize; 8];
@@ -5131,7 +5329,8 @@ mod tests {
         // Long warm conversation (3000 tokens >= 2048) on an unsynced donor still reuses KV
         // cleanly (preserving MOD-735 instant TTFT on long contexts).
         let long_p: Vec<i32> = (1000..4000).collect();
-        pool.admit_at(2, &long_p, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+        pool.admit_at(2, &long_p, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
         pool.slots[2].pos = 3000;
         pool.slots[2].state = GlimmerSlotState::Finished;
         let mut long_q = long_p.clone();
@@ -5149,6 +5348,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d3.donor.map(|m| (m.slot, m.matched_len)), Some((2, 3000)));
+    }
+
+    #[test]
+    fn stalled_active_donor_with_uncommitted_ring_yields_no_donor() {
+        // MOD-746: a round stalls mid-stream; the gateway retries it while
+        // the donor slot is still Decode (not Finished) and its drafter ring
+        // never committed (committed=0). A 30-token prefix match against
+        // such a donor must not be reported — admission takes a fresh slot
+        // instead of failing in copy_slot_ring_from.
+        let mut pool = GlimmerSlotPool::new(12, 16384);
+        let p: Vec<i32> = (1..=200).collect();
+        pool.admit_at(4, &p, GlimmerSamplingParams::greedy(), 16, 0)
+            .unwrap();
+        pool.slots[4].pos = 200;
+        pool.slots[4].state = GlimmerSlotState::Decode;
+
+        let mut retry: Vec<i32> = (1..=30).collect();
+        retry.extend(500..600);
+        let committed = vec![0usize; 8];
+        let d = plan_prefix_admit_vision_df2(
+            &pool,
+            &retry,
+            None,
+            true,
+            Some(8),
+            Some((&committed, 4096, 2048)),
+            2048,
+            6144,
+            GLIMMER_MIN_PREFIX_REUSE,
+        )
+        .unwrap();
+        assert_eq!(
+            d.donor, None,
+            "uncommitted active donor must not be matched"
+        );
+        assert_eq!(d.start_pos, 0);
     }
 
     #[test]
@@ -5190,7 +5425,12 @@ mod tests {
     /// Mark `slot` Finished with `prompt` + `generated` as its valid KV.
     /// A finished turn with `G` generated tokens has KV for `G - 1` of them
     /// (the last sampled token is never fed), so `pos = prompt + G - 1`.
-    fn finish_with_turn(pool: &mut GlimmerSlotPool, slot: usize, prompt: &[i32], generated: &[i32]) {
+    fn finish_with_turn(
+        pool: &mut GlimmerSlotPool,
+        slot: usize,
+        prompt: &[i32],
+        generated: &[i32],
+    ) {
         let s = &mut pool.slots[slot];
         s.prompt = prompt.to_vec();
         s.generated = generated.to_vec();
@@ -5211,7 +5451,10 @@ mod tests {
         finish_with_turn(&mut pool, 0, &turn1_prompt, &generated);
         let turn1_kv_len = 66usize;
         assert_eq!(pool.slots[0].pos, turn1_kv_len as i32);
-        assert_eq!(pool.slots[0].kv_tokens(), [&turn1_prompt[..], &[200, 201]].concat());
+        assert_eq!(
+            pool.slots[0].kv_tokens(),
+            [&turn1_prompt[..], &[200, 201]].concat()
+        );
 
         let mut turn2_prompt = turn1_prompt.clone();
         turn2_prompt.extend_from_slice(&generated);
@@ -5237,7 +5480,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.slot, 0, "Finished in-ring donor is admitted in place");
-        assert_eq!(d.donor, Some(GlimmerPrefixMatch { slot: 0, matched_len: turn1_kv_len }));
+        assert_eq!(
+            d.donor,
+            Some(GlimmerPrefixMatch {
+                slot: 0,
+                matched_len: turn1_kv_len
+            })
+        );
         assert_eq!(d.start_pos, turn1_kv_len);
         assert!(d.zero_copy(), "no KV bytes copied");
 
@@ -5269,7 +5518,10 @@ mod tests {
             GLIMMER_MIN_PREFIX_REUSE,
         )
         .unwrap();
-        assert_eq!(d_off.slot, 1, "ring-preference picks the next Free ring slot");
+        assert_eq!(
+            d_off.slot, 1,
+            "ring-preference picks the next Free ring slot"
+        );
         assert_eq!(d_off.donor, None);
         assert_eq!(d_off.start_pos, 0);
         assert!(!d_off.zero_copy());
@@ -5279,7 +5531,9 @@ mod tests {
     fn concurrent_sessions_copy_prefix_from_active_donor_into_free_slot() {
         let mut pool = GlimmerSlotPool::new(4, 4096);
         let shared: Vec<i32> = (0..120).collect();
-        let s0 = pool.admit(&shared, GlimmerSamplingParams::greedy(), 16).unwrap();
+        let s0 = pool
+            .admit(&shared, GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         pool.slots[s0].state = GlimmerSlotState::Decode;
         pool.slots[s0].prompt_cursor = shared.len();
         pool.slots[s0].pos = shared.len() as i32;
@@ -5299,7 +5553,13 @@ mod tests {
         .unwrap();
         // Active donor cannot be reused in place; copy into a free ring slot.
         assert_eq!(d.slot, 1);
-        assert_eq!(d.donor, Some(GlimmerPrefixMatch { slot: 0, matched_len: 120 }));
+        assert_eq!(
+            d.donor,
+            Some(GlimmerPrefixMatch {
+                slot: 0,
+                matched_len: 120
+            })
+        );
         assert_eq!(d.start_pos, 120);
         assert!(!d.zero_copy());
 
@@ -5320,7 +5580,10 @@ mod tests {
             GLIMMER_MIN_PREFIX_REUSE,
         )
         .unwrap();
-        assert_eq!(d2.slot, 0, "outside-ring Finished donor is copied into ring slot 0");
+        assert_eq!(
+            d2.slot, 0,
+            "outside-ring Finished donor is copied into ring slot 0"
+        );
         assert_eq!(d2.donor.map(|m| m.slot), Some(s1));
         assert_eq!(d2.start_pos, 120);
         assert!(!d2.zero_copy());
@@ -5330,7 +5593,9 @@ mod tests {
     fn swa_wrapped_donor_and_vision_prompts_disable_prefix_reuse() {
         let mut pool = GlimmerSlotPool::new(4, 4096);
         let prompt: Vec<i32> = (0..100).collect();
-        let _ = pool.admit(&prompt, GlimmerSamplingParams::greedy(), 16).unwrap();
+        let _ = pool
+            .admit(&prompt, GlimmerSamplingParams::greedy(), 16)
+            .unwrap();
         // Donor advanced far past the shared prefix -> ring clobbered it.
         pool.slots[0].state = GlimmerSlotState::Finished;
         pool.slots[0].prompt_cursor = 100;
@@ -5339,7 +5604,12 @@ mod tests {
         let mut prompt2 = prompt.clone();
         prompt2.extend_from_slice(&[9, 9, 9]);
         // Default (unbounded) matcher still finds the token prefix ...
-        assert_eq!(pool.find_prefix_match(&prompt2, None, 16).unwrap().matched_len, 100);
+        assert_eq!(
+            pool.find_prefix_match(&prompt2, None, 16)
+                .unwrap()
+                .matched_len,
+            100
+        );
         // ... but the SWA ring guard rejects a donor that wrapped away the
         // target window (5000 - 2560 = 2440 > 100 - 2048 = 0).
         assert!(pool
@@ -5353,7 +5623,14 @@ mod tests {
             100
         );
         let d_wrapped = plan_prefix_admit(
-            &pool, &prompt2, false, true, Some(2), 2048, 2560, GLIMMER_MIN_PREFIX_REUSE,
+            &pool,
+            &prompt2,
+            false,
+            true,
+            Some(2),
+            2048,
+            2560,
+            GLIMMER_MIN_PREFIX_REUSE,
         )
         .unwrap();
         assert_eq!(d_wrapped.donor, None, "wrapped donor rejected");
@@ -5361,7 +5638,14 @@ mod tests {
 
         // Vision prompts never reuse a prefix even with an otherwise perfect donor.
         let d_vis = plan_prefix_admit(
-            &pool, &prompt2, true, true, Some(2), 2048, 8192, GLIMMER_MIN_PREFIX_REUSE,
+            &pool,
+            &prompt2,
+            true,
+            true,
+            Some(2),
+            2048,
+            8192,
+            GLIMMER_MIN_PREFIX_REUSE,
         )
         .unwrap();
         assert_eq!(d_vis.donor, None);
@@ -5375,7 +5659,8 @@ mod tests {
         let p2: Vec<i32> = (200..240).collect();
         let p3: Vec<i32> = (300..340).collect();
         for (i, pr) in [&p0, &p1, &p2, &p3].iter().enumerate() {
-            pool.admit_at(i, pr, GlimmerSamplingParams::greedy(), 16, 0).unwrap();
+            pool.admit_at(i, pr, GlimmerSamplingParams::greedy(), 16, 0)
+                .unwrap();
             pool.finish(i, GlimmerStopReason::StopToken);
         }
         // Refresh slot 0 so slot 1 becomes the least-recently-used finished slot.
@@ -5385,18 +5670,9 @@ mod tests {
         // plan_prefix_admit_vision_df2 with 3 ring slots must also evict LRU (slot 1),
         // never clobbering freshly touched slot 0.
         let p_new: Vec<i32> = (900..940).collect();
-        let dec = plan_prefix_admit_vision_df2(
-            &pool,
-            &p_new,
-            None,
-            true,
-            Some(3),
-            None,
-            4096,
-            6144,
-            16,
-        )
-        .unwrap();
+        let dec =
+            plan_prefix_admit_vision_df2(&pool, &p_new, None, true, Some(3), None, 4096, 6144, 16)
+                .unwrap();
         assert_eq!(dec.slot, 1);
     }
 
@@ -5428,7 +5704,6 @@ mod tests {
         // Short prompt <= df2_window -> restart from 0 cleanly.
         assert_eq!(df2_tail_recovery_start(1000, 900, 0, 2048, 4096), Some(0));
     }
-
 
     #[test]
     fn overlay_id_prefix_isolation_and_batch_homogeneity() {
@@ -5464,10 +5739,28 @@ mod tests {
 
         // Request with overlay_id = 0 or 2 MUST NOT match donor at overlay_id = 1.
         assert!(pool
-            .find_prefix_match_bounded_vision_df2_overlay(&prompt, None, None, 16, 0, usize::MAX, None, 0)
+            .find_prefix_match_bounded_vision_df2_overlay(
+                &prompt,
+                None,
+                None,
+                16,
+                0,
+                usize::MAX,
+                None,
+                0
+            )
             .is_none());
         assert!(pool
-            .find_prefix_match_bounded_vision_df2_overlay(&prompt, None, None, 16, 0, usize::MAX, None, 2)
+            .find_prefix_match_bounded_vision_df2_overlay(
+                &prompt,
+                None,
+                None,
+                16,
+                0,
+                usize::MAX,
+                None,
+                2
+            )
             .is_none());
         let d0 = plan_prefix_admit_vision_df2_overlay(
             &pool,

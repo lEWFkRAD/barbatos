@@ -26,7 +26,10 @@ pub struct GdfLtMatrix {
 
 impl GdfLtMatrix {
     pub fn null() -> Self {
-        Self { codes: std::ptr::null(), scales: std::ptr::null() }
+        Self {
+            codes: std::ptr::null(),
+            scales: std::ptr::null(),
+        }
     }
 }
 
@@ -96,7 +99,12 @@ extern "C" {
     ///
     /// # Safety
     /// `d` must point to a `GdfDescriptor` whose device pointers match the header's shapes.
-    pub fn barbatos_glimmer_df2_forward(d: *const c_void, b: i32, k: i32, stream: *mut c_void) -> i32;
+    pub fn barbatos_glimmer_df2_forward(
+        d: *const c_void,
+        b: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
 
     /// Commits `n <= 512` tap rows to one slot at positions `pos0..pos0 + n`.
     ///

@@ -16,7 +16,8 @@ use std::sync::OnceLock;
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_RUST_KERNELS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+        std::env::var("BARBATOS_RUST_KERNELS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
     })
 }
 
@@ -261,25 +262,45 @@ switch_lt! {
 
 // Host-only helpers (no launches): Rust arithmetic when enabled, C++ otherwise.
 pub fn barbatos_glimmer_lt_weight_codes_bytes(out_dim: i32, in_dim: i32) -> usize {
-    if enabled() { rust_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim) }
-    else { unsafe { cpp_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim) } }
+    if enabled() {
+        rust_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim)
+    } else {
+        unsafe { cpp_lt::barbatos_glimmer_lt_weight_codes_bytes(out_dim, in_dim) }
+    }
 }
 pub fn barbatos_glimmer_lt_weight_scales_bytes(out_dim: i32, in_dim: i32) -> usize {
-    if enabled() { rust_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim) }
-    else { unsafe { cpp_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim) } }
+    if enabled() {
+        rust_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim)
+    } else {
+        unsafe { cpp_lt::barbatos_glimmer_lt_weight_scales_bytes(out_dim, in_dim) }
+    }
 }
 pub fn barbatos_glimmer_lt_act_scratch_bytes(max_rows: i32, max_k: i32) -> usize {
-    if enabled() { rust_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k) }
-    else { unsafe { cpp_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k) } }
+    if enabled() {
+        rust_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k)
+    } else {
+        unsafe { cpp_lt::barbatos_glimmer_lt_act_scratch_bytes(max_rows, max_k) }
+    }
 }
 pub unsafe fn barbatos_glimmer_lt_scratch_layout(
-    max_rows: i32, max_k: i32,
-    codes_off: *mut usize, scales_off: *mut usize,
-    gscale_off: *mut usize, alpha_off: *mut usize, bf16_off: *mut usize,
+    max_rows: i32,
+    max_k: i32,
+    codes_off: *mut usize,
+    scales_off: *mut usize,
+    gscale_off: *mut usize,
+    alpha_off: *mut usize,
+    bf16_off: *mut usize,
 ) {
     unsafe {
-        if enabled() { rust_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
-        else { cpp_lt::barbatos_glimmer_lt_scratch_layout(max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off) }
+        if enabled() {
+            rust_lt::barbatos_glimmer_lt_scratch_layout(
+                max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off,
+            )
+        } else {
+            cpp_lt::barbatos_glimmer_lt_scratch_layout(
+                max_rows, max_k, codes_off, scales_off, gscale_off, alpha_off, bf16_off,
+            )
+        }
     }
 }
 

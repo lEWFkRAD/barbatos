@@ -281,7 +281,10 @@ pub fn f32_to_nvfp4_blocks(vals: &[f32], rows: usize, cols: usize) -> Result<(Ve
             }
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("NVFP4 encoder thread panicked"))))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("NVFP4 encoder thread panicked")))
+                })
                 .collect()
         });
         let mut amax = 0.0f32;
@@ -422,7 +425,8 @@ pub fn quantize_q8_1_36b_rows(x: &[f32], rows: usize, dim: usize) -> Result<Vec<
             }
             let sum = s[0];
             let d = q8_1_finite(amax / 127.0);
-            let dst = &mut out[(r * nb + b) * Q8_1_BLOCK_BYTES..(r * nb + b + 1) * Q8_1_BLOCK_BYTES];
+            let dst =
+                &mut out[(r * nb + b) * Q8_1_BLOCK_BYTES..(r * nb + b + 1) * Q8_1_BLOCK_BYTES];
             dst[0..2].copy_from_slice(&f32_to_f16_bits(q8_1_finite(d)).to_le_bytes());
             dst[2..4].copy_from_slice(&f32_to_f16_bits(q8_1_finite(sum)).to_le_bytes());
             for (j, &v) in src.iter().enumerate() {
@@ -470,10 +474,10 @@ pub fn dense_family_byte_savings() -> (u64, u64) {
     let per_layer: u64 = 32768 * 1280      // attn_q_b [32768, 1280]
         + 8 * 1024 * 4096                  // attn_output_a [8, 1024, 4096]
         + 5120 * 8192                      // attn_output_b [5120, 8192]
-        + 3 * 2304 * 5120;                 // shexp gate/up/down [2304, 5120]
+        + 3 * 2304 * 5120; // shexp gate/up/down [2304, 5120]
     let elems = per_layer * 40
         + 2 * 25600 * 6144                  // engram_kv [25600, 6144] on layers 1, 14
-        + 129280 * 5120;                    // output_head [129280, 5120]
+        + 129280 * 5120; // output_head [129280, 5120]
     let q8_bytes = elems + (elems / 32) * 2;
     let nvfp4_bytes = (elems / 64) * 36;
     (q8_bytes, nvfp4_bytes)
@@ -489,12 +493,20 @@ mod tests {
     #[test]
     fn dspark_keeps_lm_head_q8_0() {
         // Standalone NVFP4 dense converts the LM head too.
-        assert!(super::super::weights::output_head_nvfp4_enabled(true, false));
+        assert!(super::super::weights::output_head_nvfp4_enabled(
+            true, false
+        ));
         // With DSpark loaded the LM head must remain Q8_0 SoA for drafting.
-        assert!(!super::super::weights::output_head_nvfp4_enabled(true, true));
+        assert!(!super::super::weights::output_head_nvfp4_enabled(
+            true, true
+        ));
         // Default (NVFP4 off) never converts the LM head.
-        assert!(!super::super::weights::output_head_nvfp4_enabled(false, false));
-        assert!(!super::super::weights::output_head_nvfp4_enabled(false, true));
+        assert!(!super::super::weights::output_head_nvfp4_enabled(
+            false, false
+        ));
+        assert!(!super::super::weights::output_head_nvfp4_enabled(
+            false, true
+        ));
     }
 
     #[test]
@@ -578,7 +590,11 @@ mod tests {
         }
         // Outlier rows exercise the per-subblock UE4M3 search.
         for c in 0..cols {
-            vals[c] = if c % 7 == 0 { 0.9 } else { 0.01 * (c as f32 % 13.0) };
+            vals[c] = if c % 7 == 0 {
+                0.9
+            } else {
+                0.01 * (c as f32 % 13.0)
+            };
         }
         let (packed, gs) = f32_to_nvfp4_blocks(&vals, rows, cols).unwrap();
         assert_eq!(packed.len(), rows * (cols / 64) * 36);
@@ -610,7 +626,10 @@ mod tests {
         let (p2, g2) = f32_to_nvfp4_blocks(&grid, 1, 64).unwrap();
         let d2 = nvfp4_dequant_row(&p2, 1, 64, 0, g2).unwrap();
         for (a, b) in grid.iter().zip(d2.iter()) {
-            assert!((a - b).abs() <= g2 * 448.0 * 0.26, "grid roundtrip {a} vs {b}");
+            assert!(
+                (a - b).abs() <= g2 * 448.0 * 0.26,
+                "grid roundtrip {a} vs {b}"
+            );
         }
     }
 
@@ -674,8 +693,8 @@ mod tests {
     #[test]
     #[ignore = "requires real CUDA/C++ dsv41 FFI (not available under CPU fake-nvcc stub)"]
     fn cpp_host_decode_and_gemm_parity() {
-        use std::ffi::c_void;
         use barbatos_cuda_sys::ffi;
+        use std::ffi::c_void;
 
         let rows = 5usize;
         let cols = 256usize;
@@ -770,5 +789,4 @@ mod tests {
         let hex: String = packed.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, "7b7d7e7bbaab0b396275a7ba1a30637597a99a1964f69f99092041649f9919306375f79f7c7e7d7b194164f6ef9e092064e6de0d002042e4ce0d103153e5dece204164e6dead0b2076797278f6ffdf0e1a4164f6be2c114163e6dead3562f6ffdf0e7a36d5dead2b6126d2d57b7a7c7d0b396326c2ccac0b7427b2bc9c2a5175aaab0a396275a7aa194063f697a99a197e7b7b7964f69f99092052649f99194163f6f79f204164f6ef9e092075f7ef0e194163f67d777a73ce0c103153e5debd3052f5f7efae1c30e5dece0c193153e5cf4d2352f5f7efae");
     }
-
 }

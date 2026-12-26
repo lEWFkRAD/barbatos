@@ -111,7 +111,7 @@ impl GlimmerKvFormat {
     pub fn global_tok_bytes(self, n_head_kv: usize, head_dim: usize) -> Result<u64> {
         let per_head = match self {
             Self::Nvfp4 => {
-                if head_dim % 16 != 0 {
+                if !head_dim.is_multiple_of(16) {
                     bail!("NVFP4 KV requires head_dim % 16 == 0 (got {head_dim})");
                 }
                 head_dim / 16 + head_dim / 2
@@ -300,18 +300,13 @@ impl GlimmerKvLayout {
     /// Compute the layout for `geom` with `max_slots` sessions, `max_ctx`
     /// context positions per session, `max_batch_rows` rows per forward step,
     /// and the requested global KV format.
-    pub fn compute(
-        geom: &GlimmerGeometry,
-        config: &GlimmerKvPoolConfig,
-    ) -> Result<Self> {
+    pub fn compute(geom: &GlimmerGeometry, config: &GlimmerKvPoolConfig) -> Result<Self> {
         geom.validate()?;
         let max_slots = config.max_slots;
         let max_ctx = config.max_ctx;
         let max_batch_rows = config.max_batch_rows;
         if max_slots == 0 || max_slots > GLIMMER_MAX_SLOTS_LIMIT {
-            bail!(
-                "KV pool max_slots {max_slots} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}"
-            );
+            bail!("KV pool max_slots {max_slots} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}");
         }
         if max_ctx == 0 {
             bail!("KV pool max_ctx must be > 0");
@@ -340,7 +335,9 @@ impl GlimmerKvLayout {
 
         let n_swa = geom.n_swa();
         let n_global = geom.n_global();
-        let global_tok_bytes = config.format.global_tok_bytes(geom.n_head_kv, geom.head_dim)?;
+        let global_tok_bytes = config
+            .format
+            .global_tok_bytes(geom.n_head_kv, geom.head_dim)?;
         // The kernels size a row by the `kv_nvfp4` flag alone, for SWA layers too. A larger
         // value here makes every prefix copy and checkpoint take the wrong bytes.
         let swa_tok_bytes = global_tok_bytes;
@@ -353,12 +350,9 @@ impl GlimmerKvLayout {
         let swa_layer_bytes = mul_u64(swa_slot_layer_bytes, slots, "SWA layer bytes")?;
         let swa_side_bytes = mul_u64(swa_layer_bytes, n_swa as u64, "SWA side bytes")?;
 
-        let global_slot_layer_bytes =
-            mul_u64(ctx, global_tok_bytes, "global slot layer bytes")?;
-        let global_layer_bytes =
-            mul_u64(global_slot_layer_bytes, slots, "global layer bytes")?;
-        let global_side_bytes =
-            mul_u64(global_layer_bytes, n_global as u64, "global side bytes")?;
+        let global_slot_layer_bytes = mul_u64(ctx, global_tok_bytes, "global slot layer bytes")?;
+        let global_layer_bytes = mul_u64(global_slot_layer_bytes, slots, "global layer bytes")?;
+        let global_side_bytes = mul_u64(global_layer_bytes, n_global as u64, "global side bytes")?;
 
         let ptr_table_bytes = mul_u64(
             mul_u64(geom.n_layers as u64, slots, "ptr table layers x slots")?,
@@ -763,13 +757,11 @@ fn alloc_zeroed_device(bytes: u64, stream: &CudaStream, what: &str) -> Result<De
 }
 
 fn upload_u64_table(values: &[u64], stream: &CudaStream, what: &str) -> Result<DeviceBuf> {
-    let bytes = values.len() * std::mem::size_of::<u64>();
+    let bytes = std::mem::size_of_val(values);
     let mut buf = DeviceBuf::alloc(bytes).with_context(|| format!("allocating {what}"))?;
     if !values.is_empty() {
         // SAFETY: u64 is plain-old-data with no padding.
-        let raw = unsafe {
-            std::slice::from_raw_parts(values.as_ptr() as *const u8, bytes)
-        };
+        let raw = unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, bytes) };
         buf.copy_from_host_async(raw, stream)
             .with_context(|| format!("uploading {what}"))?;
         stream.sync().with_context(|| format!("syncing {what}"))?;
@@ -869,10 +861,7 @@ impl GlimmerKvPoolGpu {
         if layer >= self.layout.n_layers {
             return None;
         }
-        Some(
-            self.slot_k_ptrs.device_addr()
-                + (layer * self.layout.max_slots * 8) as u64,
-        )
+        Some(self.slot_k_ptrs.device_addr() + (layer * self.layout.max_slots * 8) as u64)
     }
 
     /// Device address of `layer`'s `[max_slots]` V pointer table.
@@ -880,10 +869,7 @@ impl GlimmerKvPoolGpu {
         if layer >= self.layout.n_layers {
             return None;
         }
-        Some(
-            self.slot_v_ptrs.device_addr()
-                + (layer * self.layout.max_slots * 8) as u64,
-        )
+        Some(self.slot_v_ptrs.device_addr() + (layer * self.layout.max_slots * 8) as u64)
     }
 
     /// Raw device pointer to `layer`'s K pointer table.
@@ -979,7 +965,9 @@ impl GlimmerKvPoolGpu {
                 buf.unmap_chunks(base / page + have, base / page + want);
                 Ok(())
             })?;
-            return Err(e.context(format!("mapping KV pages for slot {slot} up to token {end}")));
+            return Err(e.context(format!(
+                "mapping KV pages for slot {slot} up to token {end}"
+            )));
         }
         self.pages.as_mut().expect("paged").mapped[slot] = want;
         Ok(())
@@ -1204,7 +1192,10 @@ mod tests {
         // total count always equals requested count (when count < cap)
         for start in [0usize, 4095, 4096, 9000] {
             for count in [1usize, 5, 4095] {
-                let tot: usize = ring_ranges_for(start, count, 4096).iter().map(|x| x.1).sum();
+                let tot: usize = ring_ranges_for(start, count, 4096)
+                    .iter()
+                    .map(|x| x.1)
+                    .sum();
                 assert_eq!(tot, count);
             }
         }
@@ -1214,7 +1205,10 @@ mod tests {
     fn prefix_copy_takes_the_bytes_the_kernels_wrote() {
         // The kernels put token `t` of an SWA layer at `(t % swa_cap) * n_head_kv * 72` in
         // NVFP4 and at `(t % swa_cap) * n_head_kv * 256` in BF16.
-        for (fmt, head) in [(GlimmerKvFormat::Nvfp4, 72u64), (GlimmerKvFormat::Bf16, 256)] {
+        for (fmt, head) in [
+            (GlimmerKvFormat::Nvfp4, 72u64),
+            (GlimmerKvFormat::Bf16, 256),
+        ] {
             let l = layout(4, 16384, 512, fmt);
             let row = l.n_head_kv as u64 * head;
             assert_eq!(l.swa_tok_bytes, row);
@@ -1291,9 +1285,7 @@ mod tests {
     fn layout_rejects_bad_slots_and_ctx() {
         let geom = GlimmerGeometry::stock();
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(0, 4096, 64)).is_err());
-        assert!(
-            GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(641, 4096, 64)).is_err()
-        );
+        assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(641, 4096, 64)).is_err());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(640, 4096, 640)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(512, 4096, 64)).is_ok());
         assert!(GlimmerKvLayout::compute(&geom, &GlimmerKvPoolConfig::new(4, 0, 64)).is_err());
@@ -1305,7 +1297,10 @@ mod tests {
         let l64 = layout(64, 4096, 640, GlimmerKvFormat::Nvfp4);
         let l640 = layout(640, 4096, 640, GlimmerKvFormat::Nvfp4);
         assert_eq!(l640.max_slots, 640);
-        assert_eq!(l640.swa_cap, 2560, "compact ring unchanged at max_batch_rows=640");
+        assert_eq!(
+            l640.swa_cap, 2560,
+            "compact ring unchanged at max_batch_rows=640"
+        );
         assert_eq!(l640.swa_side_bytes, 10 * l64.swa_side_bytes);
         assert_eq!(l640.global_side_bytes, 10 * l64.global_side_bytes);
         // 640 slots @ 4K NVFP4 is ~75 GB, comfortably under 96 GiB.
@@ -1354,10 +1349,7 @@ mod tests {
             );
         }
         // Layer 1 (SWA idx 1): offset by swa_layer_bytes.
-        assert_eq!(
-            t.slot_k_ptrs[4],
-            0x1000_0000 + l.swa_layer_bytes
-        );
+        assert_eq!(t.slot_k_ptrs[4], 0x1000_0000 + l.swa_layer_bytes);
         // Layer 3 is global idx 0.
         let g0 = 3 * 4;
         for slot in 0..4usize {
@@ -1468,8 +1460,10 @@ mod tests {
             let l = small.clone().page_aligned(PAGE).unwrap();
             let slot = l.global_slot_layer_bytes;
             assert_eq!(slot % PAGE as u64, 0);
-            assert!((small.global_slot_layer_bytes..small.global_slot_layer_bytes + PAGE as u64)
-                .contains(&slot));
+            assert!(
+                (small.global_slot_layer_bytes..small.global_slot_layer_bytes + PAGE as u64)
+                    .contains(&slot)
+            );
             assert_eq!(l.global_layer_bytes, slot * 4);
             assert_eq!(l.global_side_bytes, slot * 4 * l.n_global as u64);
             let sides = l.swa_side_bytes + l.global_side_bytes + l.ptr_table_bytes;
@@ -1538,7 +1532,11 @@ mod tests {
         let mut kv = GlimmerKvPoolGpu::new_paged(l, &stream)?;
         let step = 26 * PAGE as u64;
         let mapped = |kv: &GlimmerKvPoolGpu| kv.pages.as_ref().unwrap().total_bytes();
-        let free = || barbatos_cuda_sys::mem_info(barbatos_cuda_sys::active_device_id()).unwrap().0;
+        let free = || {
+            barbatos_cuda_sys::mem_info(barbatos_cuda_sys::active_device_id())
+                .unwrap()
+                .0
+        };
         let before = free();
         assert_eq!(mapped(&kv), 0);
 
@@ -1561,7 +1559,11 @@ mod tests {
                 // SAFETY: `part` outlives the sync, and slot 0 has memory for these tokens.
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_h2d_async(
-                        dst as _, part.as_ptr().cast(), n, stream.raw())
+                        dst as _,
+                        part.as_ptr().cast(),
+                        n,
+                        stream.raw(),
+                    )
                 })?;
                 stream.sync()?;
             }
@@ -1569,7 +1571,10 @@ mod tests {
         let first = read_global(&kv, 0, 14_563, &stream);
         kv.map_slot(0, 20_000, &stream)?;
         assert_eq!(mapped(&kv), 2 * step);
-        assert!(read_global(&kv, 0, 14_563, &stream) == first, "growing changed the KV");
+        assert!(
+            read_global(&kv, 0, 14_563, &stream) == first,
+            "growing changed the KV"
+        );
         let grown = read_global(&kv, 0, 20_000, &stream);
 
         // A copy needs memory on both sides and is exact across the page edge.
@@ -1579,23 +1584,38 @@ mod tests {
         kv.map_slot(1, 20_000, &stream)?;
         kv.copy_prefix_from_slot(0, 1, 20_000, &stream)?;
         stream.sync()?;
-        assert!(read_global(&kv, 1, 20_000, &stream) == grown, "the copy differs");
+        assert!(
+            read_global(&kv, 1, 20_000, &stream) == grown,
+            "the copy differs"
+        );
 
         // Shrinking keeps the start and gives the memory back to the GPU.
         assert_eq!(kv.trim_slot(0, 14_563, &stream)?, step);
         assert_eq!(kv.trim_slot(0, 14_563, &stream)?, 0);
-        assert!(read_global(&kv, 0, 14_563, &stream) == first, "shrinking changed the KV");
+        assert!(
+            read_global(&kv, 0, 14_563, &stream) == first,
+            "shrinking changed the KV"
+        );
         assert_eq!(kv.trim_slot(0, 0, &stream)?, step);
-        assert!(read_global(&kv, 1, 20_000, &stream) == grown, "the other slot changed");
+        assert!(
+            read_global(&kv, 1, 20_000, &stream) == grown,
+            "the other slot changed"
+        );
         assert_eq!(mapped(&kv), 2 * step);
         let held = before.saturating_sub(free());
         assert_eq!(kv.trim_slot(1, 0, &stream)?, 2 * step);
-        println!("GPU memory held with 2 steps mapped: {} MiB, after: {} MiB",
-            held >> 20, before.saturating_sub(free()) >> 20);
+        println!(
+            "GPU memory held with 2 steps mapped: {} MiB, after: {} MiB",
+            held >> 20,
+            before.saturating_sub(free()) >> 20
+        );
 
         // The same addresses work again after memory was given back.
         kv.map_slot(0, 32_768, &stream)?;
-        assert_eq!(read_global(&kv, 0, 32_768, &stream).len(), 32_768 * 144 * 26);
+        assert_eq!(
+            read_global(&kv, 0, 32_768, &stream).len(),
+            32_768 * 144 * 26
+        );
         Ok(())
     }
 }

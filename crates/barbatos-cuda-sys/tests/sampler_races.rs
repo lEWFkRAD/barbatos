@@ -64,8 +64,14 @@ fn assert_rescans(rows: &[f32], vocab: usize, k: usize, window: f32, bin: f32) {
         let first = row.iter().filter(|v| **v >= max - window).count();
         let cut = ((max - sorted[k - 1]) / bin).floor() + 1.0;
         let second = row.iter().filter(|v| **v >= max - cut * bin).count();
-        assert!(first > 512, "test data does not trigger the rescan: {first} candidates");
-        assert!(second <= 500, "test data overflows the rescan: {second} candidates");
+        assert!(
+            first > 512,
+            "test data does not trigger the rescan: {first} candidates"
+        );
+        assert!(
+            second <= 500,
+            "test data overflows the rescan: {second} candidates"
+        );
     }
 }
 
@@ -77,9 +83,9 @@ fn repeatable(s: &CudaStream, name: &str, out_bytes: usize, launch: impl Fn(*mut
         download(s, &out)
     };
     let first = run();
-    let digest = first
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3));
+    let digest = first.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3)
+    });
     println!("{name:<44} {digest:016x}");
     for i in 1..REPEATS {
         assert!(run() == first, "{name}: run {i} returned different tokens");
@@ -117,20 +123,47 @@ fn glimmer_softcap_and_sample_is_deterministic() {
     let capped: Vec<f32> = host.iter().map(|x| CAP * (x * MULT / CAP).tanh()).collect();
     assert_rescans(&capped, vocab, 64, 8.0, 0.125);
     let f32s = upload(&s, &host);
-    let bf16s = upload(&s, &host.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<_>>());
+    let bf16s = upload(
+        &s,
+        &host
+            .iter()
+            .map(|x| (x.to_bits() >> 16) as u16)
+            .collect::<Vec<_>>(),
+    );
     for (name, p) in param_sets() {
         let p = upload(&s, &[p]);
         let (r, v) = (rows as i32, vocab as i32);
         // SAFETY: buffers match the documented shapes.
         repeatable(&s, &format!("glimmer f32 {name}"), rows * 4, |out| unsafe {
             ffi::barbatos_glimmer_softcap_and_sample_f32(
-                f32s.as_ptr().cast(), out, r, v, MULT, CAP, p.as_ptr(), s.raw())
+                f32s.as_ptr().cast(),
+                out,
+                r,
+                v,
+                MULT,
+                CAP,
+                p.as_ptr(),
+                s.raw(),
+            )
         });
         // SAFETY: as above.
-        repeatable(&s, &format!("glimmer bf16 {name}"), rows * 4, |out| unsafe {
-            ffi::barbatos_glimmer_softcap_and_sample_bf16(
-                bf16s.as_ptr(), out, r, v, MULT, CAP, p.as_ptr(), s.raw())
-        });
+        repeatable(
+            &s,
+            &format!("glimmer bf16 {name}"),
+            rows * 4,
+            |out| unsafe {
+                ffi::barbatos_glimmer_softcap_and_sample_bf16(
+                    bf16s.as_ptr(),
+                    out,
+                    r,
+                    v,
+                    MULT,
+                    CAP,
+                    p.as_ptr(),
+                    s.raw(),
+                )
+            },
+        );
     }
 }
 
@@ -145,7 +178,14 @@ fn shared_samplers_are_deterministic() {
     assert_rescans(&host, vocab, 64, 8.0, 0.125);
     let logits = upload(&s, &host);
     let (r, v) = (rows as i32, vocab as i32);
-    let g = upload(&s, &[BarbatosGumbelParams { inv_temp: 1.0, per_row: 0, seed: 0x5eed }]);
+    let g = upload(
+        &s,
+        &[BarbatosGumbelParams {
+            inv_temp: 1.0,
+            per_row: 0,
+            seed: 0x5eed,
+        }],
+    );
     // SAFETY: buffers match the documented shapes.
     repeatable(&s, "gumbel", rows * 4, |out| unsafe {
         ffi::barbatos_sample_gumbel_f32(logits.as_ptr().cast(), out, r, v, g.as_ptr(), s.raw())
@@ -170,11 +210,22 @@ fn topk_logits_is_deterministic() {
     let logits = upload(&s, &host);
     let mut probs = upload(&s, &vec![0f32; rows * k]);
     let mut stats = upload(&s, &vec![0f32; rows * 2]);
-    let (probs, stats) = (probs.as_mut_ptr().cast::<f32>(), stats.as_mut_ptr().cast::<f32>());
+    let (probs, stats) = (
+        probs.as_mut_ptr().cast::<f32>(),
+        stats.as_mut_ptr().cast::<f32>(),
+    );
     // SAFETY: buffers match the documented shapes; `stats` holds entropy then margin.
     repeatable(&s, "topk_logits ids", rows * k * 4, |out| unsafe {
         ffi::barbatos_topk_logits_f32(
-            logits.as_ptr().cast(), out, probs, stats, stats.add(rows), rows as i32,
-            vocab as i32, k as i32, s.raw())
+            logits.as_ptr().cast(),
+            out,
+            probs,
+            stats,
+            stats.add(rows),
+            rows as i32,
+            vocab as i32,
+            k as i32,
+            s.raw(),
+        )
     });
 }

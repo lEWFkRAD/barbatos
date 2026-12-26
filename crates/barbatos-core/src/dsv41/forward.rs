@@ -79,9 +79,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{
-    ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, StreamCaptureGuard,
-};
+use barbatos_cuda_sys::{ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, StreamCaptureGuard};
 use barbatos_loader::{DeepSeek41ModelGeometry, IndexMode};
 
 use super::dspark::dspark_v2_enabled;
@@ -538,9 +536,7 @@ impl<'a> ForwardBatch<'a> {
             let mut prev: Option<usize> = None;
             for (k, &r) in sr.iter().enumerate() {
                 if r >= rows {
-                    bail!(
-                        "ForwardBatch: sample_rows[{k}] = {r} out of range for {rows} rows"
-                    );
+                    bail!("ForwardBatch: sample_rows[{k}] = {r} out of range for {rows} rows");
                 }
                 if let Some(p) = prev {
                     if r <= p {
@@ -561,7 +557,10 @@ impl<'a> ForwardBatch<'a> {
                 bail!("ForwardBatch: session step {si} has no tokens");
             }
             if step.pos0 < 0 {
-                bail!("ForwardBatch: session step {si} has negative pos0 {}", step.pos0);
+                bail!(
+                    "ForwardBatch: session step {si} has negative pos0 {}",
+                    step.pos0
+                );
             }
             let n = step.tokens.len();
             if cursor + n > rows {
@@ -634,9 +633,7 @@ pub fn max_layer_for_batch(
     if !policy.enabled || policy.no_prompt_skip || prompt_skip_disabled_by_env() {
         return n_layers;
     }
-    if batch.engram_steps.is_empty()
-        || policy.prompt_ends.len() != batch.engram_steps.len()
-    {
+    if batch.engram_steps.is_empty() || policy.prompt_ends.len() != batch.engram_steps.len() {
         return n_layers;
     }
     let tail = policy.tail_tokens as i64;
@@ -697,20 +694,17 @@ fn gemm_preq(
     in_dim: usize,
     stream: &CudaStream,
 ) -> Result<()> {
-    check_rc(
-        "barbatos_q8_0_soa_gemm_preq_f32",
-        unsafe {
-            ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                cvoid(w),
-                cvoid(q8),
-                out,
-                rows as i32,
-                out_dim as i32,
-                in_dim as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_q8_0_soa_gemm_preq_f32", unsafe {
+        ffi::barbatos_q8_0_soa_gemm_preq_f32(
+            cvoid(w),
+            cvoid(q8),
+            out,
+            rows as i32,
+            out_dim as i32,
+            in_dim as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Rung-6 native Blackwell NVFP4 dense GEMM against a 36-byte Q8_1 activation.
@@ -725,21 +719,18 @@ fn gemm_nvfp4_preq(
     in_dim: usize,
     stream: &CudaStream,
 ) -> Result<()> {
-    check_rc(
-        "dsv41_nvfp4_gemm_f32",
-        unsafe {
-            ffi::dsv41_nvfp4_gemm_f32(
-                cvoid(w),
-                gscale,
-                cvoid(q8_36b),
-                out,
-                rows as i32,
-                out_dim as i32,
-                in_dim as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("dsv41_nvfp4_gemm_f32", unsafe {
+        ffi::dsv41_nvfp4_gemm_f32(
+            cvoid(w),
+            gscale,
+            cvoid(q8_36b),
+            out,
+            rows as i32,
+            out_dim as i32,
+            in_dim as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Quantize f32 activations into 36-byte GGML `block_q8_1` rows for the NVFP4 path.
@@ -751,18 +742,9 @@ fn quantize_q8_1_36b(
     dim: usize,
     stream: &CudaStream,
 ) -> Result<()> {
-    check_rc(
-        "dsv41_quantize_q8_1_36b_f32",
-        unsafe {
-            ffi::dsv41_quantize_q8_1_36b_f32(
-                x,
-                dst.as_mut_ptr(),
-                rows as i32,
-                dim as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("dsv41_quantize_q8_1_36b_f32", unsafe {
+        ffi::dsv41_quantize_q8_1_36b_f32(x, dst.as_mut_ptr(), rows as i32, dim as i32, stream.raw())
+    })
 }
 
 /// Rotate the last 64 dims of every head of `q` (`[rows, n_head, head_dim]`,
@@ -805,21 +787,18 @@ fn apply_q_rope_gpu(
     rope_freq_dev: *const f32,
     stream: &CudaStream,
 ) -> Result<()> {
-    check_rc(
-        "dsv41_q_rope_inplace_f32",
-        unsafe {
-            ffi::dsv41_q_rope_inplace_f32(
-                f32m(&mut scratch.q_full),
-                scratch.positions_dev.as_ptr() as *const i32,
-                rope_freq_dev,
-                rows as i32,
-                n_head as i32,
-                head_dim as i32,
-                DSV41_ROPE_DIMS as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("dsv41_q_rope_inplace_f32", unsafe {
+        ffi::dsv41_q_rope_inplace_f32(
+            f32m(&mut scratch.q_full),
+            scratch.positions_dev.as_ptr() as *const i32,
+            rope_freq_dev,
+            rows as i32,
+            n_head as i32,
+            head_dim as i32,
+            DSV41_ROPE_DIMS as i32,
+            stream.raw(),
+        )
+    })
 }
 
 #[inline]
@@ -856,31 +835,25 @@ impl<'a> ForwardCore<'a> {
         let geom = &self.weights.geometry;
         let h = geom.n_embd;
         let scratch = &mut *self.scratch;
-        check_rc(
-            "barbatos_embed_bf16_f32",
-            unsafe {
-                ffi::barbatos_embed_bf16_f32(
-                    self.weights.token_embd.as_ptr() as *const u16,
-                    scratch.tokens_dev.as_ptr() as *const i32,
-                    f32m(&mut scratch.emb),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "dsv41_hc_expand_f32",
-            unsafe {
-                ffi::dsv41_hc_expand_f32(
-                    f32p(&scratch.emb),
-                    f32m(&mut scratch.streams_a),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )
+        check_rc("barbatos_embed_bf16_f32", unsafe {
+            ffi::barbatos_embed_bf16_f32(
+                self.weights.token_embd.as_ptr() as *const u16,
+                scratch.tokens_dev.as_ptr() as *const i32,
+                f32m(&mut scratch.emb),
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("dsv41_hc_expand_f32", unsafe {
+            ffi::dsv41_hc_expand_f32(
+                f32p(&scratch.emb),
+                f32m(&mut scratch.streams_a),
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })
     }
 
     /// Layer `l` from its Engram gate-add through attention, compressor /
@@ -923,19 +896,16 @@ impl<'a> ForwardCore<'a> {
                 other => bail!("layer {layer}: unsupported engram slot {other}"),
             };
             let rows_f32_ptr = f32m(&mut scratch.engram_rows_f32);
-            check_rc(
-                "dsv41_engram_rows_to_f32",
-                unsafe {
-                    ffi::dsv41_engram_rows_to_f32(
-                        raw_ptr,
-                        super::scratch::DSV41_ENGRAM_ROW_BYTES as i32,
-                        20, // DSV41_ENGRAM_TYPE_IQ4_NL
-                        expected_rows as i32,
-                        rows_f32_ptr,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_engram_rows_to_f32", unsafe {
+                ffi::dsv41_engram_rows_to_f32(
+                    raw_ptr,
+                    super::scratch::DSV41_ENGRAM_ROW_BYTES as i32,
+                    20, // DSV41_ENGRAM_TYPE_IQ4_NL
+                    expected_rows as i32,
+                    rows_f32_ptr,
+                    stream_a.raw(),
+                )
+            })?;
             let engram_kv_w = lw
                 .engram_kv
                 .as_ref()
@@ -965,18 +935,15 @@ impl<'a> ForwardCore<'a> {
                     stream_a,
                 )?;
             } else {
-                check_rc(
-                    "barbatos_quantize_q8_1_f32(engram)",
-                    unsafe {
-                        ffi::barbatos_quantize_q8_1_f32(
-                            rows_f32_ptr,
-                            scratch.q8_engram.as_mut_ptr(),
-                            rows as i32,
-                            engram_in_dim as i32,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_quantize_q8_1_f32(engram)", unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        rows_f32_ptr,
+                        scratch.q8_engram.as_mut_ptr(),
+                        rows as i32,
+                        engram_in_dim as i32,
+                        stream_a.raw(),
+                    )
+                })?;
                 gemm_preq(
                     engram_kv_w,
                     &scratch.q8_engram,
@@ -988,21 +955,18 @@ impl<'a> ForwardCore<'a> {
                 )?;
             }
             let cur_ptr = f32m(&mut scratch.streams_a);
-            check_rc(
-                "dsv41_engram_gate_add_f32",
-                unsafe {
-                    ffi::dsv41_engram_gate_add_f32(
-                        kv_out_ptr,
-                        f32p(engram_gate),
-                        f32p(&scratch.engram_keep),
-                        cur_ptr,
-                        rows as i32,
-                        h as i32,
-                        geom.rms_eps,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_engram_gate_add_f32", unsafe {
+                ffi::dsv41_engram_gate_add_f32(
+                    kv_out_ptr,
+                    f32p(engram_gate),
+                    f32p(&scratch.engram_keep),
+                    cur_ptr,
+                    rows as i32,
+                    h as i32,
+                    geom.rms_eps,
+                    stream_a.raw(),
+                )
+            })?;
             mark_stage(&mut prof, STAGE_ENGRAM);
         }
 
@@ -1024,24 +988,19 @@ impl<'a> ForwardCore<'a> {
                         // `tap_buf[row*3*h + slot*h]` (single graph-capturable
                         // launch per target layer).
                         let out_stride = (3 * h) as i32;
-                        check_rc(
-                            "barbatos_dspark_tap_hc_mean_f32",
-                            unsafe {
-                                ffi::barbatos_dspark_tap_hc_mean_f32(
-                                    f32p(&scratch.streams_a),
-                                    rows as i32,
-                                    h as i32,
-                                    f32m(&mut scratch.dspark_tap_buf),
-                                    out_stride,
-                                    dslot as i32,
-                                    stream_a.raw(),
-                                )
-                            },
-                        )?;
+                        check_rc("barbatos_dspark_tap_hc_mean_f32", unsafe {
+                            ffi::barbatos_dspark_tap_hc_mean_f32(
+                                f32p(&scratch.streams_a),
+                                rows as i32,
+                                h as i32,
+                                f32m(&mut scratch.dspark_tap_buf),
+                                out_stride,
+                                dslot as i32,
+                                stream_a.raw(),
+                            )
+                        })?;
                     } else {
-                    check_rc(
-                        "dsv41_hc_pre_f32(dspark_tap)",
-                        unsafe {
+                        check_rc("dsv41_hc_pre_f32(dspark_tap)", unsafe {
                             ffi::dsv41_hc_pre_f32(
                                 f32m(&mut scratch.streams_a),
                                 f32p(&scratch.dspark_tap_coef),
@@ -1051,26 +1010,22 @@ impl<'a> ForwardCore<'a> {
                                 h as i32,
                                 stream_a.raw(),
                             )
-                        },
-                    )?;
-                    let row_bytes = h * 4;
-                    let tap_base = scratch.dspark_tap_buf.as_mut_ptr() as *mut u8;
-                    let src_base = scratch.x_vec.as_ptr() as *const u8;
-                    for r in 0..rows {
-                        let dst_off = (r * 3 + dslot) * row_bytes;
-                        let src_off = r * row_bytes;
-                        check_rc(
-                            "barbatos_cuda_memcpy_d2d_async(dspark_tap)",
-                            unsafe {
+                        })?;
+                        let row_bytes = h * 4;
+                        let tap_base = scratch.dspark_tap_buf.as_mut_ptr() as *mut u8;
+                        let src_base = scratch.x_vec.as_ptr() as *const u8;
+                        for r in 0..rows {
+                            let dst_off = (r * 3 + dslot) * row_bytes;
+                            let src_off = r * row_bytes;
+                            check_rc("barbatos_cuda_memcpy_d2d_async(dspark_tap)", unsafe {
                                 ffi::barbatos_cuda_memcpy_d2d_async(
                                     tap_base.add(dst_off) as *mut c_void,
                                     src_base.add(src_off) as *const c_void,
                                     row_bytes,
                                     stream_a.raw(),
                                 )
-                            },
-                        )?;
-                    }
+                            })?;
+                        }
                     }
                 }
             }
@@ -1079,25 +1034,22 @@ impl<'a> ForwardCore<'a> {
         // 3b. Attention sublayer: Sinkhorn-20 mHC mixes + collapse.
         let cur_ptr = f32m(&mut scratch.streams_a);
         let other_ptr = f32m(&mut scratch.streams_b);
-        check_rc(
-            "dsv41_hc_mixes_f32(attn)",
-            unsafe {
-                ffi::dsv41_hc_mixes_f32(
-                    cur_ptr,
-                    f32p(&lw.hc_attn_fn),
-                    f32p(&lw.hc_attn_scale),
-                    f32p(&lw.hc_attn_base),
-                    f32m(&mut scratch.hc_ws),
-                    f32m(&mut scratch.hc_coef_attn),
-                    rows as i32,
-                    h as i32,
-                    geom.rms_eps,
-                    DSV41_HC_EPS,
-                    geom.hc_sinkhorn_iters as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_hc_mixes_f32(attn)", unsafe {
+            ffi::dsv41_hc_mixes_f32(
+                cur_ptr,
+                f32p(&lw.hc_attn_fn),
+                f32p(&lw.hc_attn_scale),
+                f32p(&lw.hc_attn_base),
+                f32m(&mut scratch.hc_ws),
+                f32m(&mut scratch.hc_coef_attn),
+                rows as i32,
+                h as i32,
+                geom.rms_eps,
+                DSV41_HC_EPS,
+                geom.hc_sinkhorn_iters as i32,
+                stream_a.raw(),
+            )
+        })?;
         // DeepSeek-V4.1 single-pass mHC collapse rule (Basalt session.cpp:1371-1377,
         // hc_parity.cpp:251-263):
         // - Layer 0 attention collapses stream 0 directly (`scratch.emb`, since
@@ -1107,89 +1059,71 @@ impl<'a> ForwardCore<'a> {
         let attn_x_ptr = if layer == 0 {
             f32p(&scratch.emb)
         } else {
-            check_rc(
-                "dsv41_hc_pre_f32(attn)",
-                unsafe {
-                    ffi::dsv41_hc_pre_f32(
-                        cur_ptr,
-                        f32p(&scratch.hc_coef_ffn),
-                        DSV41_HC_COEF as i32,
-                        f32m(&mut scratch.x_vec),
-                        rows as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_hc_pre_f32(attn)", unsafe {
+                ffi::dsv41_hc_pre_f32(
+                    cur_ptr,
+                    f32p(&scratch.hc_coef_ffn),
+                    DSV41_HC_COEF as i32,
+                    f32m(&mut scratch.x_vec),
+                    rows as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            })?;
             f32p(&scratch.x_vec)
         };
         mark_stage(&mut prof, STAGE_MHC);
-        check_rc(
-            "barbatos_rmsnorm_f32(attn)",
-            unsafe {
-                ffi::barbatos_rmsnorm_f32(
-                    attn_x_ptr,
-                    f32p(&lw.attn_norm),
-                    f32m(&mut scratch.x_norm),
-                    rows as i32,
-                    h as i32,
-                    geom.rms_eps,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_quantize_q8_1_f32(attn)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.x_norm),
-                    scratch.q8_h.as_mut_ptr(),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_q8_0_soa_gemm_preq_f32(q_a)",
-            unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    cvoid(&lw.attn_q_a),
-                    cvoid(&scratch.q8_h),
-                    f32m(&mut scratch.q_latent),
-                    rows as i32,
-                    q_lora as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_rmsnorm_f32(q_a_norm)",
-            unsafe {
-                ffi::barbatos_rmsnorm_f32(
-                    f32p(&scratch.q_latent),
-                    f32p(&lw.attn_q_a_norm),
-                    f32m(&mut scratch.q_a_normed),
-                    rows as i32,
-                    q_lora as i32,
-                    geom.rms_eps,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_quantize_q8_1_f32(q_a_norm)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.q_a_normed),
-                    scratch.q8_qlora.as_mut_ptr(),
-                    rows as i32,
-                    q_lora as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_rmsnorm_f32(attn)", unsafe {
+            ffi::barbatos_rmsnorm_f32(
+                attn_x_ptr,
+                f32p(&lw.attn_norm),
+                f32m(&mut scratch.x_norm),
+                rows as i32,
+                h as i32,
+                geom.rms_eps,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("barbatos_quantize_q8_1_f32(attn)", unsafe {
+            ffi::barbatos_quantize_q8_1_f32(
+                f32p(&scratch.x_norm),
+                scratch.q8_h.as_mut_ptr(),
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("barbatos_q8_0_soa_gemm_preq_f32(q_a)", unsafe {
+            ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                cvoid(&lw.attn_q_a),
+                cvoid(&scratch.q8_h),
+                f32m(&mut scratch.q_latent),
+                rows as i32,
+                q_lora as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("barbatos_rmsnorm_f32(q_a_norm)", unsafe {
+            ffi::barbatos_rmsnorm_f32(
+                f32p(&scratch.q_latent),
+                f32p(&lw.attn_q_a_norm),
+                f32m(&mut scratch.q_a_normed),
+                rows as i32,
+                q_lora as i32,
+                geom.rms_eps,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("barbatos_quantize_q8_1_f32(q_a_norm)", unsafe {
+            ffi::barbatos_quantize_q8_1_f32(
+                f32p(&scratch.q_a_normed),
+                scratch.q8_qlora.as_mut_ptr(),
+                rows as i32,
+                q_lora as i32,
+                stream_a.raw(),
+            )
+        })?;
         if nvfp4_dense {
             quantize_q8_1_36b(
                 f32p(&scratch.q_a_normed),
@@ -1223,38 +1157,32 @@ impl<'a> ForwardCore<'a> {
         apply_q_rope_gpu(scratch, rows, n_head, head_dim, rope_dev_ptr, stream_a)?;
 
         // KV latent + SWA-128 ring write.
-        check_rc(
-            "barbatos_q8_0_soa_gemm_preq_f32(attn_kv)",
-            unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    cvoid(&lw.attn_kv),
-                    cvoid(&scratch.q8_h),
-                    f32m(&mut scratch.kv_raw),
-                    rows as i32,
-                    head_dim as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "dsv41_kv_window_write_f32",
-            unsafe {
-                ffi::dsv41_kv_window_write_f32(
-                    f32p(&scratch.kv_raw),
-                    f32p(&lw.kv_norm),
-                    scratch.slot_ids_dev.as_ptr() as *const i32,
-                    scratch.positions_dev.as_ptr() as *const i32,
-                    self.weights.kv_pool.slot_swa_ptrs(layer),
-                    rows as i32,
-                    geom.rms_eps,
-                    rope_dev_ptr,
-                    std::ptr::null_mut(),
-                    fp8_flag,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_q8_0_soa_gemm_preq_f32(attn_kv)", unsafe {
+            ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                cvoid(&lw.attn_kv),
+                cvoid(&scratch.q8_h),
+                f32m(&mut scratch.kv_raw),
+                rows as i32,
+                head_dim as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("dsv41_kv_window_write_f32", unsafe {
+            ffi::dsv41_kv_window_write_f32(
+                f32p(&scratch.kv_raw),
+                f32p(&lw.kv_norm),
+                scratch.slot_ids_dev.as_ptr() as *const i32,
+                scratch.positions_dev.as_ptr() as *const i32,
+                self.weights.kv_pool.slot_swa_ptrs(layer),
+                rows as i32,
+                geom.rms_eps,
+                rope_dev_ptr,
+                std::ptr::null_mut(),
+                fp8_flag,
+                stream_a.raw(),
+            )
+        })?;
 
         // 3c. Compressor + index key write on the 4 cache-owning layers.
         if entry.owns_cache {
@@ -1269,39 +1197,32 @@ impl<'a> ForwardCore<'a> {
                 .attn_compressor_norm
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing attn_compressor_norm"))?;
-            check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(compressor_kv)",
-                unsafe {
+            check_rc("barbatos_q8_0_soa_gemm_preq_f32(compressor_kv)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    cvoid(comp_kv),
+                    cvoid(&scratch.q8_h),
+                    f32m(&mut scratch.ckv),
+                    rows as i32,
+                    head_dim as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            })?;
+            let csc_ptr: *const f32 = if ratio == 2 {
+                let comp_gate = lw.attn_compressor_gate.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer}: missing attn_compressor_gate")
+                })?;
+                check_rc("barbatos_q8_0_soa_gemm_preq_f32(compressor_gate)", unsafe {
                     ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        cvoid(comp_kv),
+                        cvoid(comp_gate),
                         cvoid(&scratch.q8_h),
-                        f32m(&mut scratch.ckv),
+                        f32m(&mut scratch.csc),
                         rows as i32,
                         head_dim as i32,
                         h as i32,
                         stream_a.raw(),
                     )
-                },
-            )?;
-            let csc_ptr: *const f32 = if ratio == 2 {
-                let comp_gate = lw
-                    .attn_compressor_gate
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing attn_compressor_gate"))?;
-                check_rc(
-                    "barbatos_q8_0_soa_gemm_preq_f32(compressor_gate)",
-                    unsafe {
-                        ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                            cvoid(comp_gate),
-                            cvoid(&scratch.q8_h),
-                            f32m(&mut scratch.csc),
-                            rows as i32,
-                            head_dim as i32,
-                            h as i32,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+                })?;
                 f32p(&scratch.csc)
             } else {
                 std::ptr::null()
@@ -1309,30 +1230,27 @@ impl<'a> ForwardCore<'a> {
             let comp_base = scratch.comp_ws.as_mut_ptr() as *mut u8;
             let comp_pre = comp_base as *mut f32;
             let row_of = unsafe { comp_base.add(scratch.comp_row_of_offset()) as *mut i32 };
-            check_rc(
-                "dsv41_compress_kv_write_f32",
-                unsafe {
-                    ffi::dsv41_compress_kv_write_f32(
-                        f32p(&scratch.ckv),
-                        csc_ptr,
-                        f32p(comp_norm),
-                        scratch.slot_ids_dev.as_ptr() as *const i32,
-                        scratch.positions_dev.as_ptr() as *const i32,
-                        self.weights.kv_pool.slot_kv_ptrs(kv_idx),
-                        self.weights.kv_pool.slot_state_kv_ptrs(kv_idx),
-                        self.weights.kv_pool.slot_state_score_ptrs(kv_idx),
-                        comp_pre,
-                        row_of,
-                        rows as i32,
-                        self.weights.kv_pool.max_slots as i32,
-                        ratio,
-                        geom.rms_eps,
-                        rope_dev_ptr,
-                        fp8_flag,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_compress_kv_write_f32", unsafe {
+                ffi::dsv41_compress_kv_write_f32(
+                    f32p(&scratch.ckv),
+                    csc_ptr,
+                    f32p(comp_norm),
+                    scratch.slot_ids_dev.as_ptr() as *const i32,
+                    scratch.positions_dev.as_ptr() as *const i32,
+                    self.weights.kv_pool.slot_kv_ptrs(kv_idx),
+                    self.weights.kv_pool.slot_state_kv_ptrs(kv_idx),
+                    self.weights.kv_pool.slot_state_score_ptrs(kv_idx),
+                    comp_pre,
+                    row_of,
+                    rows as i32,
+                    self.weights.kv_pool.max_slots as i32,
+                    ratio,
+                    geom.rms_eps,
+                    rope_dev_ptr,
+                    fp8_flag,
+                    stream_a.raw(),
+                )
+            })?;
             let idx_k = lw
                 .indexer_attn_k
                 .as_ref()
@@ -1341,27 +1259,24 @@ impl<'a> ForwardCore<'a> {
                 .indexer_k_norm
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing indexer_k_norm"))?;
-            check_rc(
-                "dsv41_index_key_write_f32",
-                unsafe {
-                    ffi::dsv41_index_key_write_f32(
-                        comp_pre,
-                        row_of,
-                        scratch.slot_ids_dev.as_ptr() as *const i32,
-                        scratch.positions_dev.as_ptr() as *const i32,
-                        self.weights.kv_pool.slot_ik_ptrs(kv_idx),
-                        idx_k.as_ptr(),
-                        1, // BF16 [128, 512]
-                        f32p(idx_k_norm),
-                        rows as i32,
-                        ratio,
-                        geom.rms_eps,
-                        rope_dev_ptr,
-                        fp8_flag,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_index_key_write_f32", unsafe {
+                ffi::dsv41_index_key_write_f32(
+                    comp_pre,
+                    row_of,
+                    scratch.slot_ids_dev.as_ptr() as *const i32,
+                    scratch.positions_dev.as_ptr() as *const i32,
+                    self.weights.kv_pool.slot_ik_ptrs(kv_idx),
+                    idx_k.as_ptr(),
+                    1, // BF16 [128, 512]
+                    f32p(idx_k_norm),
+                    rows as i32,
+                    ratio,
+                    geom.rms_eps,
+                    rope_dev_ptr,
+                    fp8_flag,
+                    stream_a.raw(),
+                )
+            })?;
         }
 
         // 3d. Lightning indexer (8 passes: layers 2, 8, 14, 20, 24, 28, 32, 36).
@@ -1377,47 +1292,38 @@ impl<'a> ForwardCore<'a> {
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing indexer_proj"))?;
             let kv_idx = kv_source_index(geom, layer)
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: no indexer kv source"))?;
-            check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(indexer_q_b)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        cvoid(idx_q_b),
-                        cvoid(&scratch.q8_qlora),
-                        f32m(&mut scratch.idx_q),
-                        rows as i32,
-                        (idx_heads * idx_dim) as i32,
-                        q_lora as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-            check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(indexer_proj)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        cvoid(idx_proj),
-                        cvoid(&scratch.q8_h),
-                        f32m(&mut scratch.idx_iw),
-                        rows as i32,
-                        idx_heads as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-            check_rc(
-                "dsv41_idx_rope_round_f32",
-                unsafe {
-                    ffi::dsv41_idx_rope_round_f32(
-                        f32m(&mut scratch.idx_q),
-                        scratch.positions_dev.as_ptr() as *const i32,
-                        rows as i32,
-                        f32p(&scratch.rope_freq_comp),
-                        fp8_flag,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_q8_0_soa_gemm_preq_f32(indexer_q_b)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    cvoid(idx_q_b),
+                    cvoid(&scratch.q8_qlora),
+                    f32m(&mut scratch.idx_q),
+                    rows as i32,
+                    (idx_heads * idx_dim) as i32,
+                    q_lora as i32,
+                    stream_a.raw(),
+                )
+            })?;
+            check_rc("barbatos_q8_0_soa_gemm_preq_f32(indexer_proj)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    cvoid(idx_proj),
+                    cvoid(&scratch.q8_h),
+                    f32m(&mut scratch.idx_iw),
+                    rows as i32,
+                    idx_heads as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            })?;
+            check_rc("dsv41_idx_rope_round_f32", unsafe {
+                ffi::dsv41_idx_rope_round_f32(
+                    f32m(&mut scratch.idx_q),
+                    scratch.positions_dev.as_ptr() as *const i32,
+                    rows as i32,
+                    f32p(&scratch.rope_freq_comp),
+                    fp8_flag,
+                    stream_a.raw(),
+                )
+            })?;
             let ratio = entry.compress_ratio as i32;
             let score_cap = scratch.score_cap as i32;
             let n_blk = scratch.n_blk as i32;
@@ -1425,113 +1331,95 @@ impl<'a> ForwardCore<'a> {
             let w_scale = 1.0f32 / ((idx_heads * idx_dim) as f32).sqrt();
 
             let blk_ok_ptr: *const u8 = if entry.index_mode == IndexMode::Level2 {
-                check_rc(
-                    "dsv41_idx_mark_blocks_f32",
-                    unsafe {
-                        ffi::dsv41_idx_mark_blocks_f32(
-                            scratch.idx_cand.as_ptr() as *const i32,
-                            scratch.idx_cand_n.as_ptr() as *const i32,
-                            rows as i32,
-                            n_blk,
-                            scratch.positions_dev.as_ptr() as *const i32,
-                            score_cap,
-                            ratio,
-                            block_size,
-                            scratch.idx_blk_ok.as_mut_ptr() as *mut u8,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+                check_rc("dsv41_idx_mark_blocks_f32", unsafe {
+                    ffi::dsv41_idx_mark_blocks_f32(
+                        scratch.idx_cand.as_ptr() as *const i32,
+                        scratch.idx_cand_n.as_ptr() as *const i32,
+                        rows as i32,
+                        n_blk,
+                        scratch.positions_dev.as_ptr() as *const i32,
+                        score_cap,
+                        ratio,
+                        block_size,
+                        scratch.idx_blk_ok.as_mut_ptr() as *mut u8,
+                        stream_a.raw(),
+                    )
+                })?;
                 scratch.idx_blk_ok.as_ptr() as *const u8
             } else {
                 std::ptr::null()
             };
-            check_rc(
-                "dsv41_idx_score_f32",
-                unsafe {
-                    ffi::dsv41_idx_score_f32(
-                        f32p(&scratch.idx_q),
-                        f32p(&scratch.idx_iw),
+            check_rc("dsv41_idx_score_f32", unsafe {
+                ffi::dsv41_idx_score_f32(
+                    f32p(&scratch.idx_q),
+                    f32p(&scratch.idx_iw),
+                    scratch.positions_dev.as_ptr() as *const i32,
+                    scratch.slot_ids_dev.as_ptr() as *const i32,
+                    self.weights.kv_pool.slot_ik_ptrs(kv_idx),
+                    rows as i32,
+                    score_cap,
+                    ratio,
+                    block_size,
+                    blk_ok_ptr,
+                    if blk_ok_ptr.is_null() { 0 } else { n_blk },
+                    w_scale,
+                    f32m(&mut scratch.idx_scores),
+                    fp8_flag,
+                    stream_a.raw(),
+                )
+            })?;
+            // Top-512 compressed rows for every indexer mode.
+            check_rc("dsv41_idx_topk_f32(rows)", unsafe {
+                ffi::dsv41_idx_topk_f32(
+                    f32p(&scratch.idx_scores),
+                    score_cap,
+                    idx_topk as i32,
+                    scratch.idx_sel.as_mut_ptr() as *mut i32,
+                    idx_topk as i32,
+                    scratch.idx_sel_n.as_mut_ptr() as *mut i32,
+                    scratch.positions_dev.as_ptr() as *const i32,
+                    rows as i32,
+                    ratio,
+                    0,
+                    stream_a.raw(),
+                )
+            })?;
+            if entry.index_mode == IndexMode::Level1 {
+                // Candidate blocks of 8 rows, newest block pinned by the kernel.
+                check_rc("dsv41_idx_block_max_f32", unsafe {
+                    ffi::dsv41_idx_block_max_f32(
+                        f32p(&scratch.idx_scores),
                         scratch.positions_dev.as_ptr() as *const i32,
-                        scratch.slot_ids_dev.as_ptr() as *const i32,
-                        self.weights.kv_pool.slot_ik_ptrs(kv_idx),
                         rows as i32,
                         score_cap,
                         ratio,
                         block_size,
-                        blk_ok_ptr,
-                        if blk_ok_ptr.is_null() { 0 } else { n_blk },
-                        w_scale,
-                        f32m(&mut scratch.idx_scores),
-                        fp8_flag,
+                        f32m(&mut scratch.idx_bscore),
                         stream_a.raw(),
                     )
-                },
-            )?;
-            // Top-512 compressed rows for every indexer mode.
-            check_rc(
-                "dsv41_idx_topk_f32(rows)",
-                unsafe {
+                })?;
+                let k_blocks = cand_blocks.min(DSV41_CAND_BLOCKS);
+                check_rc("dsv41_idx_topk_f32(blocks)", unsafe {
                     ffi::dsv41_idx_topk_f32(
-                        f32p(&scratch.idx_scores),
-                        score_cap,
-                        idx_topk as i32,
-                        scratch.idx_sel.as_mut_ptr() as *mut i32,
-                        idx_topk as i32,
-                        scratch.idx_sel_n.as_mut_ptr() as *mut i32,
+                        f32p(&scratch.idx_bscore),
+                        n_blk,
+                        k_blocks as i32,
+                        scratch.idx_cand.as_mut_ptr() as *mut i32,
+                        DSV41_CAND_BLOCKS as i32,
+                        scratch.idx_cand_n.as_mut_ptr() as *mut i32,
                         scratch.positions_dev.as_ptr() as *const i32,
                         rows as i32,
                         ratio,
-                        0,
+                        block_size,
                         stream_a.raw(),
                     )
-                },
-            )?;
-            if entry.index_mode == IndexMode::Level1 {
-                // Candidate blocks of 8 rows, newest block pinned by the kernel.
-                check_rc(
-                    "dsv41_idx_block_max_f32",
-                    unsafe {
-                        ffi::dsv41_idx_block_max_f32(
-                            f32p(&scratch.idx_scores),
-                            scratch.positions_dev.as_ptr() as *const i32,
-                            rows as i32,
-                            score_cap,
-                            ratio,
-                            block_size,
-                            f32m(&mut scratch.idx_bscore),
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
-                let k_blocks = cand_blocks.min(DSV41_CAND_BLOCKS);
-                check_rc(
-                    "dsv41_idx_topk_f32(blocks)",
-                    unsafe {
-                        ffi::dsv41_idx_topk_f32(
-                            f32p(&scratch.idx_bscore),
-                            n_blk,
-                            k_blocks as i32,
-                            scratch.idx_cand.as_mut_ptr() as *mut i32,
-                            DSV41_CAND_BLOCKS as i32,
-                            scratch.idx_cand_n.as_mut_ptr() as *mut i32,
-                            scratch.positions_dev.as_ptr() as *const i32,
-                            rows as i32,
-                            ratio,
-                            block_size,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+                })?;
             }
         }
 
         // 3e. Sparse MQA over the SWA-128 ring + selected compressed rows.
         let (n_sel, sel_ptr) = if entry.uses_compressed_kv {
-            (
-                idx_topk as i32,
-                scratch.idx_sel.as_ptr() as *const i32,
-            )
+            (idx_topk as i32, scratch.idx_sel.as_ptr() as *const i32)
         } else {
             (0, std::ptr::null())
         };
@@ -1543,61 +1431,52 @@ impl<'a> ForwardCore<'a> {
         let kv_idx = kv_source_index(geom, layer).unwrap_or(0);
         let kv_ptrs = self.weights.kv_pool.slot_kv_ptrs(kv_idx);
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
-        check_rc(
-            "dsv41_sparse_mqa_f32",
-            unsafe {
-                ffi::dsv41_sparse_mqa_f32(
-                    f32p(&scratch.q_full),
-                    self.weights.kv_pool.slot_swa_ptrs(layer),
-                    kv_ptrs,
-                    scratch.slot_ids_dev.as_ptr() as *const i32,
-                    scratch.positions_dev.as_ptr() as *const i32,
-                    sel_ptr,
-                    std::ptr::null(),
-                    rows as i32,
-                    n_sel,
-                    mqa_ratio,
-                    f32p(&lw.attn_sinks),
-                    attn_scale,
-                    rope_dev_ptr,
-                    1.0, // rope_mscale
-                    f32m(&mut scratch.attn_out),
-                    f32m(&mut scratch.sparse_mqa_ws),
-                    if fp8 { 0 } else { 1 },
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_sparse_mqa_f32", unsafe {
+            ffi::dsv41_sparse_mqa_f32(
+                f32p(&scratch.q_full),
+                self.weights.kv_pool.slot_swa_ptrs(layer),
+                kv_ptrs,
+                scratch.slot_ids_dev.as_ptr() as *const i32,
+                scratch.positions_dev.as_ptr() as *const i32,
+                sel_ptr,
+                std::ptr::null(),
+                rows as i32,
+                n_sel,
+                mqa_ratio,
+                f32p(&lw.attn_sinks),
+                attn_scale,
+                rope_dev_ptr,
+                1.0, // rope_mscale
+                f32m(&mut scratch.attn_out),
+                f32m(&mut scratch.sparse_mqa_ws),
+                if fp8 { 0 } else { 1 },
+                stream_a.raw(),
+            )
+        })?;
 
         // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA / Rung-6 NVFP4).
         mark_stage(&mut prof, STAGE_MQA);
         if nvfp4_dense {
-            check_rc(
-                "dsv41_nvfp4_attn_out_grouped_a_f32",
-                unsafe {
-                    ffi::dsv41_nvfp4_attn_out_grouped_a_f32(
-                        f32p(&scratch.attn_out),
-                        cvoid(&lw.attn_output_a),
-                        lw.attn_output_a_gscale,
-                        f32m(&mut scratch.attn_oa),
-                        rows as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_nvfp4_attn_out_grouped_a_f32", unsafe {
+                ffi::dsv41_nvfp4_attn_out_grouped_a_f32(
+                    f32p(&scratch.attn_out),
+                    cvoid(&lw.attn_output_a),
+                    lw.attn_output_a_gscale,
+                    f32m(&mut scratch.attn_oa),
+                    rows as i32,
+                    stream_a.raw(),
+                )
+            })?;
         } else {
-            check_rc(
-                "dsv41_attn_out_grouped_a_q8_0_soa_f32",
-                unsafe {
-                    ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
-                        f32p(&scratch.attn_out),
-                        cvoid(&lw.attn_output_a),
-                        f32m(&mut scratch.attn_oa),
-                        rows as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_attn_out_grouped_a_q8_0_soa_f32", unsafe {
+                ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
+                    f32p(&scratch.attn_out),
+                    cvoid(&lw.attn_output_a),
+                    f32m(&mut scratch.attn_oa),
+                    rows as i32,
+                    stream_a.raw(),
+                )
+            })?;
         }
         if nvfp4_dense {
             quantize_q8_1_36b(
@@ -1618,18 +1497,15 @@ impl<'a> ForwardCore<'a> {
                 stream_a,
             )?;
         } else {
-            check_rc(
-                "barbatos_quantize_q8_1_f32(attn_oa)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        f32p(&scratch.attn_oa),
-                        scratch.q8_oa.as_mut_ptr(),
-                        rows as i32,
-                        scratch.o_width as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_quantize_q8_1_f32(attn_oa)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    f32p(&scratch.attn_oa),
+                    scratch.q8_oa.as_mut_ptr(),
+                    rows as i32,
+                    scratch.o_width as i32,
+                    stream_a.raw(),
+                )
+            })?;
             gemm_preq(
                 &lw.attn_output_b,
                 &scratch.q8_oa,
@@ -1642,75 +1518,63 @@ impl<'a> ForwardCore<'a> {
         }
 
         // 3g. mHC post for attention, ping-pong to the other stream buffer.
-        check_rc(
-            "dsv41_hc_post_f32(attn)",
-            unsafe {
-                ffi::dsv41_hc_post_f32(
-                    f32p(&scratch.attn_proj),
-                    cur_ptr,
-                    f32p(&scratch.hc_coef_attn),
-                    DSV41_HC_COEF as i32,
-                    other_ptr,
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_hc_post_f32(attn)", unsafe {
+            ffi::dsv41_hc_post_f32(
+                f32p(&scratch.attn_proj),
+                cur_ptr,
+                f32p(&scratch.hc_coef_attn),
+                DSV41_HC_COEF as i32,
+                other_ptr,
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
         mark_stage(&mut prof, STAGE_OUT);
 
         // 3h. FFN sublayer: Sinkhorn-20 mHC mixes + collapse + RMSNorm.
         let cur_ptr = f32m(&mut scratch.streams_b);
-        check_rc(
-            "dsv41_hc_mixes_f32(ffn)",
-            unsafe {
-                ffi::dsv41_hc_mixes_f32(
-                    cur_ptr,
-                    f32p(&lw.hc_ffn_fn),
-                    f32p(&lw.hc_ffn_scale),
-                    f32p(&lw.hc_ffn_base),
-                    f32m(&mut scratch.hc_ws),
-                    f32m(&mut scratch.hc_coef_ffn),
-                    rows as i32,
-                    h as i32,
-                    geom.rms_eps,
-                    DSV41_HC_EPS,
-                    geom.hc_sinkhorn_iters as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_hc_mixes_f32(ffn)", unsafe {
+            ffi::dsv41_hc_mixes_f32(
+                cur_ptr,
+                f32p(&lw.hc_ffn_fn),
+                f32p(&lw.hc_ffn_scale),
+                f32p(&lw.hc_ffn_base),
+                f32m(&mut scratch.hc_ws),
+                f32m(&mut scratch.hc_coef_ffn),
+                rows as i32,
+                h as i32,
+                geom.rms_eps,
+                DSV41_HC_EPS,
+                geom.hc_sinkhorn_iters as i32,
+                stream_a.raw(),
+            )
+        })?;
         // DeepSeek-V4.1 FFN collapses with THIS layer's attention `pre`
         // (`scratch.hc_coef_attn`, Basalt session.cpp:1398 / prefill.cpp:626).
-        check_rc(
-            "dsv41_hc_pre_f32(ffn)",
-            unsafe {
-                ffi::dsv41_hc_pre_f32(
-                    cur_ptr,
-                    f32p(&scratch.hc_coef_attn),
-                    DSV41_HC_COEF as i32,
-                    f32m(&mut scratch.x_vec),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_hc_pre_f32(ffn)", unsafe {
+            ffi::dsv41_hc_pre_f32(
+                cur_ptr,
+                f32p(&scratch.hc_coef_attn),
+                DSV41_HC_COEF as i32,
+                f32m(&mut scratch.x_vec),
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
         mark_stage(&mut prof, STAGE_MHC);
-        check_rc(
-            "barbatos_rmsnorm_f32(ffn)",
-            unsafe {
-                ffi::barbatos_rmsnorm_f32(
-                    f32p(&scratch.x_vec),
-                    f32p(&lw.ffn_norm),
-                    f32m(&mut scratch.x_norm),
-                    rows as i32,
-                    h as i32,
-                    geom.rms_eps,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_rmsnorm_f32(ffn)", unsafe {
+            ffi::barbatos_rmsnorm_f32(
+                f32p(&scratch.x_vec),
+                f32p(&lw.ffn_norm),
+                f32m(&mut scratch.x_norm),
+                rows as i32,
+                h as i32,
+                geom.rms_eps,
+                stream_a.raw(),
+            )
+        })?;
         if nvfp4_dense {
             quantize_q8_1_36b(
                 f32p(&scratch.x_norm),
@@ -1720,105 +1584,87 @@ impl<'a> ForwardCore<'a> {
                 stream_a,
             )?;
         } else {
-            check_rc(
-                "barbatos_quantize_q8_1_f32(ffn)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        f32p(&scratch.x_norm),
-                        scratch.q8_h.as_mut_ptr(),
-                        rows as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-        }
-
-        // 3i. Router: exact F32 gate GEMM + sqrt-softplus top-6 with noaux_tc bias.
-        check_rc(
-            "dsv41_gemm_f32_f32(router)",
-            unsafe {
-                ffi::dsv41_gemm_f32_f32(
-                    f32p(&lw.ffn_gate_inp),
+            check_rc("barbatos_quantize_q8_1_f32(ffn)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
                     f32p(&scratch.x_norm),
-                    f32m(&mut scratch.router_logits),
+                    scratch.q8_h.as_mut_ptr(),
                     rows as i32,
-                    n_expert as i32,
                     h as i32,
                     stream_a.raw(),
                 )
-            },
-        )?;
-        check_rc(
-            "dsv41_moe_route_sqrtsoftplus",
-            unsafe {
-                ffi::dsv41_moe_route_sqrtsoftplus(
-                    f32p(&scratch.router_logits),
-                    f32p(&lw.exp_probs_b),
-                    scratch.exp_ids.as_mut_ptr() as *mut i32,
-                    f32m(&mut scratch.exp_weights),
-                    rows as i32,
-                    n_expert as i32,
-                    top_k as i32,
-                    geom.routed_scaling_factor,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+            })?;
+        }
+
+        // 3i. Router: exact F32 gate GEMM + sqrt-softplus top-6 with noaux_tc bias.
+        check_rc("dsv41_gemm_f32_f32(router)", unsafe {
+            ffi::dsv41_gemm_f32_f32(
+                f32p(&lw.ffn_gate_inp),
+                f32p(&scratch.x_norm),
+                f32m(&mut scratch.router_logits),
+                rows as i32,
+                n_expert as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
+        check_rc("dsv41_moe_route_sqrtsoftplus", unsafe {
+            ffi::dsv41_moe_route_sqrtsoftplus(
+                f32p(&scratch.router_logits),
+                f32p(&lw.exp_probs_b),
+                scratch.exp_ids.as_mut_ptr() as *mut i32,
+                f32m(&mut scratch.exp_weights),
+                rows as i32,
+                n_expert as i32,
+                top_k as i32,
+                geom.routed_scaling_factor,
+                stream_a.raw(),
+            )
+        })?;
         // Log route ids for online TierManager hit tracking (one D2D per layer).
         // Stride is compact (`rows * top_k`) so the written prefix is contiguous
         // for the `layers_run * rows * top_k` readback. Fixed for a captured
         // `rows` width; D2D copies are graph-capturable.
         let log_off = layer * rows * top_k * 4;
         let log_dst = unsafe { (scratch.route_ids_log.as_mut_ptr() as *mut u8).add(log_off) };
-        check_rc(
-            "barbatos_cuda_memcpy_d2d_async(route_ids)",
-            unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    log_dst as *mut c_void,
-                    scratch.exp_ids.as_ptr(),
-                    rows * top_k * 4,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_cuda_memcpy_d2d_async(route_ids)", unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                log_dst as *mut c_void,
+                scratch.exp_ids.as_ptr(),
+                rows * top_k * 4,
+                stream_a.raw(),
+            )
+        })?;
 
         // 3j. Shared expert (fused Gate+Up+ClampedSwiGLU + down; Q8_0 SoA or NVFP4).
         if nvfp4_dense {
-            check_rc(
-                "dsv41_nvfp4_swiglu_f32(shexp)",
-                unsafe {
-                    ffi::dsv41_nvfp4_swiglu_f32(
-                        cvoid(&lw.ffn_gate_shexp),
-                        lw.ffn_gate_shexp_gscale,
-                        cvoid(&lw.ffn_up_shexp),
-                        lw.ffn_up_shexp_gscale,
-                        cvoid(&scratch.q8_h_36b),
-                        f32m(&mut scratch.shexp_h),
-                        rows as i32,
-                        n_ff as i32,
-                        h as i32,
-                        geom.swiglu_limit,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_nvfp4_swiglu_f32(shexp)", unsafe {
+                ffi::dsv41_nvfp4_swiglu_f32(
+                    cvoid(&lw.ffn_gate_shexp),
+                    lw.ffn_gate_shexp_gscale,
+                    cvoid(&lw.ffn_up_shexp),
+                    lw.ffn_up_shexp_gscale,
+                    cvoid(&scratch.q8_h_36b),
+                    f32m(&mut scratch.shexp_h),
+                    rows as i32,
+                    n_ff as i32,
+                    h as i32,
+                    geom.swiglu_limit,
+                    stream_a.raw(),
+                )
+            })?;
         } else {
-            check_rc(
-                "barbatos_q8_0_soa_swiglu_preq_f32(shexp)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                        cvoid(&lw.ffn_gate_shexp),
-                        cvoid(&lw.ffn_up_shexp),
-                        cvoid(&scratch.q8_h),
-                        f32m(&mut scratch.shexp_h),
-                        rows as i32,
-                        n_ff as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_q8_0_soa_swiglu_preq_f32(shexp)", unsafe {
+                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                    cvoid(&lw.ffn_gate_shexp),
+                    cvoid(&lw.ffn_up_shexp),
+                    cvoid(&scratch.q8_h),
+                    f32m(&mut scratch.shexp_h),
+                    rows as i32,
+                    n_ff as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            })?;
         }
         if nvfp4_dense {
             quantize_q8_1_36b(
@@ -1839,18 +1685,15 @@ impl<'a> ForwardCore<'a> {
                 stream_a,
             )?;
         } else {
-            check_rc(
-                "barbatos_quantize_q8_1_f32(shexp_h)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        f32p(&scratch.shexp_h),
-                        scratch.q8_ffn.as_mut_ptr(),
-                        rows as i32,
-                        n_ff as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_quantize_q8_1_f32(shexp_h)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    f32p(&scratch.shexp_h),
+                    scratch.q8_ffn.as_mut_ptr(),
+                    rows as i32,
+                    n_ff as i32,
+                    stream_a.raw(),
+                )
+            })?;
             gemm_preq(
                 &lw.ffn_down_shexp,
                 &scratch.q8_ffn,
@@ -1879,53 +1722,47 @@ impl<'a> ForwardCore<'a> {
         let top_k = geom.n_expert_used;
         let scratch = &mut *self.scratch;
         if self.weights.config.zero_copy_grouped {
-            check_rc(
-                "dsv41_moe_forward_grouped",
-                unsafe {
-                    ffi::dsv41_moe_forward_grouped(
-                        scratch.grouped_ws.raw(),
-                        f32p(&scratch.x_norm),
-                        lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
-                        scratch.exp_ids.as_ptr() as *const i32,
-                        f32p(&scratch.exp_weights),
-                        f32m(&mut scratch.moe_h),
-                        scratch.moe_xq.as_mut_ptr(),
-                        scratch.moe_hq.as_mut_ptr(),
-                        f32m(&mut scratch.moe_out),
-                        rows as i32,
-                        top_k as i32,
-                        h as i32,
-                        n_ff as i32,
-                        geom.swiglu_limit,
-                        stream_a.raw(),
-                        i32::from(self.tc_iq),
-                    )
-                },
-            )?;
+            check_rc("dsv41_moe_forward_grouped", unsafe {
+                ffi::dsv41_moe_forward_grouped(
+                    scratch.grouped_ws.raw(),
+                    f32p(&scratch.x_norm),
+                    lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
+                    scratch.exp_ids.as_ptr() as *const i32,
+                    f32p(&scratch.exp_weights),
+                    f32m(&mut scratch.moe_h),
+                    scratch.moe_xq.as_mut_ptr(),
+                    scratch.moe_hq.as_mut_ptr(),
+                    f32m(&mut scratch.moe_out),
+                    rows as i32,
+                    top_k as i32,
+                    h as i32,
+                    n_ff as i32,
+                    geom.swiglu_limit,
+                    stream_a.raw(),
+                    i32::from(self.tc_iq),
+                )
+            })?;
         } else {
-            check_rc(
-                "dsv41_moe_forward_tiered",
-                unsafe {
-                    ffi::dsv41_moe_forward_tiered(
-                        lw.staging_ctx,
-                        f32p(&scratch.x_norm),
-                        lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
-                        scratch.exp_ids.as_ptr() as *const i32,
-                        f32p(&scratch.exp_weights),
-                        f32m(&mut scratch.moe_h),
-                        scratch.moe_xq.as_mut_ptr(),
-                        scratch.moe_hq.as_mut_ptr(),
-                        f32m(&mut scratch.moe_out),
-                        rows as i32,
-                        top_k as i32,
-                        h as i32,
-                        n_ff as i32,
-                        geom.swiglu_limit,
-                        stream_a.raw(),
-                        stream_b.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_moe_forward_tiered", unsafe {
+                ffi::dsv41_moe_forward_tiered(
+                    lw.staging_ctx,
+                    f32p(&scratch.x_norm),
+                    lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
+                    scratch.exp_ids.as_ptr() as *const i32,
+                    f32p(&scratch.exp_weights),
+                    f32m(&mut scratch.moe_h),
+                    scratch.moe_xq.as_mut_ptr(),
+                    scratch.moe_hq.as_mut_ptr(),
+                    f32m(&mut scratch.moe_out),
+                    rows as i32,
+                    top_k as i32,
+                    h as i32,
+                    n_ff as i32,
+                    geom.swiglu_limit,
+                    stream_a.raw(),
+                    stream_b.raw(),
+                )
+            })?;
         }
         Ok(())
     }
@@ -1938,35 +1775,29 @@ impl<'a> ForwardCore<'a> {
         let geom = &self.weights.geometry;
         let h = geom.n_embd;
         let scratch = &mut *self.scratch;
-        check_rc(
-            "barbatos_cuda_vec_add_f32(moe+shexp)",
-            unsafe {
-                ffi::barbatos_cuda_vec_add_f32(
-                    f32p(&scratch.moe_out),
-                    f32p(&scratch.shexp_out),
-                    f32m(&mut scratch.branch_out),
-                    (rows * h) as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_cuda_vec_add_f32(moe+shexp)", unsafe {
+            ffi::barbatos_cuda_vec_add_f32(
+                f32p(&scratch.moe_out),
+                f32p(&scratch.shexp_out),
+                f32m(&mut scratch.branch_out),
+                (rows * h) as i32,
+                stream_a.raw(),
+            )
+        })?;
         let cur_ptr = f32m(&mut scratch.streams_b);
         let other_ptr = f32m(&mut scratch.streams_a);
-        check_rc(
-            "dsv41_hc_post_f32(ffn)",
-            unsafe {
-                ffi::dsv41_hc_post_f32(
-                    f32p(&scratch.branch_out),
-                    cur_ptr,
-                    f32p(&scratch.hc_coef_ffn),
-                    DSV41_HC_COEF as i32,
-                    other_ptr,
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        check_rc("dsv41_hc_post_f32(ffn)", unsafe {
+            ffi::dsv41_hc_post_f32(
+                f32p(&scratch.branch_out),
+                cur_ptr,
+                f32p(&scratch.hc_coef_ffn),
+                DSV41_HC_COEF as i32,
+                other_ptr,
+                rows as i32,
+                h as i32,
+                stream_a.raw(),
+            )
+        })?;
         mark_stage(&mut prof, STAGE_MOE);
         Ok(())
     }
@@ -1986,34 +1817,28 @@ impl<'a> ForwardCore<'a> {
         let n_sample = sample_rows.map_or(rows, |s| s.len());
         if n_sample > 0 {
             let cur_ptr = f32m(&mut scratch.streams_a);
-            check_rc(
-                "dsv41_hc_pre_f32(final)",
-                unsafe {
-                    ffi::dsv41_hc_pre_f32(
-                        cur_ptr,
-                        f32p(&scratch.hc_coef_ffn),
-                        DSV41_HC_COEF as i32,
-                        f32m(&mut scratch.x_vec),
-                        rows as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-            check_rc(
-                "barbatos_rmsnorm_f32(output)",
-                unsafe {
-                    ffi::barbatos_rmsnorm_f32(
-                        f32p(&scratch.x_vec),
-                        f32p(&self.weights.output_norm),
-                        f32m(&mut scratch.x_norm),
-                        rows as i32,
-                        h as i32,
-                        geom.rms_eps,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
+            check_rc("dsv41_hc_pre_f32(final)", unsafe {
+                ffi::dsv41_hc_pre_f32(
+                    cur_ptr,
+                    f32p(&scratch.hc_coef_ffn),
+                    DSV41_HC_COEF as i32,
+                    f32m(&mut scratch.x_vec),
+                    rows as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            })?;
+            check_rc("barbatos_rmsnorm_f32(output)", unsafe {
+                ffi::barbatos_rmsnorm_f32(
+                    f32p(&scratch.x_vec),
+                    f32p(&self.weights.output_norm),
+                    f32m(&mut scratch.x_norm),
+                    rows as i32,
+                    h as i32,
+                    geom.rms_eps,
+                    stream_a.raw(),
+                )
+            })?;
             let gather_needed = match sample_rows {
                 None => false,
                 Some(list) => {
@@ -2029,17 +1854,14 @@ impl<'a> ForwardCore<'a> {
                     if r == k {
                         continue;
                     }
-                    check_rc(
-                        "barbatos_cuda_memcpy_d2d_async(sample_gather)",
-                        unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                (xnorm_mut as *mut u8).add(k * row_bytes) as *mut c_void,
-                                xnorm_src.add(r * row_bytes) as *const c_void,
-                                row_bytes,
-                                stream_a.raw(),
-                            )
-                        },
-                    )?;
+                    check_rc("barbatos_cuda_memcpy_d2d_async(sample_gather)", unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            (xnorm_mut as *mut u8).add(k * row_bytes) as *mut c_void,
+                            xnorm_src.add(r * row_bytes) as *const c_void,
+                            row_bytes,
+                            stream_a.raw(),
+                        )
+                    })?;
                 }
             }
             if self.weights.output_head_nvfp4 {
@@ -2061,18 +1883,15 @@ impl<'a> ForwardCore<'a> {
                     stream_a,
                 )?;
             } else {
-                check_rc(
-                    "barbatos_quantize_q8_1_f32(output)",
-                    unsafe {
-                        ffi::barbatos_quantize_q8_1_f32(
-                            f32p(&scratch.x_norm),
-                            scratch.q8_h.as_mut_ptr(),
-                            n_sample as i32,
-                            h as i32,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_quantize_q8_1_f32(output)", unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        f32p(&scratch.x_norm),
+                        scratch.q8_h.as_mut_ptr(),
+                        n_sample as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                })?;
                 gemm_preq(
                     &self.weights.output_head,
                     &scratch.q8_h,
@@ -2243,8 +2062,7 @@ fn run_staged_graph(
         None
     };
     let Some(head) = head else {
-        let e = capture_err
-            .unwrap_or_else(|| anyhow::anyhow!("staged CUDA graph capture aborted"));
+        let e = capture_err.unwrap_or_else(|| anyhow::anyhow!("staged CUDA graph capture aborted"));
         report_graph_fallback(cache, &e);
         return Ok(false);
     };
@@ -2458,9 +2276,8 @@ fn forward_inner(
 
     let schedule = layer_schedule(geom);
     static TC_IQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *TC_IQ.get_or_init(|| {
-        std::env::var("BARBATOS_DSV41_TC_IQ_MOE").as_deref() == Ok("1")
-    });
+    let enabled =
+        *TC_IQ.get_or_init(|| std::env::var("BARBATOS_DSV41_TC_IQ_MOE").as_deref() == Ok("1"));
     let mut core = ForwardCore {
         tc_iq: enabled
             && matches!(option_env!("BARBATOS_CUDA_ARCH"), Some("sm_120a"))
@@ -2523,8 +2340,7 @@ fn forward_inner(
             let staging = weights.layers[layer].staging_ctx;
             if !staging.is_null() {
                 let mut before = ffi::Dsv41StagingStats::default();
-                let ok_before =
-                    unsafe { ffi::dsv41_staging_stats_ex(staging, &mut before) } == 0;
+                let ok_before = unsafe { ffi::dsv41_staging_stats_ex(staging, &mut before) } == 0;
                 core.layer_moe(layer)?;
                 let mut after = ffi::Dsv41StagingStats::default();
                 let ok_after = unsafe { ffi::dsv41_staging_stats_ex(staging, &mut after) } == 0;
@@ -2561,7 +2377,12 @@ pub fn logits_row_offset(n_vocab: usize, row: usize) -> usize {
 /// (some constants are referenced only by tests / future kernels).
 #[allow(dead_code)]
 fn _consts_used() -> usize {
-    DSV41_HC_MULT + DSV41_ENGRAM_COLS + DSV41_IDX_HEADS + DSV41_IDX_DIM + DSV41_ROPE_STEPS + q8_1_bytes(1, 32)
+    DSV41_HC_MULT
+        + DSV41_ENGRAM_COLS
+        + DSV41_IDX_HEADS
+        + DSV41_IDX_DIM
+        + DSV41_ROPE_STEPS
+        + q8_1_bytes(1, 32)
 }
 
 #[cfg(test)]
@@ -2747,13 +2568,7 @@ mod tests {
         pos0: i32,
         len: usize,
         prompt_end: i64,
-    ) -> (
-        Vec<i32>,
-        Vec<i32>,
-        Vec<i32>,
-        Vec<SessionStep>,
-        Vec<i64>,
-    ) {
+    ) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<SessionStep>, Vec<i64>) {
         let tokens: Vec<i32> = (0..len).map(|i| (i as i32) + 1).collect();
         let positions: Vec<i32> = (0..len).map(|i| pos0 + i as i32).collect();
         let slot_ids: Vec<i32> = vec![0; len];
@@ -2774,8 +2589,7 @@ mod tests {
         }
         // prompt_end=10000, len=4: tokens_after = prompt_end - pos0 - len.
         // pos0=7328 -> tokens_after=2668 (NOT strictly greater) -> run all 40.
-        let (slot_ids, positions, tokens, steps, ends) =
-            prefill_batch_one(7328, 4, 10_000);
+        let (slot_ids, positions, tokens, steps, ends) = prefill_batch_one(7328, 4, 10_000);
         let batch = ForwardBatch {
             slot_ids: &slot_ids,
             positions: &positions,
@@ -2789,8 +2603,7 @@ mod tests {
         assert_eq!(max_layer_for_batch(40, &batch, &policy), 40);
 
         // pos0=7327 -> rightmost token is 2669 tokens before prompt end -> 21.
-        let (slot_ids, positions, tokens, steps, ends) =
-            prefill_batch_one(7327, 4, 10_000);
+        let (slot_ids, positions, tokens, steps, ends) = prefill_batch_one(7327, 4, 10_000);
         let batch = ForwardBatch {
             slot_ids: &slot_ids,
             positions: &positions,
@@ -2905,8 +2718,7 @@ mod tests {
         if prompt_skip_disabled_by_env() {
             return;
         }
-        let (slot_ids, positions, tokens, steps, ends) =
-            prefill_batch_one(7327, 4, 10_000);
+        let (slot_ids, positions, tokens, steps, ends) = prefill_batch_one(7327, 4, 10_000);
         let batch = ForwardBatch {
             slot_ids: &slot_ids,
             positions: &positions,

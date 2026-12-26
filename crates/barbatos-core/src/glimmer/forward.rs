@@ -138,7 +138,11 @@ fn hash_f32_row(row: &[f32]) -> u64 {
         h ^= row[i].to_bits() as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    if h == 0 { 1 } else { h }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 impl GlimmerVisionEmbeddings {
@@ -387,30 +391,26 @@ fn gemm_nvfp4(
     scratch: &mut GlimmerScratch,
     stream: &CudaStream,
 ) -> Result<()> {
-    let need =
-        unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) };
+    let need = unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) };
     if need > scratch.nvfp4_scratch.bytes() {
         bail!(
             "glimmer NVFP4 GEMM scratch {need} B exceeds preallocated {} B (rows={rows}, in_dim={in_dim})",
             scratch.nvfp4_scratch.bytes()
         );
     }
-    check_rc(
-        "barbatos_qwen4_nvfp4_dense_gemm_f32",
-        unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_gemm_f32(
-                w,
-                gscale,
-                x,
-                out,
-                rows as i32,
-                out_dim as i32,
-                in_dim as i32,
-                cvoidm(&mut scratch.nvfp4_scratch),
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_qwen4_nvfp4_dense_gemm_f32", unsafe {
+        ffi::barbatos_qwen4_nvfp4_dense_gemm_f32(
+            w,
+            gscale,
+            x,
+            out,
+            rows as i32,
+            out_dim as i32,
+            in_dim as i32,
+            cvoidm(&mut scratch.nvfp4_scratch),
+            stream.raw(),
+        )
+    })
 }
 
 /// Dispatch `barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32` on pre-quantized
@@ -427,30 +427,26 @@ fn gemm_nvfp4_q8_1(
     scratch: &mut GlimmerScratch,
     stream: &CudaStream,
 ) -> Result<()> {
-    let need =
-        unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) };
+    let need = unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) };
     if need > scratch.nvfp4_scratch.bytes() {
         bail!(
             "glimmer NVFP4 GEMM scratch {need} B exceeds preallocated {} B (rows={rows}, in_dim={in_dim})",
             scratch.nvfp4_scratch.bytes()
         );
     }
-    check_rc(
-        "barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32",
-        unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
-                w,
-                gscale,
-                x_q8_1,
-                out,
-                rows as i32,
-                out_dim as i32,
-                in_dim as i32,
-                cvoidm(&mut scratch.nvfp4_scratch),
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32", unsafe {
+        ffi::barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
+            w,
+            gscale,
+            x_q8_1,
+            out,
+            rows as i32,
+            out_dim as i32,
+            in_dim as i32,
+            cvoidm(&mut scratch.nvfp4_scratch),
+            stream.raw(),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -466,10 +462,9 @@ fn layer_has_active_lora(
     let Some(ov) = overlay else {
         return false;
     };
-    targets.iter().any(|&t| {
-        ov.target_slot(layer, t)
-            .is_some_and(|s| s.scale != 0.0)
-    })
+    targets
+        .iter()
+        .any(|&t| ov.target_slot(layer, t).is_some_and(|s| s.scale != 0.0))
 }
 
 pub(crate) fn validate_lora_slot_against_dims(
@@ -695,20 +690,17 @@ fn lt_quant_f32(
             scratch.lt_act_scales.bytes()
         );
     }
-    check_rc(
-        "barbatos_glimmer_lt_quant_f32",
-        unsafe {
-            ffi::barbatos_glimmer_lt_quant_f32(
-                x_f32,
-                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
-                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
-                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
-                rows as i32,
-                k as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_quant_f32", unsafe {
+        ffi::barbatos_glimmer_lt_quant_f32(
+            x_f32,
+            scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+            scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+            scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+            rows as i32,
+            k as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Fused SwiGLU + direct NVFP4 quantize from the BF16 GateUp GEMM output.
@@ -743,24 +735,21 @@ fn lt_rmsnorm_quant_f32(
     } else {
         f32m(&mut scratch.x_norm)
     };
-    check_rc(
-        "barbatos_glimmer_lt_rmsnorm_quant_f32",
-        unsafe {
-            ffi::barbatos_glimmer_lt_rmsnorm_quant_f32(
-                x_ptr,
-                norm_w_f32,
-                eps,
-                static_a_gscale,
-                x_norm_opt,
-                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
-                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
-                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
-                rows as i32,
-                k as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_rmsnorm_quant_f32", unsafe {
+        ffi::barbatos_glimmer_lt_rmsnorm_quant_f32(
+            x_ptr,
+            norm_w_f32,
+            eps,
+            static_a_gscale,
+            x_norm_opt,
+            scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+            scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+            scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+            rows as i32,
+            k as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Fused BF16 post-ablate + post-RMSNorm + in-place residual add + next
@@ -798,30 +787,27 @@ fn lt_post_add_rmsnorm_quant_bf16(
     } else {
         f32m(&mut scratch.x_norm)
     };
-    check_rc(
-        "barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16",
-        unsafe {
-            ffi::barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
-                sublayer_bf16,
-                post_norm_w,
-                v_ptr,
-                s_ptr,
-                ablate_rank as i32,
-                post_eps,
-                x_mut,
-                next_norm_w,
-                next_eps,
-                static_next_gscale,
-                x_norm_opt,
-                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
-                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
-                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
-                rows as i32,
-                k as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16", unsafe {
+        ffi::barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
+            sublayer_bf16,
+            post_norm_w,
+            v_ptr,
+            s_ptr,
+            ablate_rank as i32,
+            post_eps,
+            x_mut,
+            next_norm_w,
+            next_eps,
+            static_next_gscale,
+            x_norm_opt,
+            scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+            scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+            scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+            rows as i32,
+            k as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Fused SwiGLU on BF16 `[rows, 2*n_ff]` + direct NVFP4 quantize.
@@ -839,25 +825,20 @@ fn lt_swiglu_quant_bf16_ex(
     if codes_need > scratch.lt_act_codes.bytes() as u64
         || scales_need > scratch.lt_act_scales.bytes() as u64
     {
-        bail!(
-            "glimmer cublasLt swiglu_quant scratch too small for rows={rows}, n_ff={n_ff}"
-        );
+        bail!("glimmer cublasLt swiglu_quant scratch too small for rows={rows}, n_ff={n_ff}");
     }
-    check_rc(
-        "barbatos_glimmer_lt_swiglu_quant_bf16_ex",
-        unsafe {
-            ffi::barbatos_glimmer_lt_swiglu_quant_bf16_ex(
-                gate_up_bf16,
-                static_a_gscale,
-                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
-                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
-                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
-                rows as i32,
-                n_ff as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_swiglu_quant_bf16_ex", unsafe {
+        ffi::barbatos_glimmer_lt_swiglu_quant_bf16_ex(
+            gate_up_bf16,
+            static_a_gscale,
+            scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+            scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+            scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+            rows as i32,
+            n_ff as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// On Blackwell SM 12.0 NVFP4, cuBLASLt's fastest native Tensor Core N-tile
@@ -901,26 +882,23 @@ fn lt_gemm_prequant_bf16(
             expect_in
         );
     }
-    check_rc(
-        "barbatos_glimmer_lt_gemm_prequant_bf16",
-        unsafe {
-            ffi::barbatos_glimmer_lt_gemm_prequant_bf16(
-                ctx.raw_ctx(),
-                w.codes.as_ptr() as *const u8,
-                w.scales.as_ptr() as *const u8,
-                w.gscale,
-                scratch.lt_act_codes.as_ptr() as *const u8,
-                scratch.lt_act_scales.as_ptr() as *const u8,
-                scratch.lt_gscale_dev.as_ptr() as *const f32,
-                out_bf16,
-                scratch.lt_alpha_dev.as_ptr() as *mut f32,
-                rows as i32,
-                w.out_dim as i32,
-                w.in_dim as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_gemm_prequant_bf16", unsafe {
+        ffi::barbatos_glimmer_lt_gemm_prequant_bf16(
+            ctx.raw_ctx(),
+            w.codes.as_ptr() as *const u8,
+            w.scales.as_ptr() as *const u8,
+            w.gscale,
+            scratch.lt_act_codes.as_ptr() as *const u8,
+            scratch.lt_act_scales.as_ptr() as *const u8,
+            scratch.lt_gscale_dev.as_ptr() as *const f32,
+            out_bf16,
+            scratch.lt_alpha_dev.as_ptr() as *mut f32,
+            rows as i32,
+            w.out_dim as i32,
+            w.in_dim as i32,
+            stream.raw(),
+        )
+    })
 }
 
 /// Pre-quantized NVFP4 GEMM with FP32 output (LM head).
@@ -947,26 +925,23 @@ fn lt_gemm_prequant_f32(
             expect_in
         );
     }
-    check_rc(
-        "barbatos_glimmer_lt_gemm_prequant_f32",
-        unsafe {
-            ffi::barbatos_glimmer_lt_gemm_prequant_f32(
-                ctx.raw_ctx(),
-                w.codes.as_ptr() as *const u8,
-                w.scales.as_ptr() as *const u8,
-                w.gscale,
-                scratch.lt_act_codes.as_ptr() as *const u8,
-                scratch.lt_act_scales.as_ptr() as *const u8,
-                scratch.lt_gscale_dev.as_ptr() as *const f32,
-                out_f32,
-                scratch.lt_alpha_dev.as_ptr() as *mut f32,
-                rows as i32,
-                w.out_dim as i32,
-                w.in_dim as i32,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_lt_gemm_prequant_f32", unsafe {
+        ffi::barbatos_glimmer_lt_gemm_prequant_f32(
+            ctx.raw_ctx(),
+            w.codes.as_ptr() as *const u8,
+            w.scales.as_ptr() as *const u8,
+            w.gscale,
+            scratch.lt_act_codes.as_ptr() as *const u8,
+            scratch.lt_act_scales.as_ptr() as *const u8,
+            scratch.lt_gscale_dev.as_ptr() as *const f32,
+            out_f32,
+            scratch.lt_alpha_dev.as_ptr() as *mut f32,
+            rows as i32,
+            w.out_dim as i32,
+            w.in_dim as i32,
+            stream.raw(),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -981,22 +956,19 @@ fn embed_and_norm(
     stream: &CudaStream,
 ) -> Result<()> {
     let geom = &weights.geometry;
-    check_rc(
-        "barbatos_glimmer_embed_rmsnorm_f32",
-        unsafe {
-            ffi::barbatos_glimmer_embed_rmsnorm_f32(
-                cvoidp(&weights.token_embd),
-                weights.token_embd_gscale,
-                i32p(&scratch.tokens_dev),
-                f32m(&mut scratch.x),
-                rows as i32,
-                geom.n_embd as i32,
-                geom.n_vocab as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_embed_rmsnorm_f32", unsafe {
+        ffi::barbatos_glimmer_embed_rmsnorm_f32(
+            cvoidp(&weights.token_embd),
+            weights.token_embd_gscale,
+            i32p(&scratch.tokens_dev),
+            f32m(&mut scratch.x),
+            rows as i32,
+            geom.n_embd as i32,
+            geom.n_vocab as i32,
+            geom.rms_norm_eps,
+            stream.raw(),
+        )
+    })
 }
 
 /// QKVG projection: one fused weight matrix, one activation quantization.
@@ -1018,27 +990,19 @@ fn qkvg_projection(
         // ONE activation quantization for all four parts.
         {
             let q8_out = cvoidm(&mut scratch.q8_1);
-            check_rc(
-                "barbatos_quantize_q8_1_f32",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        f32p(&scratch.x_norm),
-                        q8_out,
-                        rows as i32,
-                        n_embd as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_quantize_q8_1_f32", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    f32p(&scratch.x_norm),
+                    q8_out,
+                    rows as i32,
+                    n_embd as i32,
+                    stream.raw(),
+                )
+            })?;
         }
         // q, k, v, attn_gate off the same fused matrix and quantization.
         let q8_in = cvoidp(&scratch.q8_1);
-        let (w_q, w_k, w_v, w_g) = (
-            lw.q_ptr(),
-            lw.k_ptr(),
-            lw.v_ptr(),
-            lw.attn_gate_ptr(),
-        );
+        let (w_q, w_k, w_v, w_g) = (lw.q_ptr(), lw.k_ptr(), lw.v_ptr(), lw.attn_gate_ptr());
         let (g_q, g_k, g_v, g_g) = (
             lw.qkvg.part_gscale(0),
             lw.qkvg.part_gscale(1),
@@ -1059,12 +1023,7 @@ fn qkvg_projection(
         // Split weights: each part has its own scale (and its own internal
         // activation quantization).
         let x_norm = f32p(&scratch.x_norm);
-        let (w_q, w_k, w_v, w_g) = (
-            lw.q_ptr(),
-            lw.k_ptr(),
-            lw.v_ptr(),
-            lw.attn_gate_ptr(),
-        );
+        let (w_q, w_k, w_v, w_g) = (lw.q_ptr(), lw.k_ptr(), lw.v_ptr(), lw.attn_gate_ptr());
         let (g_q, g_k, g_v, g_g) = (
             lw.qkvg.part_gscale(0),
             lw.qkvg.part_gscale(1),
@@ -1165,7 +1124,9 @@ fn fa2_prefill_enabled_by_env() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         super::weights::parse_bool_env_var(
-            std::env::var("BARBATOS_GLIMMER_FA2_PREFILL").ok().as_deref(),
+            std::env::var("BARBATOS_GLIMMER_FA2_PREFILL")
+                .ok()
+                .as_deref(),
             true,
         )
     })
@@ -1238,7 +1199,11 @@ fn plan_fa2_runs(slot_ids: &[i32], positions: &[i32]) -> Option<Vec<AttnBatchRun
             len: n - st,
         });
     }
-    if has_fa2 { Some(runs) } else { None }
+    if has_fa2 {
+        Some(runs)
+    } else {
+        None
+    }
 }
 
 /// Dispatch Split-K or standard GQA on `rows` rows starting at `row_offset`.
@@ -1277,57 +1242,51 @@ fn gqa_attention_scalar_slice(
                 scratch.gqa_splitk_scratch.bytes()
             );
         }
-        check_rc(
-            "barbatos_glimmer_gqa_attn_gate_splitk_f32",
-            unsafe {
-                ffi::barbatos_glimmer_gqa_attn_gate_splitk_f32(
-                    q_ptr,
-                    gate_ptr,
-                    slot_ptr,
-                    pos_ptr,
-                    k_ptrs,
-                    v_ptrs,
-                    out_ptr,
-                    rows as i32,
-                    geom.n_head as i32,
-                    geom.n_head_kv as i32,
-                    geom.head_dim as i32,
-                    geom.attn_scale(),
-                    is_swa,
-                    geom.sliding_window as i32,
-                    kv_cap,
-                    kv_nvfp4,
-                    cvoidm(&mut scratch.gqa_splitk_scratch),
-                    splits as i32,
-                    stream.raw(),
-                )
-            },
-        )
+        check_rc("barbatos_glimmer_gqa_attn_gate_splitk_f32", unsafe {
+            ffi::barbatos_glimmer_gqa_attn_gate_splitk_f32(
+                q_ptr,
+                gate_ptr,
+                slot_ptr,
+                pos_ptr,
+                k_ptrs,
+                v_ptrs,
+                out_ptr,
+                rows as i32,
+                geom.n_head as i32,
+                geom.n_head_kv as i32,
+                geom.head_dim as i32,
+                geom.attn_scale(),
+                is_swa,
+                geom.sliding_window as i32,
+                kv_cap,
+                kv_nvfp4,
+                cvoidm(&mut scratch.gqa_splitk_scratch),
+                splits as i32,
+                stream.raw(),
+            )
+        })
     } else {
-        check_rc(
-            "barbatos_glimmer_gqa_attn_gate_f32",
-            unsafe {
-                ffi::barbatos_glimmer_gqa_attn_gate_f32(
-                    q_ptr,
-                    gate_ptr,
-                    slot_ptr,
-                    pos_ptr,
-                    k_ptrs,
-                    v_ptrs,
-                    out_ptr,
-                    rows as i32,
-                    geom.n_head as i32,
-                    geom.n_head_kv as i32,
-                    geom.head_dim as i32,
-                    geom.attn_scale(),
-                    is_swa,
-                    geom.sliding_window as i32,
-                    kv_cap,
-                    kv_nvfp4,
-                    stream.raw(),
-                )
-            },
-        )
+        check_rc("barbatos_glimmer_gqa_attn_gate_f32", unsafe {
+            ffi::barbatos_glimmer_gqa_attn_gate_f32(
+                q_ptr,
+                gate_ptr,
+                slot_ptr,
+                pos_ptr,
+                k_ptrs,
+                v_ptrs,
+                out_ptr,
+                rows as i32,
+                geom.n_head as i32,
+                geom.n_head_kv as i32,
+                geom.head_dim as i32,
+                geom.attn_scale(),
+                is_swa,
+                geom.sliding_window as i32,
+                kv_cap,
+                kv_nvfp4,
+                stream.raw(),
+            )
+        })
     }
 }
 
@@ -1408,30 +1367,27 @@ fn gqa_attention(
                                     },
                                 )?;
                             } else {
-                                check_rc(
-                                    "barbatos_glimmer_fa2_prefill_slot_gate_f32",
-                                    unsafe {
-                                        ffi::barbatos_glimmer_fa2_prefill_slot_gate_f32(
-                                            q_ptr,
-                                            gate_ptr,
-                                            slot_id as i32,
-                                            pos_start,
-                                            k_slot,
-                                            v_slot,
-                                            out_ptr,
-                                            len as i32,
-                                            geom.n_head as i32,
-                                            geom.n_head_kv as i32,
-                                            geom.head_dim as i32,
-                                            geom.attn_scale(),
-                                            is_swa,
-                                            geom.sliding_window as i32,
-                                            kv_cap,
-                                            kv_nvfp4,
-                                            stream.raw(),
-                                        )
-                                    },
-                                )?;
+                                check_rc("barbatos_glimmer_fa2_prefill_slot_gate_f32", unsafe {
+                                    ffi::barbatos_glimmer_fa2_prefill_slot_gate_f32(
+                                        q_ptr,
+                                        gate_ptr,
+                                        slot_id as i32,
+                                        pos_start,
+                                        k_slot,
+                                        v_slot,
+                                        out_ptr,
+                                        len as i32,
+                                        geom.n_head as i32,
+                                        geom.n_head_kv as i32,
+                                        geom.head_dim as i32,
+                                        geom.attn_scale(),
+                                        is_swa,
+                                        geom.sliding_window as i32,
+                                        kv_cap,
+                                        kv_nvfp4,
+                                        stream.raw(),
+                                    )
+                                })?;
                             }
                         } else {
                             gqa_attention_scalar_slice(
@@ -1452,7 +1408,7 @@ fn gqa_attention(
 
     if let Some(run_len) = fa2_verify_run_len {
         if run_len > 0
-            && rows % run_len == 0
+            && rows.is_multiple_of(run_len)
             && geom.head_dim == 128
             && geom.n_head == 16 * geom.n_head_kv
         {
@@ -1461,41 +1417,37 @@ fn gqa_attention(
             if !k_ptrs.is_null() && !v_ptrs.is_null() {
                 const FA2_PARTIAL_FLOATS: usize = 136;
                 let bytes_per_split = rows * geom.n_head * FA2_PARTIAL_FLOATS * 4;
-                let max_splits = if bytes_per_split > 0 {
-                    (scratch.gqa_splitk_scratch.bytes() / bytes_per_split)
-                        .min(128)
-                        .max(1)
-                } else {
-                    1
-                };
+                let max_splits = scratch
+                    .gqa_splitk_scratch
+                    .bytes()
+                    .checked_div(bytes_per_split)
+                    .unwrap_or(1)
+                    .clamp(1, 128);
                 let n_runs = rows / run_len;
-                return check_rc(
-                    "barbatos_glimmer_fa2_verify_splitk_gate_f32",
-                    unsafe {
-                        ffi::barbatos_glimmer_fa2_verify_splitk_gate_f32(
-                            f32p(&scratch.q),
-                            f32p(&scratch.attn_gate),
-                            i32p(&scratch.slot_ids_dev),
-                            i32p(&scratch.positions_dev),
-                            k_ptrs,
-                            v_ptrs,
-                            f32m(&mut scratch.attn_out),
-                            n_runs as i32,
-                            run_len as i32,
-                            geom.n_head as i32,
-                            geom.n_head_kv as i32,
-                            geom.head_dim as i32,
-                            geom.attn_scale(),
-                            is_swa,
-                            geom.sliding_window as i32,
-                            kv_cap,
-                            kv_nvfp4,
-                            scratch.gqa_splitk_scratch.as_mut_ptr(),
-                            max_splits as i32,
-                            stream.raw(),
-                        )
-                    },
-                );
+                return check_rc("barbatos_glimmer_fa2_verify_splitk_gate_f32", unsafe {
+                    ffi::barbatos_glimmer_fa2_verify_splitk_gate_f32(
+                        f32p(&scratch.q),
+                        f32p(&scratch.attn_gate),
+                        i32p(&scratch.slot_ids_dev),
+                        i32p(&scratch.positions_dev),
+                        k_ptrs,
+                        v_ptrs,
+                        f32m(&mut scratch.attn_out),
+                        n_runs as i32,
+                        run_len as i32,
+                        geom.n_head as i32,
+                        geom.n_head_kv as i32,
+                        geom.head_dim as i32,
+                        geom.attn_scale(),
+                        is_swa,
+                        geom.sliding_window as i32,
+                        kv_cap,
+                        kv_nvfp4,
+                        scratch.gqa_splitk_scratch.as_mut_ptr(),
+                        max_splits as i32,
+                        stream.raw(),
+                    )
+                });
             }
         }
     }
@@ -1525,33 +1477,39 @@ fn attention(
         bail!("glimmer forward: layer {layer} has no KV pointer table");
     }
 
-    check_rc(
-        "barbatos_glimmer_qk_norm_rope_kv_write_f32",
-        unsafe {
-            ffi::barbatos_glimmer_qk_norm_rope_kv_write_f32(
-                f32m(&mut scratch.q),
-                f32m(&mut scratch.k),
-                f32p(&scratch.v),
-                i32p(&scratch.slot_ids_dev),
-                i32p(&scratch.positions_dev),
-                k_ptrs,
-                v_ptrs,
-                rows as i32,
-                geom.n_head as i32,
-                geom.n_head_kv as i32,
-                geom.head_dim as i32,
-                geom.rms_norm_eps,
-                geom.qk_scale_factor,
-                lw.rope_theta,
-                is_swa,
-                kv_cap,
-                kv_nvfp4,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_qk_norm_rope_kv_write_f32", unsafe {
+        ffi::barbatos_glimmer_qk_norm_rope_kv_write_f32(
+            f32m(&mut scratch.q),
+            f32m(&mut scratch.k),
+            f32p(&scratch.v),
+            i32p(&scratch.slot_ids_dev),
+            i32p(&scratch.positions_dev),
+            k_ptrs,
+            v_ptrs,
+            rows as i32,
+            geom.n_head as i32,
+            geom.n_head_kv as i32,
+            geom.head_dim as i32,
+            geom.rms_norm_eps,
+            geom.qk_scale_factor,
+            lw.rope_theta,
+            is_swa,
+            kv_cap,
+            kv_nvfp4,
+            stream.raw(),
+        )
+    })?;
 
-    gqa_attention(weights, kv_pool, lw, scratch, rows, fa2_runs, fa2_verify_run_len, stream)
+    gqa_attention(
+        weights,
+        kv_pool,
+        lw,
+        scratch,
+        rows,
+        fa2_runs,
+        fa2_verify_run_len,
+        stream,
+    )
 }
 
 /// Fused `post_ablate_rmsnorm_add`: optional rank-1/2 ablation, post-norm and
@@ -1574,23 +1532,20 @@ fn post_norm_add(
     let v_ptr: *const f32 = ablate_v.unwrap_or(std::ptr::null());
     let s_ptr: *const f32 = ablate_s.unwrap_or(std::ptr::null());
     let x = f32m(&mut scratch.x);
-    check_rc(
-        "barbatos_glimmer_post_ablate_rmsnorm_add_f32",
-        unsafe {
-            ffi::barbatos_glimmer_post_ablate_rmsnorm_add_f32(
-                sublayer_out,
-                post_norm_w,
-                v_ptr,
-                s_ptr,
-                ablate_rank as i32,
-                x,
-                rows as i32,
-                n_embd as i32,
-                post_eps,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_glimmer_post_ablate_rmsnorm_add_f32", unsafe {
+        ffi::barbatos_glimmer_post_ablate_rmsnorm_add_f32(
+            sublayer_out,
+            post_norm_w,
+            v_ptr,
+            s_ptr,
+            ablate_rank as i32,
+            x,
+            rows as i32,
+            n_embd as i32,
+            post_eps,
+            stream.raw(),
+        )
+    })
 }
 
 /// Fused `post_ablate_rmsnorm_add` reading the sublayer output as BF16 (from a
@@ -1876,7 +1831,9 @@ fn attn_sublayer_lt(
     let has_o_lora = layer_has_active_lora(overlay, layer, &[DenseLoraTarget::OProj]);
     if has_o_lora {
         let ov = overlay.expect("checked active");
-        let slot = ov.target_slot(layer, DenseLoraTarget::OProj).expect("checked active");
+        let slot = ov
+            .target_slot(layer, DenseLoraTarget::OProj)
+            .expect("checked active");
         convert_bf16_to_f32(
             scratch.lt_o_bf16.as_ptr() as *const u16,
             f32m(&mut scratch.o_out),
@@ -1960,7 +1917,17 @@ fn attn_sublayer(
     let gs_o = lw.o_gscale;
     let in_o = f32p(&scratch.attn_out);
     let out_o = f32m(&mut scratch.o_out);
-    gemm_nvfp4(w_o, gs_o, in_o, out_o, rows, geom.n_embd, geom.q_dim(), scratch, stream)?;
+    gemm_nvfp4(
+        w_o,
+        gs_o,
+        in_o,
+        out_o,
+        rows,
+        geom.n_embd,
+        geom.q_dim(),
+        scratch,
+        stream,
+    )?;
     if let Some(slot) = overlay.and_then(|ov| ov.target_slot(lw.layer, DenseLoraTarget::OProj)) {
         add_lora_delta_to(
             slot,
@@ -2009,20 +1976,17 @@ fn ffn_sublayer(
     let n_embd = geom.n_embd;
     let n_ff = geom.n_ff;
 
-    check_rc(
-        "barbatos_glimmer_rmsnorm_f32(ffn_norm)",
-        unsafe {
-            ffi::barbatos_glimmer_rmsnorm_f32(
-                f32p(&scratch.x),
-                f32p(&lw.ffn_norm),
-                f32m(&mut scratch.x_norm),
-                rows as i32,
-                n_embd as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_rmsnorm_f32(ffn_norm)", unsafe {
+        ffi::barbatos_glimmer_rmsnorm_f32(
+            f32p(&scratch.x),
+            f32p(&lw.ffn_norm),
+            f32m(&mut scratch.x_norm),
+            rows as i32,
+            n_embd as i32,
+            geom.rms_norm_eps,
+            stream.raw(),
+        )
+    })?;
 
     let bypass_fused_swiglu = overlay.is_some_and(|ov| ov.id() != 0);
     if lw.gate_up.fused && !bypass_fused_swiglu {
@@ -2049,24 +2013,21 @@ fn ffn_sublayer(
             f32m(&mut scratch.ffn_act),
             cvoidm(&mut scratch.nvfp4_scratch),
         );
-        check_rc(
-            "barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32",
-            unsafe {
-                ffi::barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32(
-                    w_gate,
-                    gs,
-                    w_up,
-                    gs,
-                    x_in,
-                    out,
-                    rows as i32,
-                    n_ff as i32,
-                    n_embd as i32,
-                    ws,
-                    stream.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32", unsafe {
+            ffi::barbatos_glimmer_nvfp4_fused_gate_up_swiglu_f32(
+                w_gate,
+                gs,
+                w_up,
+                gs,
+                x_in,
+                out,
+                rows as i32,
+                n_ff as i32,
+                n_embd as i32,
+                ws,
+                stream.raw(),
+            )
+        })?;
     } else {
         // Split fallback (also forced whenever `overlay_id != 0` so gate/up LoRA
         // deltas apply pre-activation): two GEMMs into `[2][max_rows][n_ff]`,
@@ -2085,8 +2046,12 @@ fn ffn_sublayer(
             lw.gate_up.part_gscale(GATE_UP_PART_GATE),
             lw.gate_up.part_gscale(GATE_UP_PART_UP),
         );
-        gemm_nvfp4(w_gate, gs_gate, x_norm, gate_ptr, rows, n_ff, n_embd, scratch, stream)?;
-        gemm_nvfp4(w_up, gs_up, x_norm, up_ptr, rows, n_ff, n_embd, scratch, stream)?;
+        gemm_nvfp4(
+            w_gate, gs_gate, x_norm, gate_ptr, rows, n_ff, n_embd, scratch, stream,
+        )?;
+        gemm_nvfp4(
+            w_up, gs_up, x_norm, up_ptr, rows, n_ff, n_embd, scratch, stream,
+        )?;
         if let Some(ov) = overlay {
             let x_in = f32p(&scratch.x_norm);
             if let Some(slot) = ov.target_slot(lw.layer, DenseLoraTarget::GateUpProj) {
@@ -2126,25 +2091,24 @@ fn ffn_sublayer(
         }
         let n = rows * n_ff;
         let out = f32m(&mut scratch.ffn_act);
-        check_rc(
-            "barbatos_qwen4_nvfp4_dense_swiglu_f32",
-            unsafe {
-                ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
-                    gate_ptr,
-                    up_ptr,
-                    out,
-                    n as i32,
-                    stream.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_qwen4_nvfp4_dense_swiglu_f32", unsafe {
+            ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                gate_ptr,
+                up_ptr,
+                out,
+                n as i32,
+                stream.raw(),
+            )
+        })?;
     }
 
     let down_in = f32p(&scratch.ffn_act);
     let down_out = f32m(&mut scratch.ffn_out);
     let w_down = cvoidp(&lw.down);
     let gs_down = lw.down_gscale;
-    gemm_nvfp4(w_down, gs_down, down_in, down_out, rows, n_embd, n_ff, scratch, stream)?;
+    gemm_nvfp4(
+        w_down, gs_down, down_in, down_out, rows, n_embd, n_ff, scratch, stream,
+    )?;
     if let Some(slot) = overlay.and_then(|ov| ov.target_slot(lw.layer, DenseLoraTarget::FfnDown)) {
         add_lora_delta_to(
             slot,
@@ -2303,20 +2267,17 @@ fn ffn_sublayer_lt(
                 "glimmer cublasLt swiglu_quant_f32 scratch too small for rows={rows}, n_ff={n_ff}"
             );
         }
-        check_rc(
-            "barbatos_glimmer_lt_swiglu_quant_f32",
-            unsafe {
-                ffi::barbatos_glimmer_lt_swiglu_quant_f32(
-                    gu_f32 as *const f32,
-                    scratch.lt_act_codes.as_mut_ptr() as *mut u8,
-                    scratch.lt_act_scales.as_mut_ptr() as *mut u8,
-                    scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
-                    rows as i32,
-                    n_ff as i32,
-                    stream.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_glimmer_lt_swiglu_quant_f32", unsafe {
+            ffi::barbatos_glimmer_lt_swiglu_quant_f32(
+                gu_f32 as *const f32,
+                scratch.lt_act_codes.as_mut_ptr() as *mut u8,
+                scratch.lt_act_scales.as_mut_ptr() as *mut u8,
+                scratch.lt_gscale_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                n_ff as i32,
+                stream.raw(),
+            )
+        })?;
         // If `ffn_down` has an active LoRA, also populate FP32 `scratch.ffn_act`.
         if has_down_lora {
             if rows == 1 {
@@ -2380,14 +2341,7 @@ fn ffn_sublayer_lt(
     // 4. ONE Down GEMM with BF16 output.
     let d_out = scratch.lt_down_bf16.as_mut_ptr();
     lt_gemm_prequant_bf16(
-        weights,
-        lt_down,
-        scratch,
-        d_out,
-        lt_rows,
-        n_embd,
-        n_ff,
-        stream,
+        weights, lt_down, scratch, d_out, lt_rows, n_embd, n_ff, stream,
     )?;
 
     // 5. Optional FfnDown LoRA + fused post-ablate + post-norm + residual add.
@@ -2402,7 +2356,9 @@ fn ffn_sublayer_lt(
     };
     if has_down_lora {
         let ov = overlay.expect("checked active");
-        let slot = ov.target_slot(layer, DenseLoraTarget::FfnDown).expect("checked active");
+        let slot = ov
+            .target_slot(layer, DenseLoraTarget::FfnDown)
+            .expect("checked active");
         convert_bf16_to_f32(
             scratch.lt_down_bf16.as_ptr() as *const u16,
             f32m(&mut scratch.ffn_out),
@@ -2466,7 +2422,12 @@ fn ffn_sublayer_lt(
 }
 
 /// Copy the post-layer residual stream into tap `k` of `scratch.tap_out`.
-fn copy_tap(scratch: &mut GlimmerScratch, k: usize, rows: usize, stream: &CudaStream) -> Result<()> {
+fn copy_tap(
+    scratch: &mut GlimmerScratch,
+    k: usize,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
     let n_embd = scratch.n_embd;
     let off = scratch.tap_offset_bytes(k);
     let bytes = rows * n_embd * 4;
@@ -2528,22 +2489,28 @@ fn layer_forward(
             stream,
         )?
     } else {
-        check_rc(
-            "barbatos_glimmer_rmsnorm_f32(attn_norm)",
-            unsafe {
-                ffi::barbatos_glimmer_rmsnorm_f32(
-                    f32p(&scratch.x),
-                    f32p(&lw.attn_norm),
-                    f32m(&mut scratch.x_norm),
-                    rows as i32,
-                    geom.n_embd as i32,
-                    geom.rms_norm_eps,
-                    stream.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_glimmer_rmsnorm_f32(attn_norm)", unsafe {
+            ffi::barbatos_glimmer_rmsnorm_f32(
+                f32p(&scratch.x),
+                f32p(&lw.attn_norm),
+                f32m(&mut scratch.x_norm),
+                rows as i32,
+                geom.n_embd as i32,
+                geom.rms_norm_eps,
+                stream.raw(),
+            )
+        })?;
         qkvg_projection(lw, scratch, rows, overlay, stream)?;
-        attention(weights, kv_pool, lw, scratch, rows, fa2_runs, fa2_verify_run_len, stream)?;
+        attention(
+            weights,
+            kv_pool,
+            lw,
+            scratch,
+            rows,
+            fa2_runs,
+            fa2_verify_run_len,
+            stream,
+        )?;
         attn_sublayer(weights, lw, scratch, rows, overlay, stream)?;
         false
     };
@@ -2608,27 +2575,23 @@ fn head(
     }
 
     // Final RMSNorm with the UNSHIFTED output_norm weight.
-    check_rc(
-        "barbatos_glimmer_rmsnorm_f32(output_norm)",
-        unsafe {
-            ffi::barbatos_glimmer_rmsnorm_f32(
-                f32p(&scratch.x),
-                f32p(&weights.output_norm),
-                f32m(&mut scratch.x_norm),
-                rows as i32,
-                n_embd as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_rmsnorm_f32(output_norm)", unsafe {
+        ffi::barbatos_glimmer_rmsnorm_f32(
+            f32p(&scratch.x),
+            f32p(&weights.output_norm),
+            f32m(&mut scratch.x_norm),
+            rows as i32,
+            n_embd as i32,
+            geom.rms_norm_eps,
+            stream.raw(),
+        )
+    })?;
 
     // Compact the sample rows into the front of `x_norm` when they are not
     // already `0..n_sample` (strictly increasing => in-place safe: target
     // k <= source r_k, and every later source is > r_k).
     if let Some(list) = sample_rows {
-        let identity =
-            list.len() == rows && list.iter().enumerate().all(|(k, &r)| k == r);
+        let identity = list.len() == rows && list.iter().enumerate().all(|(k, &r)| k == r);
         if !identity {
             let row_bytes = n_embd * 4;
             for (k, &r) in list.iter().enumerate() {
@@ -2638,17 +2601,14 @@ fn head(
                 let (src_off, dst_off) = (r * row_bytes, k * row_bytes);
                 // Split the borrow via raw pointer arithmetic on the buffer.
                 let base = scratch.x_norm.as_mut_ptr() as *mut u8;
-                check_rc(
-                    "barbatos_cuda_memcpy_d2d_async(sample_gather)",
-                    unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            base.add(dst_off) as *mut c_void,
-                            base.add(src_off) as *const c_void,
-                            row_bytes,
-                            stream.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_cuda_memcpy_d2d_async(sample_gather)", unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        base.add(dst_off) as *mut c_void,
+                        base.add(src_off) as *const c_void,
+                        row_bytes,
+                        stream.raw(),
+                    )
+                })?;
             }
         }
     }
@@ -2678,41 +2638,35 @@ fn head(
         let params_ptr = match sample_mode {
             GlimmerSampleMode::Greedy => std::ptr::null(),
             GlimmerSampleMode::TopKp => {
-                check_rc(
-                    "barbatos_glimmer_apply_penalties_bf16",
-                    unsafe {
-                        ffi::barbatos_glimmer_apply_penalties_bf16(
-                            scratch.logits.as_mut_ptr(),
-                            scratch.penalty_counts_dev.as_ptr() as *const i32,
-                            scratch.penalty_ids_dev.as_ptr() as *const i32,
-                            scratch.penalty_vals_dev.as_ptr() as *const f32,
-                            n_sample as i32,
-                            n_vocab as i32,
-                            super::scratch::GLIMMER_PENALTY_CAP as i32,
-                            geom.output_multiplier,
-                            geom.final_logit_softcapping,
-                            stream.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_glimmer_apply_penalties_bf16", unsafe {
+                    ffi::barbatos_glimmer_apply_penalties_bf16(
+                        scratch.logits.as_mut_ptr(),
+                        scratch.penalty_counts_dev.as_ptr() as *const i32,
+                        scratch.penalty_ids_dev.as_ptr() as *const i32,
+                        scratch.penalty_vals_dev.as_ptr() as *const f32,
+                        n_sample as i32,
+                        n_vocab as i32,
+                        super::scratch::GLIMMER_PENALTY_CAP as i32,
+                        geom.output_multiplier,
+                        geom.final_logit_softcapping,
+                        stream.raw(),
+                    )
+                })?;
                 scratch.sample_params_dev.as_ptr()
             }
         };
-        check_rc(
-            "barbatos_glimmer_softcap_and_sample_bf16",
-            unsafe {
-                ffi::barbatos_glimmer_softcap_and_sample_bf16(
-                    scratch.logits.as_ptr(),
-                    i32m(&mut scratch.sampled_ids_dev),
-                    n_sample as i32,
-                    n_vocab as i32,
-                    geom.output_multiplier,
-                    geom.final_logit_softcapping,
-                    params_ptr,
-                    stream.raw(),
-                )
-            },
-        )?;
+        check_rc("barbatos_glimmer_softcap_and_sample_bf16", unsafe {
+            ffi::barbatos_glimmer_softcap_and_sample_bf16(
+                scratch.logits.as_ptr(),
+                i32m(&mut scratch.sampled_ids_dev),
+                n_sample as i32,
+                n_vocab as i32,
+                geom.output_multiplier,
+                geom.final_logit_softcapping,
+                params_ptr,
+                stream.raw(),
+            )
+        })?;
         return Ok(());
     } else {
         let w_head = cvoidp(&weights.output);
@@ -2720,70 +2674,54 @@ fn head(
         let x_in = f32p(&scratch.x_norm);
         let logits_out = f32m(&mut scratch.logits);
         gemm_nvfp4(
-            w_head,
-            gs_head,
-            x_in,
-            logits_out,
-            n_sample,
-            n_vocab,
-            n_embd,
-            scratch,
-            stream,
+            w_head, gs_head, x_in, logits_out, n_sample, n_vocab, n_embd, scratch, stream,
         )?;
     }
 
     // Softcap: v = softcap * tanh((v * output_multiplier) / softcap).
-    check_rc(
-        "barbatos_glimmer_logits_softcap_f32",
-        unsafe {
-            ffi::barbatos_glimmer_logits_softcap_f32(
-                f32m(&mut scratch.logits),
-                n_sample as i32,
-                n_vocab as i32,
-                geom.output_multiplier,
-                geom.final_logit_softcapping,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_logits_softcap_f32", unsafe {
+        ffi::barbatos_glimmer_logits_softcap_f32(
+            f32m(&mut scratch.logits),
+            n_sample as i32,
+            n_vocab as i32,
+            geom.output_multiplier,
+            geom.final_logit_softcapping,
+            stream.raw(),
+        )
+    })?;
 
     match sample_mode {
         GlimmerSampleMode::Greedy => {
-            check_rc(
-                "barbatos_glimmer_argmax_f32",
-                unsafe {
-                    ffi::barbatos_glimmer_argmax_f32(
-                        f32p(&scratch.logits),
-                        i32m(&mut scratch.sampled_ids_dev),
-                        n_sample as i32,
-                        n_vocab as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_glimmer_argmax_f32", unsafe {
+                ffi::barbatos_glimmer_argmax_f32(
+                    f32p(&scratch.logits),
+                    i32m(&mut scratch.sampled_ids_dev),
+                    n_sample as i32,
+                    n_vocab as i32,
+                    stream.raw(),
+                )
+            })?;
         }
         GlimmerSampleMode::TopKp => {
-            check_rc(
-                "barbatos_glimmer_apply_penalties_f32",
-                unsafe {
-                    ffi::barbatos_glimmer_apply_penalties_f32(
-                        f32m(&mut scratch.logits),
-                        scratch.penalty_counts_dev.as_ptr() as *const i32,
-                        scratch.penalty_ids_dev.as_ptr() as *const i32,
-                        scratch.penalty_vals_dev.as_ptr() as *const f32,
-                        n_sample as i32,
-                        n_vocab as i32,
-                        super::scratch::GLIMMER_PENALTY_CAP as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            check_rc("barbatos_glimmer_apply_penalties_f32", unsafe {
+                ffi::barbatos_glimmer_apply_penalties_f32(
+                    f32m(&mut scratch.logits),
+                    scratch.penalty_counts_dev.as_ptr() as *const i32,
+                    scratch.penalty_ids_dev.as_ptr() as *const i32,
+                    scratch.penalty_vals_dev.as_ptr() as *const f32,
+                    n_sample as i32,
+                    n_vocab as i32,
+                    super::scratch::GLIMMER_PENALTY_CAP as i32,
+                    stream.raw(),
+                )
+            })?;
             // `barbatos_sample_topkp_f32` has a 32-row split-vocab limit.
             let mut done = 0usize;
             while done < n_sample {
                 let chunk = (n_sample - done).min(GLIMMER_SAMPLE_CHUNK_ROWS);
                 let logits_off = logits_row_offset(n_vocab, done);
-                let params_off = done * std::mem::size_of::<super::scratch::GlimmerSampleParamsGpu>();
+                let params_off =
+                    done * std::mem::size_of::<super::scratch::GlimmerSampleParamsGpu>();
                 let logits_ptr = unsafe {
                     (scratch.logits.as_mut_ptr() as *mut u8).add(logits_off) as *const f32
                 };
@@ -2791,21 +2729,19 @@ fn head(
                     (scratch.sampled_ids_dev.as_mut_ptr() as *mut u8).add(done * 4) as *mut i32
                 };
                 let params_ptr = unsafe {
-                    (scratch.sample_params_dev.as_ptr() as *const u8).add(params_off) as *const c_void
+                    (scratch.sample_params_dev.as_ptr() as *const u8).add(params_off)
+                        as *const c_void
                 };
-                check_rc(
-                    "barbatos_sample_topkp_f32",
-                    unsafe {
-                        ffi::barbatos_sample_topkp_f32(
-                            logits_ptr,
-                            ids_ptr,
-                            chunk as i32,
-                            n_vocab as i32,
-                            params_ptr,
-                            stream.raw(),
-                        )
-                    },
-                )?;
+                check_rc("barbatos_sample_topkp_f32", unsafe {
+                    ffi::barbatos_sample_topkp_f32(
+                        logits_ptr,
+                        ids_ptr,
+                        chunk as i32,
+                        n_vocab as i32,
+                        params_ptr,
+                        stream.raw(),
+                    )
+                })?;
                 done += chunk;
             }
         }
@@ -2871,7 +2807,8 @@ fn splice_vision_rows(
             let contiguous_rows = next.batch_row == prev.batch_row + 1;
             // Rows are contiguous in host memory only when the next slice
             // starts exactly one row after the previous one.
-            let contiguous_emb = unsafe { next.embedding.as_ptr() == prev.embedding.as_ptr().add(n_embd) };
+            let contiguous_emb =
+                unsafe { next.embedding.as_ptr() == prev.embedding.as_ptr().add(n_embd) };
             if contiguous_rows && contiguous_emb {
                 run += 1;
             } else {
@@ -3002,7 +2939,7 @@ fn download_f32_region(
     bytes: usize,
     stream: &CudaStream,
 ) -> Result<Vec<f32>> {
-    if bytes % 4 != 0 {
+    if !bytes.is_multiple_of(4) {
         bail!("glimmer probe download: byte count {bytes} is not a multiple of 4");
     }
     if byte_offset + bytes > buf.bytes() {
@@ -3051,7 +2988,9 @@ pub fn probe_last_token_hidden_and_logits(
     tokens: &[i32],
     stream: &CudaStream,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    probe_last_token_hidden_and_logits_from_pos(weights, kv_pool, scratch, slot_id, tokens, 0, stream)
+    probe_last_token_hidden_and_logits_from_pos(
+        weights, kv_pool, scratch, slot_id, tokens, 0, stream,
+    )
 }
 
 pub fn probe_last_token_hidden_and_logits_from_pos(
@@ -3067,7 +3006,10 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
         bail!("glimmer probe: empty token list");
     }
     if start_pos >= tokens.len() {
-        bail!("glimmer probe: start_pos {start_pos} >= tokens.len() {}", tokens.len());
+        bail!(
+            "glimmer probe: start_pos {start_pos} >= tokens.len() {}",
+            tokens.len()
+        );
     }
     if slot_id >= kv_pool.max_slots {
         bail!(
@@ -3086,7 +3028,10 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
         let chunk_tokens = &tokens[pos..end];
         let rows = chunk_tokens.len();
         if rows > scratch.max_rows {
-            bail!("glimmer probe: chunk rows {rows} exceed max_rows {}", scratch.max_rows);
+            bail!(
+                "glimmer probe: chunk rows {rows} exceed max_rows {}",
+                scratch.max_rows
+            );
         }
         let slot_ids = vec![slot_id as i32; rows];
         let positions: Vec<i32> = (pos..end).map(|i| i as i32).collect();
@@ -3143,20 +3088,17 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
     // Final RMSNorm on the LAST prompt token row ONLY -> scratch.x_norm row 0.
     let last_row = last_rows.saturating_sub(1);
     let x_last = unsafe { (scratch.x.as_ptr() as *const f32).add(last_row * n_embd) };
-    check_rc(
-        "barbatos_glimmer_rmsnorm_f32(output_norm)",
-        unsafe {
-            ffi::barbatos_glimmer_rmsnorm_f32(
-                x_last,
-                f32p(&weights.output_norm),
-                f32m(&mut scratch.x_norm),
-                1,
-                n_embd as i32,
-                geom.rms_norm_eps,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_rmsnorm_f32(output_norm)", unsafe {
+        ffi::barbatos_glimmer_rmsnorm_f32(
+            x_last,
+            f32p(&weights.output_norm),
+            f32m(&mut scratch.x_norm),
+            1,
+            n_embd as i32,
+            geom.rms_norm_eps,
+            stream.raw(),
+        )
+    })?;
 
     // LM head on that single row (F32 logits).
     if weights.lt_head_ready(1) {
@@ -3167,14 +3109,7 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
         lt_quant_f32(scratch, x_in, 1, n_embd, stream)?;
         let logits_out = f32m(&mut scratch.logits);
         lt_gemm_prequant_f32(
-            weights,
-            lt_head,
-            scratch,
-            logits_out,
-            1,
-            n_vocab,
-            n_embd,
-            stream,
+            weights, lt_head, scratch, logits_out, 1, n_vocab, n_embd, stream,
         )?;
     } else {
         let x_in = f32p(&scratch.x_norm);
@@ -3192,19 +3127,16 @@ pub fn probe_last_token_hidden_and_logits_from_pos(
         )?;
     }
 
-    check_rc(
-        "barbatos_glimmer_logits_softcap_f32",
-        unsafe {
-            ffi::barbatos_glimmer_logits_softcap_f32(
-                f32m(&mut scratch.logits),
-                1,
-                n_vocab as i32,
-                geom.output_multiplier,
-                geom.final_logit_softcapping,
-                stream.raw(),
-            )
-        },
-    )?;
+    check_rc("barbatos_glimmer_logits_softcap_f32", unsafe {
+        ffi::barbatos_glimmer_logits_softcap_f32(
+            f32m(&mut scratch.logits),
+            1,
+            n_vocab as i32,
+            geom.output_multiplier,
+            geom.final_logit_softcapping,
+            stream.raw(),
+        )
+    })?;
 
     // Copy the single hidden row (26.6 KB) and the [n_vocab] logits row to host.
     let hidden = download_f32_region(&scratch.x_norm, 0, n_embd * 4, stream)?;
@@ -3266,11 +3198,51 @@ pub fn forward_batch(
     )
 }
 
-/// Eager forward with optional prefill vision rows spliced into `scratch.x`
-/// right after text embedding and before layer 0.
-///
-/// Vestigial/empty `vision_rows` takes the exact text-only path; decode batches
-/// must always pass `&[]`.
+/// Prewarm every cublasLt GEMM bucket a decode graph of `rows` rows will run
+/// (QKVG, O, GateUp, Down BF16 outputs; LM head F32 output). MUST be called
+/// BEFORE `StreamCaptureGuard::begin` for every captured bucket.
+fn prewarm_lt_buckets(
+    weights: &GlimmerWeights,
+    scratch: &GlimmerScratch,
+    rows: usize,
+    n_sample: usize,
+) -> Result<()> {
+    let Some(ctx) = weights.lt_ctx.as_ref() else {
+        return Ok(());
+    };
+    if rows < weights.lt_min_m {
+        return Ok(());
+    }
+    let g = &weights.geometry;
+    let lt_rows = lt_padded_rows(rows, scratch.max_rows);
+    let buckets = [
+        (lt_rows, g.qkvg_dim(), g.n_embd, true),
+        (lt_rows, g.n_embd, g.q_dim(), true),
+        (lt_rows, g.gate_up_dim(), g.n_embd, true),
+        (lt_rows, g.n_embd, g.n_ff, true),
+    ];
+    for (r, out_dim, in_dim, out_bf16) in buckets {
+        ctx.prewarm(r, out_dim, in_dim, out_bf16)?;
+    }
+    if n_sample >= weights.lt_min_m {
+        let logits_bf16_cap = scratch.logits.bytes() / (g.n_vocab * 2);
+        let head_rows = lt_padded_rows(n_sample, logits_bf16_cap);
+        ctx.prewarm(head_rows, g.n_vocab, g.n_embd, true)?;
+    }
+    Ok(())
+}
+
+/// Capture `body` into a `CudaGraphExec`. The caller must have drained
+/// `stream` first; a failing body leaves the stream clean.
+fn capture_graph_once<F>(stream: &CudaStream, body: F) -> Result<CudaGraphExec>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let guard = StreamCaptureGuard::begin(stream)?;
+    body()?;
+    guard.finish().map_err(Into::into)
+}
+
 pub fn forward_batch_with_vision(
     weights: &GlimmerWeights,
     kv_pool: &GlimmerKvPoolGpu,
@@ -3319,51 +3291,6 @@ pub fn forward_batch_with_vision_overlay(
     )
 }
 
-/// Prewarm every cublasLt GEMM bucket a decode graph of `rows` rows will run
-/// (QKVG, O, GateUp, Down BF16 outputs; LM head F32 output). MUST be called
-/// BEFORE `StreamCaptureGuard::begin` for every captured bucket.
-fn prewarm_lt_buckets(
-    weights: &GlimmerWeights,
-    scratch: &GlimmerScratch,
-    rows: usize,
-    n_sample: usize,
-) -> Result<()> {
-    let Some(ctx) = weights.lt_ctx.as_ref() else {
-        return Ok(());
-    };
-    if rows < weights.lt_min_m {
-        return Ok(());
-    }
-    let g = &weights.geometry;
-    let lt_rows = lt_padded_rows(rows, scratch.max_rows);
-    let buckets = [
-        (lt_rows, g.qkvg_dim(), g.n_embd, true),
-        (lt_rows, g.n_embd, g.q_dim(), true),
-        (lt_rows, g.gate_up_dim(), g.n_embd, true),
-        (lt_rows, g.n_embd, g.n_ff, true),
-    ];
-    for (r, out_dim, in_dim, out_bf16) in buckets {
-        ctx.prewarm(r, out_dim, in_dim, out_bf16)?;
-    }
-    if n_sample >= weights.lt_min_m {
-        let logits_bf16_cap = scratch.logits.bytes() / (g.n_vocab * 2);
-        let head_rows = lt_padded_rows(n_sample, logits_bf16_cap);
-        ctx.prewarm(head_rows, g.n_vocab, g.n_embd, true)?;
-    }
-    Ok(())
-}
-
-/// Capture `body` into a `CudaGraphExec`. The caller must have drained
-/// `stream` first; a failing body leaves the stream clean.
-fn capture_graph_once<F>(stream: &CudaStream, body: F) -> Result<CudaGraphExec>
-where
-    F: FnOnce() -> Result<()>,
-{
-    let guard = StreamCaptureGuard::begin(stream)?;
-    body()?;
-    guard.finish().map_err(Into::into)
-}
-
 /// Forward with CUDA Graph replay/capture.
 ///
 /// A pure decode batch (`rows <= GLIMMER_GRAPH_MAX_ROWS`, every row sampled in
@@ -3407,12 +3334,8 @@ pub fn forward_batch_with_graph_cache_overlay(
     batch.validate()?;
     let overlay_id = overlay.map_or(0, DenseOverlayHandle::id);
     let flags = graph_flags(weights, kv_pool, scratch, sample_mode);
-    let key: Option<GlimmerGraphKey> = graph_key_for_batch_with_overlay(
-        batch,
-        flags,
-        weights.geometry.n_layers,
-        overlay_id,
-    );
+    let key: Option<GlimmerGraphKey> =
+        graph_key_for_batch_with_overlay(batch, flags, weights.geometry.n_layers, overlay_id);
 
     if let (Some(key), false) = (key, cache.capture_disabled()) {
         if !cache.contains_key(key) {
@@ -3636,7 +3559,10 @@ mod tests {
                 sample_rows: Some(&bad),
                 ..b
             };
-            assert!(bb.validate().is_err(), "sample_rows {bad:?} should be rejected");
+            assert!(
+                bb.validate().is_err(),
+                "sample_rows {bad:?} should be rejected"
+            );
         }
         let mut neg_pos = pos.clone();
         neg_pos[3] = -1;
@@ -3683,13 +3609,7 @@ mod tests {
             use_fa2_verify: false,
         };
         // Pure flag equality semantics the forward path relies on.
-        assert_ne!(
-            f,
-            GlimmerGraphFlags {
-                taps: true,
-                ..f
-            }
-        );
+        assert_ne!(f, GlimmerGraphFlags { taps: true, ..f });
         assert_ne!(
             f,
             GlimmerGraphFlags {
@@ -3802,10 +3722,15 @@ mod tests {
             assert_eq!(joined.row_hash(i), whole.row_hash(i), "hash {i}");
         }
         assert_eq!(joined.row_hash(6), None);
-        assert!(joined.append(GlimmerVisionEmbeddings::new(vec![0.0; 3], 3).unwrap()).is_err());
+        assert!(joined
+            .append(GlimmerVisionEmbeddings::new(vec![0.0; 3], 3).unwrap())
+            .is_err());
         let copy = joined.clone();
         for i in 0..copy.row_count() {
-            assert!(std::ptr::eq(copy.row(i), joined.row(i)), "row {i} was copied");
+            assert!(
+                std::ptr::eq(copy.row(i), joined.row(i)),
+                "row {i} was copied"
+            );
         }
     }
 
@@ -3941,20 +3866,21 @@ mod tests {
 
     #[test]
     fn validate_lora_slot_against_dims_rejects_mismatched_dims_and_layer() {
-        let make_slot = |layer: u16, target: DenseLoraTarget, in_dim: usize, out_dim: usize, rank: u16| {
-            DenseOverlayTargetSlot {
-                layer,
-                target,
-                rank,
-                in_dim,
-                out_dim,
-                scale: 1.0,
-                a_device_addr: 0,
-                a_is_f32: false,
-                b_device_addr: 0,
-                b_is_f32: true,
-            }
-        };
+        let make_slot =
+            |layer: u16, target: DenseLoraTarget, in_dim: usize, out_dim: usize, rank: u16| {
+                DenseOverlayTargetSlot {
+                    layer,
+                    target,
+                    rank,
+                    in_dim,
+                    out_dim,
+                    scale: 1.0,
+                    a_device_addr: 0,
+                    a_is_f32: false,
+                    b_device_addr: 0,
+                    b_is_f32: true,
+                }
+            };
         // Model dims: n_layers=52, n_embd=6656, n_ff=19968, q_dim=4096, kv_dim=256
         let ok = make_slot(0, DenseLoraTarget::KProj, 6656, 256, 16);
         assert!(validate_lora_slot_against_dims(&ok, 52, 6656, 19968, 4096, 256).is_ok());
@@ -3968,7 +3894,13 @@ mod tests {
         let bad_layer = make_slot(52, DenseLoraTarget::KProj, 6656, 256, 16);
         assert!(validate_lora_slot_against_dims(&bad_layer, 52, 6656, 19968, 4096, 256).is_err());
 
-        let bad_rank = make_slot(0, DenseLoraTarget::KProj, 6656, 256, (GLIMMER_MAX_LORA_RANK + 1) as u16);
+        let bad_rank = make_slot(
+            0,
+            DenseLoraTarget::KProj,
+            6656,
+            256,
+            (GLIMMER_MAX_LORA_RANK + 1) as u16,
+        );
         assert!(validate_lora_slot_against_dims(&bad_rank, 52, 6656, 19968, 4096, 256).is_err());
     }
 }

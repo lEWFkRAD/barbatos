@@ -2232,7 +2232,10 @@ mod bm_prefix_snap_tests {
         );
         // Changed final delimiter of the system snap itself -> no hit at all.
         let bad_sys_delim = [10u32, 20, 30, 41, 50, 60, 70, 80, 90];
-        assert_eq!(select_recurrent_snap_hit(conv, sys, &bad_sys_delim, fp1), None);
+        assert_eq!(
+            select_recurrent_snap_hit(conv, sys, &bad_sys_delim, fp1),
+            None
+        );
         // Evicted slot: no snaps resident -> cold replay, never a phantom hit.
         let warm = [10u32, 20, 30, 40, 50, 60, 70, 80, 90];
         assert_eq!(select_recurrent_snap_hit(None, None, &warm, fp1), None);

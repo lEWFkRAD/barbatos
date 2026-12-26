@@ -29,7 +29,11 @@ fn bench(m: &Model, name: &str, f: &dyn Fn(bool) -> i32) {
             v
         })
     };
-    let same = if state(&graphs[0]) == state(&graphs[1]) { "same bytes" } else { "BYTES DIFFER" };
+    let same = if state(&graphs[0]) == state(&graphs[1]) {
+        "same bytes"
+    } else {
+        "BYTES DIFFER"
+    };
     let mut us = [Vec::new(), Vec::new()];
     for round in 0..ROUNDS {
         for k in 0..2 {
@@ -45,22 +49,37 @@ fn bench(m: &Model, name: &str, f: &dyn Fn(bool) -> i32) {
         v.sort_by(f64::total_cmp);
         v[v.len() / 10]
     });
-    println!("{name:<28} {a:>9.1} {b:>9.1} {:>+7.1}%  {same}", (b / a - 1.0) * 100.0);
+    println!(
+        "{name:<28} {a:>9.1} {b:>9.1} {:>+7.1}%  {same}",
+        (b / a - 1.0) * 100.0
+    );
 }
 
 fn main() {
     let m = Model::new();
-    println!("{:<28} {:>9} {:>9} {:>8}", "whole call (us, p10)", "C++", "Rust", "delta");
+    println!(
+        "{:<28} {:>9} {:>9} {:>8}",
+        "whole call (us, p10)", "C++", "Rust", "delta"
+    );
     for (b, k) in [(1, 15), (2, 15), (4, 15), (8, 15), (1, 4)] {
         bench(&m, &format!("forward b={b} k={k}"), &|r| m.forward(r, b, k));
     }
     let engine = [6656, MAX_ROWS as i32 * 6656];
     for n in [1, 16, 128] {
-        bench(&m, &format!("commit_slot n={n}"), &|r| m.commit_slot(r, n, engine, 1, 3000));
+        bench(&m, &format!("commit_slot n={n}"), &|r| {
+            m.commit_slot(r, n, engine, 1, 3000)
+        });
     }
     for n in [8i32, 64] {
         let rows = up(&m.s, &(0..n).collect::<Vec<_>>());
-        let pairs = up(&m.s, &(0..n).flat_map(|r| [r % SLOTS as i32, 3000 + r]).collect::<Vec<_>>());
-        bench(&m, &format!("commit_indexed n={n}"), &|r| m.commit_indexed(r, n, &rows, &pairs));
+        let pairs = up(
+            &m.s,
+            &(0..n)
+                .flat_map(|r| [r % SLOTS as i32, 3000 + r])
+                .collect::<Vec<_>>(),
+        );
+        bench(&m, &format!("commit_indexed n={n}"), &|r| {
+            m.commit_indexed(r, n, &rows, &pairs)
+        });
     }
 }

@@ -384,7 +384,13 @@ impl Dsv41DsparkGate {
         let env_drafts = std::env::var("BARBATOS_DSV41_DSPARK_DRAFTS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&v| if v2 { (1..=5).contains(&v) } else { (1..=4).contains(&v) });
+            .filter(|&v| {
+                if v2 {
+                    (1..=5).contains(&v)
+                } else {
+                    (1..=4).contains(&v)
+                }
+            });
         let unsafe_override = if v2 {
             std::env::var("BARBATOS_DSV41_DSPARK_UNSAFE")
                 .ok()
@@ -431,7 +437,13 @@ impl Dsv41DsparkGate {
         let warm = self.measured_rounds < DSPARK_WARMUP_ROUNDS;
         let a = self.rolling_accept0;
         let limit = self.window.map(|w| w - 1).unwrap_or(5);
-        let env_drafts = env_drafts.filter(|&v| if v2 { (1..=5).contains(&v) } else { (1..=4).contains(&v) });
+        let env_drafts = env_drafts.filter(|&v| {
+            if v2 {
+                (1..=5).contains(&v)
+            } else {
+                (1..=4).contains(&v)
+            }
+        });
         let k_auto = match b {
             3 => usize::from(!warm && !self.guard && a >= 0.70),
             2 if self.guard => 0,
@@ -511,7 +523,9 @@ impl Dsv41DsparkGate {
         }
         let committed = 1. + sum as f64 / b as f64;
         let accept = sum as f64 / b as f64;
-        let push_ring = |c: &mut std::collections::VecDeque<f64>, a: &mut std::collections::VecDeque<f64>, cap: usize| {
+        let push_ring = |c: &mut std::collections::VecDeque<f64>,
+                         a: &mut std::collections::VecDeque<f64>,
+                         cap: usize| {
             if c.len() == cap {
                 c.pop_front();
                 a.pop_front();
@@ -519,8 +533,16 @@ impl Dsv41DsparkGate {
             c.push_back(committed);
             a.push_back(accept);
         };
-        push_ring(&mut self.recent_committed_64, &mut self.recent_accept_64, 64);
-        push_ring(&mut self.recent_committed_256, &mut self.recent_accept_256, 256);
+        push_ring(
+            &mut self.recent_committed_64,
+            &mut self.recent_accept_64,
+            64,
+        );
+        push_ring(
+            &mut self.recent_committed_256,
+            &mut self.recent_accept_256,
+            256,
+        );
         let ema = |old: f64, x: f64| {
             if self.measured_rounds == 1 {
                 x
@@ -662,7 +684,9 @@ pub fn dspark_env_path() -> Option<std::path::PathBuf> {
     }
     match t.to_ascii_lowercase().as_str() {
         "0" | "false" | "off" | "no" | "none" => None,
-        "1" | "true" | "on" | "yes" | "auto" => Some(std::path::PathBuf::from(DSPARK_DEFAULT_SIDECAR_PATH)),
+        "1" | "true" | "on" | "yes" | "auto" => {
+            Some(std::path::PathBuf::from(DSPARK_DEFAULT_SIDECAR_PATH))
+        }
         _ => Some(std::path::PathBuf::from(t)),
     }
 }
@@ -682,9 +706,7 @@ fn upload_bytes(raw: &[u8], stream: &CudaStream) -> Result<DeviceBuf> {
 }
 
 fn upload_f32_slice(vals: &[f32], stream: &CudaStream) -> Result<DeviceBuf> {
-    let raw = unsafe {
-        std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4)
-    };
+    let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
     upload_bytes(raw, stream)
 }
 
@@ -974,8 +996,9 @@ impl Dsv41DsparkGpu {
         main_geom: &DeepSeek41ModelGeometry,
         stream: &CudaStream,
     ) -> Result<Self> {
-        let side = Dsv41DsparkSidecar::open(sidecar_path.as_ref())
-            .with_context(|| format!("opening DSpark sidecar {}", sidecar_path.as_ref().display()))?;
+        let side = Dsv41DsparkSidecar::open(sidecar_path.as_ref()).with_context(|| {
+            format!("opening DSpark sidecar {}", sidecar_path.as_ref().display())
+        })?;
         if main_geom.n_embd != DSPARK_N_EMBD {
             bail!("DSpark: main model n_embd {} != 5120", main_geom.n_embd);
         }
@@ -1011,7 +1034,8 @@ impl Dsv41DsparkGpu {
                 )?;
                 stream.sync()?;
                 let tail = &blob[TAIL_OFFSET..TAIL_OFFSET + 16];
-                let f = |o: usize| f32::from_le_bytes([tail[o], tail[o + 1], tail[o + 2], tail[o + 3]]);
+                let f =
+                    |o: usize| f32::from_le_bytes([tail[o], tail[o + 1], tail[o + 2], tail[o + 3]]);
                 gs_g[i] = f(0);
                 gs_u[i] = f(4);
                 gs_d[i] = f(8);
@@ -1031,19 +1055,79 @@ impl Dsv41DsparkGpu {
                 gate_gs: upload_f32_slice(&gs_g, stream)?,
                 up_gs: upload_f32_slice(&gs_u, stream)?,
                 down_gs: upload_f32_slice(&gs_d, stream)?,
-                q_norm: upload_f32_tensor(&side, &format!("{b}attn_q_a_norm.weight"), 1280, stream)?,
-                kv_norm: upload_f32_tensor(&side, &format!("{b}attn_kv_a_norm.weight"), 512, stream)?,
+                q_norm: upload_f32_tensor(
+                    &side,
+                    &format!("{b}attn_q_a_norm.weight"),
+                    1280,
+                    stream,
+                )?,
+                kv_norm: upload_f32_tensor(
+                    &side,
+                    &format!("{b}attn_kv_a_norm.weight"),
+                    512,
+                    stream,
+                )?,
                 sinks: upload_f32_tensor(&side, &format!("{b}attn_sinks.weight"), 64, stream)?,
-                attn_norm: upload_f32_tensor(&side, &format!("{b}attn_norm.weight"), DSPARK_N_EMBD, stream)?,
-                ffn_norm: upload_f32_tensor(&side, &format!("{b}ffn_norm.weight"), DSPARK_N_EMBD, stream)?,
-                hc_attn_fn: upload_f32_tensor(&side, &format!("{b}hc_attn_fn.weight"), 20480 * 24, stream)?,
-                hc_attn_scale: upload_f32_tensor(&side, &format!("{b}hc_attn_scale.weight"), 3, stream)?,
-                hc_attn_base: upload_f32_tensor(&side, &format!("{b}hc_attn_base.weight"), 24, stream)?,
-                hc_ffn_fn: upload_f32_tensor(&side, &format!("{b}hc_ffn_fn.weight"), 20480 * 24, stream)?,
-                hc_ffn_scale: upload_f32_tensor(&side, &format!("{b}hc_ffn_scale.weight"), 3, stream)?,
-                hc_ffn_base: upload_f32_tensor(&side, &format!("{b}hc_ffn_base.weight"), 24, stream)?,
-                router: upload_router_rows(&side, &format!("{b}ffn_gate_inp.weight"), kept, stream)?,
-                router_bias: upload_router_bias(&side, &format!("{b}exp_probs_b.bias"), kept, stream)?,
+                attn_norm: upload_f32_tensor(
+                    &side,
+                    &format!("{b}attn_norm.weight"),
+                    DSPARK_N_EMBD,
+                    stream,
+                )?,
+                ffn_norm: upload_f32_tensor(
+                    &side,
+                    &format!("{b}ffn_norm.weight"),
+                    DSPARK_N_EMBD,
+                    stream,
+                )?,
+                hc_attn_fn: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_attn_fn.weight"),
+                    20480 * 24,
+                    stream,
+                )?,
+                hc_attn_scale: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_attn_scale.weight"),
+                    3,
+                    stream,
+                )?,
+                hc_attn_base: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_attn_base.weight"),
+                    24,
+                    stream,
+                )?,
+                hc_ffn_fn: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_ffn_fn.weight"),
+                    20480 * 24,
+                    stream,
+                )?,
+                hc_ffn_scale: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_ffn_scale.weight"),
+                    3,
+                    stream,
+                )?,
+                hc_ffn_base: upload_f32_tensor(
+                    &side,
+                    &format!("{b}hc_ffn_base.weight"),
+                    24,
+                    stream,
+                )?,
+                router: upload_router_rows(
+                    &side,
+                    &format!("{b}ffn_gate_inp.weight"),
+                    kept,
+                    stream,
+                )?,
+                router_bias: upload_router_bias(
+                    &side,
+                    &format!("{b}exp_probs_b.bias"),
+                    kept,
+                    stream,
+                )?,
             };
             stages.push(stage);
         }
@@ -1162,58 +1246,46 @@ impl Dsv41DsparkGpu {
         while r < n_rows {
             let n = (n_rows - r).min(8);
             let src = features.wrapping_add((row_offset + r) * DSPARK_FEATURE_DIM);
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_fc)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        src,
-                        sc.q8_ff.as_mut_ptr(),
-                        n as i32,
-                        DSPARK_FEATURE_DIM as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_fc)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        self.fc.as_ptr(),
-                        sc.q8_ff.as_ptr(),
-                        sc.mainx.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        DSPARK_N_EMBD as i32,
-                        DSPARK_FEATURE_DIM as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_rmsnorm_f32(dspark_enc)",
-                unsafe {
-                    ffi::barbatos_rmsnorm_f32(
-                        sc.mainx.as_ptr() as *const f32,
-                        self.enc_norm.as_ptr() as *const f32,
-                        sc.mainxn.as_mut_ptr() as *mut f32,
-                        n as i32,
-                        DSPARK_N_EMBD as i32,
-                        1e-20,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_enc)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.mainxn.as_ptr() as *const f32,
-                        sc.q8_h.as_mut_ptr(),
-                        n as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_fc)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    src,
+                    sc.q8_ff.as_mut_ptr(),
+                    n as i32,
+                    DSPARK_FEATURE_DIM as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_fc)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    self.fc.as_ptr(),
+                    sc.q8_ff.as_ptr(),
+                    sc.mainx.as_mut_ptr() as *mut f32,
+                    n as i32,
+                    DSPARK_N_EMBD as i32,
+                    DSPARK_FEATURE_DIM as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_rmsnorm_f32(dspark_enc)", unsafe {
+                ffi::barbatos_rmsnorm_f32(
+                    sc.mainx.as_ptr() as *const f32,
+                    self.enc_norm.as_ptr() as *const f32,
+                    sc.mainxn.as_mut_ptr() as *mut f32,
+                    n as i32,
+                    DSPARK_N_EMBD as i32,
+                    1e-20,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_enc)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    sc.mainxn.as_ptr() as *const f32,
+                    sc.q8_h.as_mut_ptr(),
+                    n as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
             // Positions [n] to device.
             {
                 let p = sc.pos_pinned.as_mut_slice();
@@ -1221,51 +1293,42 @@ impl Dsv41DsparkGpu {
                     let pos = (pos0 + (r + j) as i64) as i32;
                     p[j * 4..j * 4 + 4].copy_from_slice(&pos.to_le_bytes());
                 }
-                super::scratch::check_rc(
-                    "dspark_h2d(pos)",
-                    unsafe {
-                        ffi::barbatos_cuda_memcpy_h2d_async(
-                            sc.pos_dev.as_mut_ptr(),
-                            sc.pos_pinned.as_ptr() as *const c_void,
-                            n * 4,
-                            stream.raw(),
-                        )
-                    },
-                )?;
+                super::scratch::check_rc("dspark_h2d(pos)", unsafe {
+                    ffi::barbatos_cuda_memcpy_h2d_async(
+                        sc.pos_dev.as_mut_ptr(),
+                        sc.pos_pinned.as_ptr() as *const c_void,
+                        n * 4,
+                        stream.raw(),
+                    )
+                })?;
             }
             for l in 0..DSPARK_STAGES {
                 let st = &self.stages[l];
-                super::scratch::check_rc(
-                    "barbatos_q8_0_soa_gemm_preq_f32(dspark_wkv)",
-                    unsafe {
-                        ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                            st.wkv.as_ptr(),
-                            sc.q8_h.as_ptr(),
-                            sc.kvraw.as_mut_ptr() as *mut f32,
-                            n as i32,
-                            DSPARK_LATENT as i32,
-                            DSPARK_N_EMBD as i32,
-                            stream.raw(),
-                        )
-                    },
-                )?;
-                super::scratch::check_rc(
-                    "dspark_kv_rope_f16_f32(inject)",
-                    unsafe {
-                        ffi::dspark_kv_rope_f16_f32(
-                            sc.kvraw.as_ptr() as *const f32,
-                            st.kv_norm.as_ptr() as *const f32,
-                            sc.pos_dev.as_ptr() as *const i32,
-                            n as i32,
-                            1e-20,
-                            self.rope_freq.as_ptr() as *const f32,
-                            std::ptr::null_mut(),
-                            ring_addrs[l] as *mut u16,
-                            DSPARK_WINDOW_SLOTS as i32,
-                            stream.raw(),
-                        )
-                    },
-                )?;
+                super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_wkv)", unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        st.wkv.as_ptr(),
+                        sc.q8_h.as_ptr(),
+                        sc.kvraw.as_mut_ptr() as *mut f32,
+                        n as i32,
+                        DSPARK_LATENT as i32,
+                        DSPARK_N_EMBD as i32,
+                        stream.raw(),
+                    )
+                })?;
+                super::scratch::check_rc("dspark_kv_rope_f16_f32(inject)", unsafe {
+                    ffi::dspark_kv_rope_f16_f32(
+                        sc.kvraw.as_ptr() as *const f32,
+                        st.kv_norm.as_ptr() as *const f32,
+                        sc.pos_dev.as_ptr() as *const i32,
+                        n as i32,
+                        1e-20,
+                        self.rope_freq.as_ptr() as *const f32,
+                        std::ptr::null_mut(),
+                        ring_addrs[l] as *mut u16,
+                        DSPARK_WINDOW_SLOTS as i32,
+                        stream.raw(),
+                    )
+                })?;
             }
             for j in 0..n {
                 let pos = pos0 + (r + j) as i64;
@@ -1332,28 +1395,22 @@ impl Dsv41DsparkGpu {
         }
         {
             let sc = &mut self.scratch;
-            super::scratch::check_rc(
-                "dspark_h2d(meta)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_h2d_async(
-                        sc.meta_dev.as_mut_ptr(),
-                        sc.meta_pinned.as_ptr() as *const c_void,
-                        64 * 4,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_h2d(tokens)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_h2d_async(
-                        sc.tokens_dev.as_mut_ptr(),
-                        sc.tokens_pinned.as_ptr() as *const c_void,
-                        DSPARK_BLOCK * 4,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            super::scratch::check_rc("dspark_h2d(meta)", unsafe {
+                ffi::barbatos_cuda_memcpy_h2d_async(
+                    sc.meta_dev.as_mut_ptr(),
+                    sc.meta_pinned.as_ptr() as *const c_void,
+                    64 * 4,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dspark_h2d(tokens)", unsafe {
+                ffi::barbatos_cuda_memcpy_h2d_async(
+                    sc.tokens_dev.as_mut_ptr(),
+                    sc.tokens_pinned.as_ptr() as *const c_void,
+                    DSPARK_BLOCK * 4,
+                    stream.raw(),
+                )
+            })?;
         }
 
         let ring_addrs = [
@@ -1364,31 +1421,25 @@ impl Dsv41DsparkGpu {
         let meta_addr = self.scratch.meta_dev.device_addr() as u64;
         let sc = &mut self.scratch;
         // ---- Embedding: [anchor, mask, mask, mask, mask] -> 4 mHC streams ----
-        super::scratch::check_rc(
-            "barbatos_embed_bf16_f32(dspark_block)",
-            unsafe {
-                ffi::barbatos_embed_bf16_f32(
-                    self.main_token_embd as *const u16,
-                    sc.tokens_dev.as_ptr() as *const i32,
-                    sc.emb5.as_mut_ptr() as *mut f32,
-                    DSPARK_BLOCK as i32,
-                    DSPARK_N_EMBD as i32,
-                    stream.raw(),
-                )
-            },
-        )?;
-        super::scratch::check_rc(
-            "dsv41_hc_expand_f32(dspark_block)",
-            unsafe {
-                ffi::dsv41_hc_expand_f32(
-                    sc.emb5.as_ptr() as *const f32,
-                    sc.x.as_mut_ptr() as *mut f32,
-                    DSPARK_BLOCK as i32,
-                    DSPARK_N_EMBD as i32,
-                    stream.raw(),
-                )
-            },
-        )?;
+        super::scratch::check_rc("barbatos_embed_bf16_f32(dspark_block)", unsafe {
+            ffi::barbatos_embed_bf16_f32(
+                self.main_token_embd as *const u16,
+                sc.tokens_dev.as_ptr() as *const i32,
+                sc.emb5.as_mut_ptr() as *mut f32,
+                DSPARK_BLOCK as i32,
+                DSPARK_N_EMBD as i32,
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("dsv41_hc_expand_f32(dspark_block)", unsafe {
+            ffi::dsv41_hc_expand_f32(
+                sc.emb5.as_ptr() as *const f32,
+                sc.x.as_mut_ptr() as *mut f32,
+                DSPARK_BLOCK as i32,
+                DSPARK_N_EMBD as i32,
+                stream.raw(),
+            )
+        })?;
 
         let pos_ptr = meta_addr as *const i32;
         let start_ptr = (meta_addr + 5 * 4) as *const i32;
@@ -1401,25 +1452,22 @@ impl Dsv41DsparkGpu {
         for l in 0..DSPARK_STAGES {
             let st = &self.stages[l];
             // mHC attention mixes
-            super::scratch::check_rc(
-                "dsv41_hc_mixes_f32(dspark_attn)",
-                unsafe {
-                    ffi::dsv41_hc_mixes_f32(
-                        sc.x.as_ptr() as *const f32,
-                        st.hc_attn_fn.as_ptr() as *const f32,
-                        st.hc_attn_scale.as_ptr() as *const f32,
-                        st.hc_attn_base.as_ptr() as *const f32,
-                        sc.hc_ws.as_mut_ptr() as *mut f32,
-                        sc.coef_a.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        1e-20,
-                        1e-6,
-                        20,
-                        stream.raw(),
-                    )
-                },
-            )?;
+            super::scratch::check_rc("dsv41_hc_mixes_f32(dspark_attn)", unsafe {
+                ffi::dsv41_hc_mixes_f32(
+                    sc.x.as_ptr() as *const f32,
+                    st.hc_attn_fn.as_ptr() as *const f32,
+                    st.hc_attn_scale.as_ptr() as *const f32,
+                    st.hc_attn_base.as_ptr() as *const f32,
+                    sc.hc_ws.as_mut_ptr() as *mut f32,
+                    sc.coef_a.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    1e-20,
+                    1e-6,
+                    20,
+                    stream.raw(),
+                )
+            })?;
             // Collapse to the attention input (stream 0 for stage 0, previous FFN pre otherwise)
             let pre_src = if l == 0 {
                 sc.unit_pre.as_ptr()
@@ -1428,581 +1476,467 @@ impl Dsv41DsparkGpu {
             } else {
                 sc.coef_f1.as_ptr()
             };
-            super::scratch::check_rc(
-                "dsv41_hc_pre_f32(dspark_attn)",
-                unsafe {
-                    ffi::dsv41_hc_pre_f32(
-                        sc.x.as_ptr() as *const f32,
-                        pre_src as *const f32,
-                        24,
-                        sc.cur.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_rmsnorm_f32(dspark_attn)",
-                unsafe {
-                    ffi::barbatos_rmsnorm_f32(
-                        sc.cur.as_ptr() as *const f32,
-                        st.attn_norm.as_ptr() as *const f32,
-                        sc.normed.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        1e-20,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_attn)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.normed.as_ptr() as *const f32,
-                        sc.q8_normed.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Stage KV -> blockkv [5, 512] f32
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_wkv)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.wkv.as_ptr(),
-                        sc.q8_normed.as_ptr(),
-                        sc.kvraw.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_LATENT as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_kv_rope_f16_f32(block)",
-                unsafe {
-                    ffi::dspark_kv_rope_f16_f32(
-                        sc.kvraw.as_ptr() as *const f32,
-                        st.kv_norm.as_ptr() as *const f32,
-                        pos_ptr,
-                        DSPARK_BLOCK as i32,
-                        1e-20,
-                        self.rope_freq.as_ptr() as *const f32,
-                        sc.blockkv.as_mut_ptr() as *mut f32,
-                        std::ptr::null_mut(),
-                        0,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Q path: q_a -> q_norm -> q_b -> RoPE
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_q_a)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.wq_a.as_ptr(),
-                        sc.q8_normed.as_ptr(),
-                        sc.qr.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        1280,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_rmsnorm_f32(dspark_q)",
-                unsafe {
-                    ffi::barbatos_rmsnorm_f32(
-                        sc.qr.as_ptr() as *const f32,
-                        st.q_norm.as_ptr() as *const f32,
-                        sc.qr_norm.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        1280,
-                        1e-20,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_q)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.qr_norm.as_ptr() as *const f32,
-                        sc.q8_qr.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        1280,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_q_b)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.wq_b.as_ptr(),
-                        sc.q8_qr.as_ptr(),
-                        sc.q.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        (DSPARK_HEADS * DSPARK_LATENT) as i32,
-                        1280,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dsv41_q_rope_inplace_f32(dspark_q)",
-                unsafe {
-                    ffi::dsv41_q_rope_inplace_f32(
-                        sc.q.as_mut_ptr() as *mut f32,
-                        pos_ptr,
-                        self.rope_freq.as_ptr() as *const f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_HEADS as i32,
-                        DSPARK_LATENT as i32,
-                        DSPARK_ROPE_DIM as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Block MQA attention
-            super::scratch::check_rc(
-                "dspark_mqa_block_f32",
-                unsafe {
-                    ffi::dspark_mqa_block_f32(
-                        sc.q.as_ptr() as *const f32,
-                        ring_addrs[l] as *const u16,
-                        DSPARK_WINDOW_SLOTS as i32,
-                        start_ptr,
-                        win_n_ptr,
-                        sc.blockkv.as_ptr() as *const c_void,
-                        0,
-                        sel_ptr,
-                        DSPARK_BLOCK as i32,
-                        lim_ptr,
-                        pos_ptr,
-                        st.sinks.as_ptr() as *const f32,
-                        scale,
-                        self.rope_freq.as_ptr() as *const f32,
-                        1.0,
-                        DSPARK_BLOCK as i32,
-                        sc.attn.as_mut_ptr() as *mut f32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Grouped output attention
-            super::scratch::check_rc(
-                "dsv41_attn_out_grouped_a_q8_0_soa_f32(dspark)",
-                unsafe {
-                    ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
-                        sc.attn.as_ptr() as *const f32,
-                        st.wo_a.as_ptr(),
-                        sc.oa.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_oa)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.oa.as_ptr() as *const f32,
-                        sc.q8_oa.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        8192,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_wo_b)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.wo_b.as_ptr(),
-                        sc.q8_oa.as_ptr(),
-                        sc.attn_o.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        8192,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // mHC attention post
-            super::scratch::check_rc(
-                "dsv41_hc_post_f32(dspark_attn)",
-                unsafe {
-                    ffi::dsv41_hc_post_f32(
-                        sc.attn_o.as_ptr() as *const f32,
-                        sc.x.as_ptr() as *const f32,
-                        sc.coef_a.as_ptr() as *const f32,
-                        24,
-                        sc.x2.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // FFN mHC mixes
-            let coef_f = if l & 1 == 0 {
-                sc.coef_f0.as_mut_ptr()
-            } else {
-                sc.coef_f1.as_mut_ptr()
-            };
-            super::scratch::check_rc(
-                "dsv41_hc_mixes_f32(dspark_ffn)",
-                unsafe {
-                    ffi::dsv41_hc_mixes_f32(
-                        sc.x2.as_ptr() as *const f32,
-                        st.hc_ffn_fn.as_ptr() as *const f32,
-                        st.hc_ffn_scale.as_ptr() as *const f32,
-                        st.hc_ffn_base.as_ptr() as *const f32,
-                        sc.hc_ws.as_mut_ptr() as *mut f32,
-                        coef_f as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        1e-20,
-                        1e-6,
-                        20,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dsv41_hc_pre_f32(dspark_ffn)",
-                unsafe {
-                    ffi::dsv41_hc_pre_f32(
-                        sc.x2.as_ptr() as *const f32,
-                        sc.coef_a.as_ptr() as *const f32,
-                        24,
-                        sc.cur.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_rmsnorm_f32(dspark_ffn)",
-                unsafe {
-                    ffi::barbatos_rmsnorm_f32(
-                        sc.cur.as_ptr() as *const f32,
-                        st.ffn_norm.as_ptr() as *const f32,
-                        sc.normed.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        1e-20,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Router over kept 32 experts (sqrt-softplus top-3, scale 1.5)
-            super::scratch::check_rc(
-                "dsv41_gemm_f32_f32(dspark_router)",
-                unsafe {
-                    ffi::dsv41_gemm_f32_f32(
-                        st.router.as_ptr() as *const f32,
-                        sc.normed.as_ptr() as *const f32,
-                        sc.rlogits.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dsv41_moe_route_sqrtsoftplus(dspark)",
-                unsafe {
-                    ffi::dsv41_moe_route_sqrtsoftplus(
-                        sc.rlogits.as_ptr() as *const f32,
-                        st.router_bias.as_ptr() as *const f32,
-                        sc.route_ids.as_mut_ptr() as *mut i32,
-                        sc.route_w.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        32,
-                        DSPARK_TOP_K as i32,
-                        1.5,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Shared expert input (48-byte Q8_1 for dense, 36-byte for NVFP4 MoE)
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_moe)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.normed.as_ptr() as *const f32,
-                        sc.q8_normed.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_quantize_q8_1_f32(dspark_moe)",
-                unsafe {
-                    ffi::dspark_quantize_q8_1_f32(
-                        sc.normed.as_ptr() as *const f32,
-                        sc.q8_routed_36.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            let live = if l == DSPARK_STAGES - 1 {
-                live_ptr
-            } else {
-                std::ptr::null()
-            };
-            super::scratch::check_rc(
-                "dspark_moe_gate_up_nvfp4_f32",
-                unsafe {
-                    ffi::dspark_moe_gate_up_nvfp4_f32(
-                        st.gate_exps.as_ptr(),
-                        st.up_exps.as_ptr(),
-                        st.gate_gs.as_ptr() as *const f32,
-                        st.up_gs.as_ptr() as *const f32,
-                        DSPARK_N_EMBD as i32,
-                        DSPARK_N_FF as i32,
-                        sc.q8_routed_36.as_ptr(),
-                        sc.route_ids.as_ptr() as *const i32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_TOP_K as i32,
-                        10.0,
-                        live,
-                        sc.moe_h.as_mut_ptr() as *mut f32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_quantize_q8_1_f32(dspark_moe_h)",
-                unsafe {
-                    ffi::dspark_quantize_q8_1_f32(
-                        sc.moe_h.as_ptr() as *const f32,
-                        sc.q8_moeh_36.as_mut_ptr(),
-                        (DSPARK_BLOCK * DSPARK_TOP_K) as i32,
-                        DSPARK_N_FF as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_moe_down_nvfp4_f32",
-                unsafe {
-                    ffi::dspark_moe_down_nvfp4_f32(
-                        st.down_exps.as_ptr(),
-                        st.down_gs.as_ptr() as *const f32,
-                        DSPARK_N_FF as i32,
-                        DSPARK_N_EMBD as i32,
-                        sc.q8_moeh_36.as_ptr(),
-                        sc.route_ids.as_ptr() as *const i32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_TOP_K as i32,
-                        live,
-                        sc.moe_d.as_mut_ptr() as *mut f32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // Shared expert gate/up -> clamped SwiGLU -> down
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_gate)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.sh_gate.as_ptr(),
-                        sc.q8_normed.as_ptr(),
-                        sc.sh_g.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_FF as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_up)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.sh_up.as_ptr(),
-                        sc.q8_normed.as_ptr(),
-                        sc.sh_u.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_FF as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dsv41_swiglu_clamped_f32(dspark_sh)",
-                unsafe {
-                    ffi::dsv41_swiglu_clamped_f32(
-                        sc.sh_g.as_ptr() as *const f32,
-                        sc.sh_u.as_ptr() as *const f32,
-                        sc.sh_h.as_mut_ptr() as *mut f32,
-                        (DSPARK_BLOCK * DSPARK_N_FF) as i32,
-                        10.0,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_quantize_q8_1_f32(dspark_sh_h)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        sc.sh_h.as_ptr() as *const f32,
-                        sc.q8_sh_h.as_mut_ptr(),
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_FF as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_down)",
-                unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        st.sh_down.as_ptr(),
-                        sc.q8_sh_h.as_ptr(),
-                        sc.sh_out.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        DSPARK_N_FF as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            super::scratch::check_rc(
-                "dspark_moe_combine_f32",
-                unsafe {
-                    ffi::dspark_moe_combine_f32(
-                        sc.moe_d.as_ptr() as *const f32,
-                        sc.route_w.as_ptr() as *const f32,
-                        sc.sh_out.as_ptr() as *const f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_TOP_K as i32,
-                        DSPARK_N_EMBD as i32,
-                        sc.ffn_sum.as_mut_ptr() as *mut f32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-            // mHC FFN post (into x)
-            super::scratch::check_rc(
-                "dsv41_hc_post_f32(dspark_ffn)",
-                unsafe {
-                    ffi::dsv41_hc_post_f32(
-                        sc.ffn_sum.as_ptr() as *const f32,
-                        sc.x2.as_ptr() as *const f32,
-                        coef_f as *const f32,
-                        24,
-                        sc.x.as_mut_ptr() as *mut f32,
-                        DSPARK_BLOCK as i32,
-                        DSPARK_N_EMBD as i32,
-                        stream.raw(),
-                    )
-                },
-            )?;
-        }
-
-        // ---- Head: collapse with last FFN pre, norm, LM head, Markov select ----
-        super::scratch::check_rc(
-            "dsv41_hc_pre_f32(dspark_head)",
-            unsafe {
+            super::scratch::check_rc("dsv41_hc_pre_f32(dspark_attn)", unsafe {
                 ffi::dsv41_hc_pre_f32(
                     sc.x.as_ptr() as *const f32,
-                    sc.coef_f0.as_ptr() as *const f32,
+                    pre_src as *const f32,
                     24,
-                    sc.hcout.as_mut_ptr() as *mut f32,
+                    sc.cur.as_mut_ptr() as *mut f32,
                     DSPARK_BLOCK as i32,
                     DSPARK_N_EMBD as i32,
                     stream.raw(),
                 )
-            },
-        )?;
-        super::scratch::check_rc(
-            "barbatos_rmsnorm_f32(dspark_head)",
-            unsafe {
+            })?;
+            super::scratch::check_rc("barbatos_rmsnorm_f32(dspark_attn)", unsafe {
                 ffi::barbatos_rmsnorm_f32(
-                    sc.hcout.as_ptr() as *const f32,
-                    self.out_norm.as_ptr() as *const f32,
+                    sc.cur.as_ptr() as *const f32,
+                    st.attn_norm.as_ptr() as *const f32,
                     sc.normed.as_mut_ptr() as *mut f32,
                     DSPARK_BLOCK as i32,
                     DSPARK_N_EMBD as i32,
                     1e-20,
                     stream.raw(),
                 )
-            },
-        )?;
-        super::scratch::check_rc(
-            "barbatos_quantize_q8_1_f32(dspark_head)",
-            unsafe {
+            })?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_attn)", unsafe {
                 ffi::barbatos_quantize_q8_1_f32(
                     sc.normed.as_ptr() as *const f32,
-                    sc.q8_head.as_mut_ptr(),
-                    n_out as i32,
+                    sc.q8_normed.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
                     DSPARK_N_EMBD as i32,
                     stream.raw(),
                 )
-            },
-        )?;
-        super::scratch::check_rc(
-            "barbatos_q8_0_soa_gemm_preq_f32(dspark_head)",
-            unsafe {
+            })?;
+            // Stage KV -> blockkv [5, 512] f32
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_wkv)", unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    self.main_output_head as *const c_void,
-                    sc.q8_head.as_ptr(),
-                    sc.logits.as_mut_ptr() as *mut f32,
-                    n_out as i32,
-                    self.n_vocab as i32,
+                    st.wkv.as_ptr(),
+                    sc.q8_normed.as_ptr(),
+                    sc.kvraw.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_LATENT as i32,
                     DSPARK_N_EMBD as i32,
                     stream.raw(),
                 )
-            },
-        )?;
-        super::scratch::check_rc(
-            "dspark_markov_select_f32",
-            unsafe {
-                ffi::dspark_markov_select_f32(
-                    self.markov_w1.as_ptr() as *const u16,
-                    self.markov_w2.as_ptr() as *const u16,
-                    sc.logits.as_ptr() as *const f32,
-                    self.conf_w.as_ptr() as *const f32,
-                    sc.hcout.as_ptr() as *const f32,
-                    n_out as i32,
-                    self.n_vocab as i32,
-                    DSPARK_N_EMBD as i32,
-                    anchor_token,
-                    sc.out_tokens_dev.as_mut_ptr() as *mut i32,
-                    sc.out_conf_dev.as_mut_ptr() as *mut f32,
+            })?;
+            super::scratch::check_rc("dspark_kv_rope_f16_f32(block)", unsafe {
+                ffi::dspark_kv_rope_f16_f32(
+                    sc.kvraw.as_ptr() as *const f32,
+                    st.kv_norm.as_ptr() as *const f32,
+                    pos_ptr,
+                    DSPARK_BLOCK as i32,
+                    1e-20,
+                    self.rope_freq.as_ptr() as *const f32,
+                    sc.blockkv.as_mut_ptr() as *mut f32,
                     std::ptr::null_mut(),
+                    0,
                     stream.raw(),
                 )
-            },
-        )?;
-        super::scratch::check_rc(
-            "dspark_d2h(tokens)",
-            unsafe {
-                ffi::barbatos_cuda_memcpy_d2h_async(
-                    sc.out_tokens_pinned.as_mut_ptr() as *mut c_void,
-                    sc.out_tokens_dev.as_ptr(),
-                    n_out * 4,
+            })?;
+            // Q path: q_a -> q_norm -> q_b -> RoPE
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_q_a)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.wq_a.as_ptr(),
+                    sc.q8_normed.as_ptr(),
+                    sc.qr.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    1280,
+                    DSPARK_N_EMBD as i32,
                     stream.raw(),
                 )
-            },
-        )?;
+            })?;
+            super::scratch::check_rc("barbatos_rmsnorm_f32(dspark_q)", unsafe {
+                ffi::barbatos_rmsnorm_f32(
+                    sc.qr.as_ptr() as *const f32,
+                    st.q_norm.as_ptr() as *const f32,
+                    sc.qr_norm.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    1280,
+                    1e-20,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_q)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    sc.qr_norm.as_ptr() as *const f32,
+                    sc.q8_qr.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
+                    1280,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_q_b)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.wq_b.as_ptr(),
+                    sc.q8_qr.as_ptr(),
+                    sc.q.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    (DSPARK_HEADS * DSPARK_LATENT) as i32,
+                    1280,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dsv41_q_rope_inplace_f32(dspark_q)", unsafe {
+                ffi::dsv41_q_rope_inplace_f32(
+                    sc.q.as_mut_ptr() as *mut f32,
+                    pos_ptr,
+                    self.rope_freq.as_ptr() as *const f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_HEADS as i32,
+                    DSPARK_LATENT as i32,
+                    DSPARK_ROPE_DIM as i32,
+                    stream.raw(),
+                )
+            })?;
+            // Block MQA attention
+            super::scratch::check_rc("dspark_mqa_block_f32", unsafe {
+                ffi::dspark_mqa_block_f32(
+                    sc.q.as_ptr() as *const f32,
+                    ring_addrs[l] as *const u16,
+                    DSPARK_WINDOW_SLOTS as i32,
+                    start_ptr,
+                    win_n_ptr,
+                    sc.blockkv.as_ptr() as *const c_void,
+                    0,
+                    sel_ptr,
+                    DSPARK_BLOCK as i32,
+                    lim_ptr,
+                    pos_ptr,
+                    st.sinks.as_ptr() as *const f32,
+                    scale,
+                    self.rope_freq.as_ptr() as *const f32,
+                    1.0,
+                    DSPARK_BLOCK as i32,
+                    sc.attn.as_mut_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })?;
+            // Grouped output attention
+            super::scratch::check_rc("dsv41_attn_out_grouped_a_q8_0_soa_f32(dspark)", unsafe {
+                ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
+                    sc.attn.as_ptr() as *const f32,
+                    st.wo_a.as_ptr(),
+                    sc.oa.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_oa)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    sc.oa.as_ptr() as *const f32,
+                    sc.q8_oa.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
+                    8192,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_wo_b)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.wo_b.as_ptr(),
+                    sc.q8_oa.as_ptr(),
+                    sc.attn_o.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    8192,
+                    stream.raw(),
+                )
+            })?;
+            // mHC attention post
+            super::scratch::check_rc("dsv41_hc_post_f32(dspark_attn)", unsafe {
+                ffi::dsv41_hc_post_f32(
+                    sc.attn_o.as_ptr() as *const f32,
+                    sc.x.as_ptr() as *const f32,
+                    sc.coef_a.as_ptr() as *const f32,
+                    24,
+                    sc.x2.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            // FFN mHC mixes
+            let coef_f = if l & 1 == 0 {
+                sc.coef_f0.as_mut_ptr()
+            } else {
+                sc.coef_f1.as_mut_ptr()
+            };
+            super::scratch::check_rc("dsv41_hc_mixes_f32(dspark_ffn)", unsafe {
+                ffi::dsv41_hc_mixes_f32(
+                    sc.x2.as_ptr() as *const f32,
+                    st.hc_ffn_fn.as_ptr() as *const f32,
+                    st.hc_ffn_scale.as_ptr() as *const f32,
+                    st.hc_ffn_base.as_ptr() as *const f32,
+                    sc.hc_ws.as_mut_ptr() as *mut f32,
+                    coef_f as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    1e-20,
+                    1e-6,
+                    20,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dsv41_hc_pre_f32(dspark_ffn)", unsafe {
+                ffi::dsv41_hc_pre_f32(
+                    sc.x2.as_ptr() as *const f32,
+                    sc.coef_a.as_ptr() as *const f32,
+                    24,
+                    sc.cur.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_rmsnorm_f32(dspark_ffn)", unsafe {
+                ffi::barbatos_rmsnorm_f32(
+                    sc.cur.as_ptr() as *const f32,
+                    st.ffn_norm.as_ptr() as *const f32,
+                    sc.normed.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    1e-20,
+                    stream.raw(),
+                )
+            })?;
+            // Router over kept 32 experts (sqrt-softplus top-3, scale 1.5)
+            super::scratch::check_rc("dsv41_gemm_f32_f32(dspark_router)", unsafe {
+                ffi::dsv41_gemm_f32_f32(
+                    st.router.as_ptr() as *const f32,
+                    sc.normed.as_ptr() as *const f32,
+                    sc.rlogits.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dsv41_moe_route_sqrtsoftplus(dspark)", unsafe {
+                ffi::dsv41_moe_route_sqrtsoftplus(
+                    sc.rlogits.as_ptr() as *const f32,
+                    st.router_bias.as_ptr() as *const f32,
+                    sc.route_ids.as_mut_ptr() as *mut i32,
+                    sc.route_w.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    32,
+                    DSPARK_TOP_K as i32,
+                    1.5,
+                    stream.raw(),
+                )
+            })?;
+            // Shared expert input (48-byte Q8_1 for dense, 36-byte for NVFP4 MoE)
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_moe)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    sc.normed.as_ptr() as *const f32,
+                    sc.q8_normed.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dspark_quantize_q8_1_f32(dspark_moe)", unsafe {
+                ffi::dspark_quantize_q8_1_f32(
+                    sc.normed.as_ptr() as *const f32,
+                    sc.q8_routed_36.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            let live = if l == DSPARK_STAGES - 1 {
+                live_ptr
+            } else {
+                std::ptr::null()
+            };
+            super::scratch::check_rc("dspark_moe_gate_up_nvfp4_f32", unsafe {
+                ffi::dspark_moe_gate_up_nvfp4_f32(
+                    st.gate_exps.as_ptr(),
+                    st.up_exps.as_ptr(),
+                    st.gate_gs.as_ptr() as *const f32,
+                    st.up_gs.as_ptr() as *const f32,
+                    DSPARK_N_EMBD as i32,
+                    DSPARK_N_FF as i32,
+                    sc.q8_routed_36.as_ptr(),
+                    sc.route_ids.as_ptr() as *const i32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_TOP_K as i32,
+                    10.0,
+                    live,
+                    sc.moe_h.as_mut_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dspark_quantize_q8_1_f32(dspark_moe_h)", unsafe {
+                ffi::dspark_quantize_q8_1_f32(
+                    sc.moe_h.as_ptr() as *const f32,
+                    sc.q8_moeh_36.as_mut_ptr(),
+                    (DSPARK_BLOCK * DSPARK_TOP_K) as i32,
+                    DSPARK_N_FF as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dspark_moe_down_nvfp4_f32", unsafe {
+                ffi::dspark_moe_down_nvfp4_f32(
+                    st.down_exps.as_ptr(),
+                    st.down_gs.as_ptr() as *const f32,
+                    DSPARK_N_FF as i32,
+                    DSPARK_N_EMBD as i32,
+                    sc.q8_moeh_36.as_ptr(),
+                    sc.route_ids.as_ptr() as *const i32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_TOP_K as i32,
+                    live,
+                    sc.moe_d.as_mut_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })?;
+            // Shared expert gate/up -> clamped SwiGLU -> down
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_gate)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.sh_gate.as_ptr(),
+                    sc.q8_normed.as_ptr(),
+                    sc.sh_g.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_FF as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_up)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.sh_up.as_ptr(),
+                    sc.q8_normed.as_ptr(),
+                    sc.sh_u.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_FF as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dsv41_swiglu_clamped_f32(dspark_sh)", unsafe {
+                ffi::dsv41_swiglu_clamped_f32(
+                    sc.sh_g.as_ptr() as *const f32,
+                    sc.sh_u.as_ptr() as *const f32,
+                    sc.sh_h.as_mut_ptr() as *mut f32,
+                    (DSPARK_BLOCK * DSPARK_N_FF) as i32,
+                    10.0,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_sh_h)", unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    sc.sh_h.as_ptr() as *const f32,
+                    sc.q8_sh_h.as_mut_ptr(),
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_FF as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_sh_down)", unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    st.sh_down.as_ptr(),
+                    sc.q8_sh_h.as_ptr(),
+                    sc.sh_out.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    DSPARK_N_FF as i32,
+                    stream.raw(),
+                )
+            })?;
+            super::scratch::check_rc("dspark_moe_combine_f32", unsafe {
+                ffi::dspark_moe_combine_f32(
+                    sc.moe_d.as_ptr() as *const f32,
+                    sc.route_w.as_ptr() as *const f32,
+                    sc.sh_out.as_ptr() as *const f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_TOP_K as i32,
+                    DSPARK_N_EMBD as i32,
+                    sc.ffn_sum.as_mut_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })?;
+            // mHC FFN post (into x)
+            super::scratch::check_rc("dsv41_hc_post_f32(dspark_ffn)", unsafe {
+                ffi::dsv41_hc_post_f32(
+                    sc.ffn_sum.as_ptr() as *const f32,
+                    sc.x2.as_ptr() as *const f32,
+                    coef_f as *const f32,
+                    24,
+                    sc.x.as_mut_ptr() as *mut f32,
+                    DSPARK_BLOCK as i32,
+                    DSPARK_N_EMBD as i32,
+                    stream.raw(),
+                )
+            })?;
+        }
+
+        // ---- Head: collapse with last FFN pre, norm, LM head, Markov select ----
+        super::scratch::check_rc("dsv41_hc_pre_f32(dspark_head)", unsafe {
+            ffi::dsv41_hc_pre_f32(
+                sc.x.as_ptr() as *const f32,
+                sc.coef_f0.as_ptr() as *const f32,
+                24,
+                sc.hcout.as_mut_ptr() as *mut f32,
+                DSPARK_BLOCK as i32,
+                DSPARK_N_EMBD as i32,
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("barbatos_rmsnorm_f32(dspark_head)", unsafe {
+            ffi::barbatos_rmsnorm_f32(
+                sc.hcout.as_ptr() as *const f32,
+                self.out_norm.as_ptr() as *const f32,
+                sc.normed.as_mut_ptr() as *mut f32,
+                DSPARK_BLOCK as i32,
+                DSPARK_N_EMBD as i32,
+                1e-20,
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("barbatos_quantize_q8_1_f32(dspark_head)", unsafe {
+            ffi::barbatos_quantize_q8_1_f32(
+                sc.normed.as_ptr() as *const f32,
+                sc.q8_head.as_mut_ptr(),
+                n_out as i32,
+                DSPARK_N_EMBD as i32,
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("barbatos_q8_0_soa_gemm_preq_f32(dspark_head)", unsafe {
+            ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                self.main_output_head as *const c_void,
+                sc.q8_head.as_ptr(),
+                sc.logits.as_mut_ptr() as *mut f32,
+                n_out as i32,
+                self.n_vocab as i32,
+                DSPARK_N_EMBD as i32,
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("dspark_markov_select_f32", unsafe {
+            ffi::dspark_markov_select_f32(
+                self.markov_w1.as_ptr() as *const u16,
+                self.markov_w2.as_ptr() as *const u16,
+                sc.logits.as_ptr() as *const f32,
+                self.conf_w.as_ptr() as *const f32,
+                sc.hcout.as_ptr() as *const f32,
+                n_out as i32,
+                self.n_vocab as i32,
+                DSPARK_N_EMBD as i32,
+                anchor_token,
+                sc.out_tokens_dev.as_mut_ptr() as *mut i32,
+                sc.out_conf_dev.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                stream.raw(),
+            )
+        })?;
+        super::scratch::check_rc("dspark_d2h(tokens)", unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                sc.out_tokens_pinned.as_mut_ptr() as *mut c_void,
+                sc.out_tokens_dev.as_ptr(),
+                n_out * 4,
+                stream.raw(),
+            )
+        })?;
         stream.sync()?;
         let bytes = &sc.out_tokens_pinned.as_slice()[..n_out * 4];
         let mut out = Vec::with_capacity(n_out);
@@ -2071,9 +2005,15 @@ mod tests {
     fn telemetry_per_position_per_k_and_phase_reset() {
         let mut g = Dsv41DsparkGate::default();
         // One B=1 k=4 round accepted=2, one B=2 k=3 round accepted=[3,0].
-        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), true), 4);
+        assert_eq!(
+            g.n_drafts_resolved(&[5], true, true, true, Some(4), true),
+            4
+        );
         g.record(&[2]).unwrap();
-        assert_eq!(g.n_drafts_resolved(&[5; 2], true, true, true, Some(3), true), 3);
+        assert_eq!(
+            g.n_drafts_resolved(&[5; 2], true, true, true, Some(3), true),
+            3
+        );
         g.record(&[3, 0]).unwrap();
         assert_eq!(g.draft_rounds, 2);
         assert_eq!(g.drafted_tokens, 4 + 6);
@@ -2092,7 +2032,10 @@ mod tests {
         assert_eq!(g.recent_accept_64[0], 2.0);
         // Phase reset zeroes counters but keeps config fields.
         g.reset_phase();
-        assert_eq!((g.draft_rounds, g.drafted_tokens, g.accepted_tokens), (0, 0, 0));
+        assert_eq!(
+            (g.draft_rounds, g.drafted_tokens, g.accepted_tokens),
+            (0, 0, 0)
+        );
         assert_eq!(g.pos_accept, [0; 5]);
         assert_eq!(g.pos_attempt, [0; 5]);
         assert_eq!(g.rounds_by_k, [0; 5]);
@@ -2104,29 +2047,56 @@ mod tests {
     fn v2_env_override_is_a_cap_and_unlocks_five() {
         // V2 off: raw override still bypasses warmup (base behavior).
         let mut base = Dsv41DsparkGate::default();
-        assert_eq!(base.n_drafts_resolved(&[5], true, true, false, Some(4), false), 4);
+        assert_eq!(
+            base.n_drafts_resolved(&[5], true, true, false, Some(4), false),
+            4
+        );
         // V2 on: warmup clamps DRAFTS=4 down to k=1.
         let mut g = Dsv41DsparkGate::default();
-        assert_eq!(g.n_drafts_resolved(&[5; 2], true, true, true, Some(4), false), 1);
+        assert_eq!(
+            g.n_drafts_resolved(&[5; 2], true, true, true, Some(4), false),
+            1
+        );
         // Raw override requires UNSAFE=1.
-        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), false), 1);
-        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), true), 4);
+        assert_eq!(
+            g.n_drafts_resolved(&[5], true, true, true, Some(4), false),
+            1
+        );
+        assert_eq!(
+            g.n_drafts_resolved(&[5], true, true, true, Some(4), true),
+            4
+        );
         // Filter accepts 5 under V2; 5/6 are rejected under base and 6 under V2.
         let mut hi = Dsv41DsparkGate::default();
         hi.measured_rounds = 100;
         hi.rolling_accept0 = 0.99;
         hi.committed_per_round = 3.0;
-        assert_eq!(hi.n_drafts_resolved(&[5], true, true, true, Some(5), false), 5);
+        assert_eq!(
+            hi.n_drafts_resolved(&[5], true, true, true, Some(5), false),
+            5
+        );
         // Out-of-range 6 is ignored -> adaptive k=5 at high state.
-        assert_eq!(hi.n_drafts_resolved(&[5], true, true, true, Some(6), false), 5);
+        assert_eq!(
+            hi.n_drafts_resolved(&[5], true, true, true, Some(6), false),
+            5
+        );
         // During warmup, accepted 5 with UNSAFE=1 gives 5; base ignores 5.
         let mut warm_v2 = Dsv41DsparkGate::default();
-        assert_eq!(warm_v2.n_drafts_resolved(&[5], true, true, true, Some(5), true), 5);
+        assert_eq!(
+            warm_v2.n_drafts_resolved(&[5], true, true, true, Some(5), true),
+            5
+        );
         let mut warm_base = Dsv41DsparkGate::default();
-        assert_eq!(warm_base.n_drafts_resolved(&[5], true, true, false, Some(5), true), 1);
+        assert_eq!(
+            warm_base.n_drafts_resolved(&[5], true, true, false, Some(5), true),
+            1
+        );
         // B>=4 auto-off survives override even under V2.
         let mut af = Dsv41DsparkGate::default();
-        assert_eq!(af.n_drafts_resolved(&[5; 4], true, true, true, Some(5), true), 0);
+        assert_eq!(
+            af.n_drafts_resolved(&[5; 4], true, true, true, Some(5), true),
+            0
+        );
         assert!(af.auto_off);
     }
 

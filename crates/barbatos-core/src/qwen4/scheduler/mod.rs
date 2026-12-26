@@ -2201,6 +2201,7 @@ mod tests;
 #[cfg(test)]
 use super::runtime_config::{parse_bg_bypass_limit, DEFAULT_BG_DEFER_MAX_B};
 
+#[cfg(test)]
 fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32) -> Option<usize> {
     if limit == 0 {
         return None;
@@ -2218,7 +2219,7 @@ fn due_background_index_for_passes(
         return None;
     }
     rows.position(|(background, bypasses, p)| {
-        background && bypasses >= limit && passes.map_or(true, |want| p == want)
+        background && bypasses >= limit && passes.is_none_or(|want| p == want)
     })
 }
 
@@ -2237,13 +2238,17 @@ fn promote_due_background(
     }
     let head_passes = queue.front().map(|r| r.passes);
     let index = due_background_index_for_passes(
-        queue.iter().map(|r| (r.is_background, r.bypasses, r.passes)),
+        queue
+            .iter()
+            .map(|r| (r.is_background, r.bypasses, r.passes)),
         limit,
         head_passes,
     )
     .or_else(|| {
         due_background_index_for_passes(
-            queue.iter().map(|r| (r.is_background, r.bypasses, r.passes)),
+            queue
+                .iter()
+                .map(|r| (r.is_background, r.bypasses, r.passes)),
             limit,
             None,
         )
@@ -2393,9 +2398,7 @@ fn select_decode_batch_with_policy(
     }
     // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
     b.sort_by_key(|r| r.slot_ptr as usize);
-    if bypass_limit > 0
-        && (interactive_head || defer_bg || b.iter().any(|r| !r.is_background))
-    {
+    if bypass_limit > 0 && (interactive_head || defer_bg || b.iter().any(|r| !r.is_background)) {
         for r in queue.iter_mut().filter(|r| r.is_background) {
             r.bypasses = r.bypasses.saturating_add(1);
         }
@@ -2906,10 +2909,7 @@ mod bm_queue_tests {
         assert!(select_decode_batch(&mut empty, |_| false, 8, 6, 3).is_empty());
 
         // Prefill-only (background only): all compatible lanes merge.
-        let mut q = VecDeque::from([
-            mk_req(10, true, 1, 3, 0),
-            mk_req(20, true, 1, 3, 0),
-        ]);
+        let mut q = VecDeque::from([mk_req(10, true, 1, 3, 0), mk_req(20, true, 1, 3, 0)]);
         let b = select_decode_batch(&mut q, |p| p == 1, 8, 6, 3);
         assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20]);
         assert!(q.is_empty());
@@ -2924,10 +2924,7 @@ mod bm_queue_tests {
         ]);
         let b2 = select_decode_batch(&mut q2, |_| false, 8, 4, 3);
         assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![100]);
-        assert_eq!(
-            q2.iter().map(|r| r.token).collect::<Vec<_>>(),
-            vec![1, 101]
-        );
+        assert_eq!(q2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 101]);
         assert_eq!(q2[1].bypasses, 0);
         let b3 = select_decode_batch(&mut q2, |_| false, 8, 4, 3);
         assert_eq!(b3.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1]);

@@ -399,8 +399,7 @@ impl Qwen4RuntimeConfig {
             parse_default_true_0_false(get("BARBATOS_QWEN4_ZERO_SYNC_SPEC").as_deref());
         let conf_trim = is_eq_one(get("BARBATOS_QWEN4_CONF_TRIM").as_deref());
         let learned_draft = is_eq_one(get("BARBATOS_QWEN4_LEARNED_DRAFT").as_deref());
-        let draft_lru =
-            parse_default_true_0_false_off(get("BARBATOS_QWEN4_DRAFT_LRU").as_deref());
+        let draft_lru = parse_default_true_0_false_off(get("BARBATOS_QWEN4_DRAFT_LRU").as_deref());
         let batch_drafts_override = get("BARBATOS_QWEN4_BATCH_DRAFTS")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|d| d.min(QWEN4_BATCH_SPEC_MAX_K - 1));
@@ -422,12 +421,10 @@ impl Qwen4RuntimeConfig {
 
         // Auto-enable 25..=32 single-pass verify fast paths on Linux whenever K=8 or SPEC16/24
         // can emit 25..=32 verify rows, avoiding the 24-row fallback cliff (still opt-out via =0).
-        let auto_verify32 =
-            on_linux && (batch_spec_k8 || batch_spec_max_b >= super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED);
-        let verify_hc32 = parse_tristate_default(
-            get("BARBATOS_QWEN4_VERIFY_HC32").as_deref(),
-            auto_verify32,
-        );
+        let auto_verify32 = on_linux
+            && (batch_spec_k8 || batch_spec_max_b >= super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED);
+        let verify_hc32 =
+            parse_tristate_default(get("BARBATOS_QWEN4_VERIFY_HC32").as_deref(), auto_verify32);
         let verify_shexp32 = parse_tristate_default(
             get("BARBATOS_QWEN4_VERIFY_SHEXP32").as_deref(),
             auto_verify32,

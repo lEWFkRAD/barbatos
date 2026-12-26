@@ -71,33 +71,13 @@ mod upload;
 pub mod weights;
 
 #[allow(unused_imports)]
-pub use weights::{
-    ablation_disabled_by_env, glimmer_geometry_from_pack, glimmer_meta_json,
-    glimmer_mlp_input_scales_from_meta, glimmer_nvfp4_scales_from_meta, nvfp4_matrix_bytes,
-    nvfp4_row_bytes, GlimmerAblation, GlimmerGeometry, GlimmerLayerWeights, GlimmerProjection,
-    GlimmerWeights, GlimmerWeightsConfig, GATE_UP_PART_GATE, GATE_UP_PART_UP, GIB,
-    GLIMMER_ABLATION_MAX_RANK, GLIMMER_DISABLE_ABLATION_ENV, GLIMMER_GATE_DIM,
-    GLIMMER_GATE_UP_DIM, GLIMMER_HEAD_DIM, GLIMMER_KV_DIM, GLIMMER_N_EMBD, GLIMMER_N_FF,
-    GLIMMER_N_GLOBAL, GLIMMER_N_HEAD, GLIMMER_N_HEAD_KV, GLIMMER_N_LAYERS, GLIMMER_N_SWA,
-    GLIMMER_N_VOCAB, GLIMMER_NVFP4_BLOCK_BYTES, GLIMMER_NVFP4_BLOCK_ELEMS, GLIMMER_NVFP4_TYPE_ID,
-    GLIMMER_Q_DIM, GLIMMER_QKVG_DIM, GLIMMER_SLIDING_WINDOW, QKVG_PART_GATE, QKVG_PART_K,
-    QKVG_PART_Q, QKVG_PART_V,
-};
-#[allow(unused_imports)]
-pub use kv_pool::{
-    build_kv_pointer_tables, ring_ranges_for, ring_slot, swa_cap_for, validate_swa_ring_invariant,
-    GlimmerKvBaseAddrs, GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPointerTables,
-    GlimmerKvPoolConfig, GlimmerKvPoolGpu, GLIMMER_KV_BF16_ENV, GLIMMER_KV_BF16_BYTES_PER_HEAD,
-    GLIMMER_KV_NVFP4_BYTES_PER_HEAD, GLIMMER_SWA_MIN_CAP,
-};
-#[allow(unused_imports)]
-pub use scratch::{
-    check_rc, download_i32_async, estimated_vram_bytes, fill_pinned_i32, meta_i32_bytes,
-    nvfp4_scratch_for, parse_prefill_chunk, prefill_chunk_from_env, q8_1_bytes, read_pinned_i32,
-    scratch_sizes, upload_f32_async, upload_i32_async, GlimmerSampleParamsGpu, GlimmerScratch,
-    GlimmerScratchSizes, GLIMMER_DEFAULT_PREFILL_CHUNK, GLIMMER_GRAPH_MAX_ROWS, GLIMMER_MAX_LORA_RANK,
-    GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_MAX_SLOTS_LIMIT, GLIMMER_PREFILL_CHUNK_ENV,
-    GLIMMER_SAMPLE_CHUNK_ROWS, GLIMMER_SAMPLE_PARAMS_BYTES, GLIMMER_TAP_COUNT,
+pub use executor::{
+    commit_step, common_prefix_len, plan_prefix_admit_vision_df2_overlay, plan_step_batch,
+    prefix_hash, prefix_hash_with_overlay, stop_reason_for, GlimmerBatchRow, GlimmerExecutor,
+    GlimmerExecutorConfig, GlimmerPoolStats, GlimmerPrefixMatch, GlimmerSamplingParams,
+    GlimmerSlotOutput, GlimmerSlotPool, GlimmerSlotRequest, GlimmerSlotRuntime, GlimmerSlotState,
+    GlimmerStepBatch, GlimmerStepOutput, GlimmerStopConfig, GlimmerStopReason,
+    GLIMMER_DEFAULT_MAX_NEW_TOKENS, GLIMMER_MIN_PREFIX_REUSE,
 };
 #[allow(unused_imports)]
 pub use forward::{
@@ -113,11 +93,31 @@ pub use graphs::{
     GlimmerGraphFlags, GlimmerGraphKey, GLIMMER_CUDA_GRAPHS_ENV, GLIMMER_GRAPH_MAX_CACHE_ENTRIES,
 };
 #[allow(unused_imports)]
-pub use executor::{
-    common_prefix_len, commit_step, plan_prefix_admit_vision_df2_overlay, plan_step_batch,
-    prefix_hash, prefix_hash_with_overlay, stop_reason_for, GlimmerBatchRow, GlimmerExecutor,
-    GlimmerExecutorConfig, GlimmerPoolStats, GlimmerPrefixMatch, GlimmerSamplingParams,
-    GlimmerSlotOutput, GlimmerSlotPool, GlimmerSlotRequest, GlimmerSlotRuntime, GlimmerSlotState,
-    GlimmerStepBatch, GlimmerStepOutput, GlimmerStopConfig, GlimmerStopReason,
-    GLIMMER_DEFAULT_MAX_NEW_TOKENS, GLIMMER_MIN_PREFIX_REUSE,
+pub use kv_pool::{
+    build_kv_pointer_tables, ring_ranges_for, ring_slot, swa_cap_for, validate_swa_ring_invariant,
+    GlimmerKvBaseAddrs, GlimmerKvFormat, GlimmerKvLayout, GlimmerKvPointerTables,
+    GlimmerKvPoolConfig, GlimmerKvPoolGpu, GLIMMER_KV_BF16_BYTES_PER_HEAD, GLIMMER_KV_BF16_ENV,
+    GLIMMER_KV_NVFP4_BYTES_PER_HEAD, GLIMMER_SWA_MIN_CAP,
+};
+#[allow(unused_imports)]
+pub use scratch::{
+    check_rc, download_i32_async, estimated_vram_bytes, fill_pinned_i32, meta_i32_bytes,
+    nvfp4_scratch_for, parse_prefill_chunk, prefill_chunk_from_env, q8_1_bytes, read_pinned_i32,
+    scratch_sizes, upload_f32_async, upload_i32_async, GlimmerSampleParamsGpu, GlimmerScratch,
+    GlimmerScratchSizes, GLIMMER_DEFAULT_PREFILL_CHUNK, GLIMMER_GRAPH_MAX_ROWS,
+    GLIMMER_MAX_LORA_RANK, GLIMMER_MAX_ROWS, GLIMMER_MAX_SLOTS, GLIMMER_MAX_SLOTS_LIMIT,
+    GLIMMER_PREFILL_CHUNK_ENV, GLIMMER_SAMPLE_CHUNK_ROWS, GLIMMER_SAMPLE_PARAMS_BYTES,
+    GLIMMER_TAP_COUNT,
+};
+#[allow(unused_imports)]
+pub use weights::{
+    ablation_disabled_by_env, glimmer_geometry_from_pack, glimmer_meta_json,
+    glimmer_mlp_input_scales_from_meta, glimmer_nvfp4_scales_from_meta, nvfp4_matrix_bytes,
+    nvfp4_row_bytes, GlimmerAblation, GlimmerGeometry, GlimmerLayerWeights, GlimmerProjection,
+    GlimmerWeights, GlimmerWeightsConfig, GATE_UP_PART_GATE, GATE_UP_PART_UP, GIB,
+    GLIMMER_ABLATION_MAX_RANK, GLIMMER_DISABLE_ABLATION_ENV, GLIMMER_GATE_DIM, GLIMMER_GATE_UP_DIM,
+    GLIMMER_HEAD_DIM, GLIMMER_KV_DIM, GLIMMER_NVFP4_BLOCK_BYTES, GLIMMER_NVFP4_BLOCK_ELEMS,
+    GLIMMER_NVFP4_TYPE_ID, GLIMMER_N_EMBD, GLIMMER_N_FF, GLIMMER_N_GLOBAL, GLIMMER_N_HEAD,
+    GLIMMER_N_HEAD_KV, GLIMMER_N_LAYERS, GLIMMER_N_SWA, GLIMMER_N_VOCAB, GLIMMER_QKVG_DIM,
+    GLIMMER_Q_DIM, GLIMMER_SLIDING_WINDOW, QKVG_PART_GATE, QKVG_PART_K, QKVG_PART_Q, QKVG_PART_V,
 };

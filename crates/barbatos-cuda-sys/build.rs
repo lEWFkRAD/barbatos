@@ -19,12 +19,20 @@ fn main() {
         build_metal();
     }
 
-    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), target_env = "msvc"))]
+    #[cfg(all(
+        not(feature = "cpu-stub"),
+        not(target_os = "macos"),
+        target_env = "msvc"
+    ))]
     {
         build_cuda_msvc();
     }
 
-    #[cfg(all(not(feature = "cpu-stub"), not(target_os = "macos"), not(target_env = "msvc")))]
+    #[cfg(all(
+        not(feature = "cpu-stub"),
+        not(target_os = "macos"),
+        not(target_env = "msvc")
+    ))]
     {
         build_cuda_unix();
     }
@@ -34,13 +42,15 @@ fn main() {
 #[cfg(feature = "rust-kernels")]
 fn locate_rust_kernels() {
     println!("cargo:rerun-if-env-changed=BARBATOS_RK_CUBIN");
-    let path = env::var("BARBATOS_RK_CUBIN").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join("../../rust-kernels/artifacts/barbatos_rk_device.cubin")
-    });
-    let path = path.canonicalize().unwrap_or_else(|e| {
-        panic!("{}: {e}. Run rust-kernels/build.sh first.", path.display())
-    });
+    let path = env::var("BARBATOS_RK_CUBIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+                .join("../../rust-kernels/artifacts/barbatos_rk_device.cubin")
+        });
+    let path = path
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{}: {e}. Run rust-kernels/build.sh first.", path.display()));
     println!("cargo:rerun-if-changed={}", path.display());
     println!("cargo:rustc-env=BARBATOS_RK_CUBIN={}", path.display());
 }
@@ -195,11 +205,18 @@ fn build_cpu_stub() {
             ])
             .status()
             .expect("invoke c++ for barbatos-cuda-sys cpu-stub");
-        assert!(status.success(), "c++ failed compiling barbatos_cpu_stub.cpp");
+        assert!(
+            status.success(),
+            "c++ failed compiling barbatos_cpu_stub.cpp"
+        );
 
         let _ = std::fs::remove_file(&lib_path);
         let status = Command::new("ar")
-            .args(["crs", lib_path.to_str().unwrap(), stub_obj.to_str().unwrap()])
+            .args([
+                "crs",
+                lib_path.to_str().unwrap(),
+                stub_obj.to_str().unwrap(),
+            ])
             .status()
             .expect("invoke ar for barbatos-cuda-sys cpu-stub");
         assert!(status.success(), "ar failed archiving cpu-stub");

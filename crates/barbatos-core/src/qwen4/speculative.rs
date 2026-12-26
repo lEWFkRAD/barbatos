@@ -820,10 +820,8 @@ impl Qwen4Executor {
                     match graph {
                         Ok(graph) => {
                             let before_insert = slot.tree_verify_graphs.len().saturating_add(1);
-                            slot.tree_verify_graphs.evict_lru_for_insert(
-                                &gkey,
-                                QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
-                            );
+                            slot.tree_verify_graphs
+                                .evict_lru_for_insert(&gkey, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE);
                             graph.launch(&self.stream)?;
                             slot.tree_verify_graphs.insert_mru(
                                 gkey,

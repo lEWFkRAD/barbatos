@@ -50,8 +50,8 @@ fn default_true() -> bool {
 impl Qwen3EmbedConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("read {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let cfg: Self = serde_json::from_str(&text).context("parse config.json")?;
         cfg.validate()?;
         Ok(cfg)
@@ -61,7 +61,10 @@ impl Qwen3EmbedConfig {
         // NOTE: Qwen3 head_dim is independent of hidden_size — for the 4B,
         // q_dim = 32 heads * 128 = 4096 while hidden_size is 2560. The Q
         // projection widens and O narrows; do not assume equality.
-        if self.num_attention_heads % self.num_key_value_heads != 0 {
+        if !self
+            .num_attention_heads
+            .is_multiple_of(self.num_key_value_heads)
+        {
             bail!("num_attention_heads not divisible by num_key_value_heads");
         }
         Ok(())
@@ -153,10 +156,7 @@ impl SafetensorsSet {
         Ok(Self { tensors })
     }
 
-    fn read_shard_header(
-        shard_path: &Path,
-        out: &mut HashMap<String, StTensorInfo>,
-    ) -> Result<()> {
+    fn read_shard_header(shard_path: &Path, out: &mut HashMap<String, StTensorInfo>) -> Result<()> {
         let mut f = File::open(shard_path)?;
         let mut len_buf = [0u8; 8];
         f.read_exact(&mut len_buf)?;
@@ -170,8 +170,8 @@ impl SafetensorsSet {
             if name == "__metadata__" {
                 continue;
             }
-            let entry: StHeaderEntry = serde_json::from_value(val)
-                .with_context(|| format!("header entry {name}"))?;
+            let entry: StHeaderEntry =
+                serde_json::from_value(val).with_context(|| format!("header entry {name}"))?;
             let dtype = match entry.dtype.as_str() {
                 "BF16" => StDtype::Bf16,
                 "F16" => StDtype::F16,
@@ -227,7 +227,9 @@ impl SafetensorsSet {
         }
         let bytes = self.read_bytes(name)?;
         Ok(bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
@@ -238,11 +240,15 @@ impl SafetensorsSet {
         let bytes = self.read_bytes(name)?;
         match info.dtype {
             StDtype::F32 => Ok(bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()),
             StDtype::Bf16 => Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
                 .collect()),
             other => bail!("tensor {name} dtype {other:?} not convertible to f32"),
@@ -274,7 +280,6 @@ pub const QWEN3_PAD_ID: u32 = 151643;
 pub struct Qwen3EmbedTokenizer {
     encoder: HashMap<Vec<u8>, u32>,
     id_to_bytes: Vec<Vec<u8>>,
-    special_tokens: Vec<(String, u32)>, // sorted longest-first
     special_by_name: HashMap<String, u32>,
     pre_regex: Regex,
 }
@@ -283,8 +288,8 @@ impl Qwen3EmbedTokenizer {
     /// Build from a checkpoint directory's tokenizer.json.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join("tokenizer.json");
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("read {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         Self::from_tokenizer_json(&text)
     }
 
@@ -361,7 +366,6 @@ impl Qwen3EmbedTokenizer {
         Ok(Self {
             encoder,
             id_to_bytes,
-            special_tokens,
             special_by_name,
             pre_regex,
         })
@@ -494,9 +498,13 @@ mod tests {
         assert_eq!(emb.shape[1], 2560);
         assert!(set.contains(&layer_tensor(35, "mlp.down_proj.weight")));
         assert!(set.contains(FINAL_NORM));
-        let q0 = set.info(&layer_tensor(0, "self_attn.q_proj.weight")).unwrap();
+        let q0 = set
+            .info(&layer_tensor(0, "self_attn.q_proj.weight"))
+            .unwrap();
         assert_eq!(q0.shape, vec![4096, 2560]);
-        let o0 = set.info(&layer_tensor(0, "self_attn.o_proj.weight")).unwrap();
+        let o0 = set
+            .info(&layer_tensor(0, "self_attn.o_proj.weight"))
+            .unwrap();
         assert_eq!(o0.shape, vec![2560, 4096]);
 
         let tk = Qwen3EmbedTokenizer::from_dir(&dir).unwrap();
@@ -504,7 +512,9 @@ mod tests {
             ("Hello world", vec![9707, 1879, 151643]),
             (
                 "The quick brown fox jumps over the lazy dog.",
-                vec![785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 151643],
+                vec![
+                    785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 151643,
+                ],
             ),
             (
                 "Rust borrow checker lifetime errors are frustrating",
@@ -512,17 +522,21 @@ mod tests {
             ),
             (
                 "debugging a kernel panic in the GPU scheduler",
-                vec![8349, 3173, 264, 10001, 21975, 304, 279, 22670, 28809, 151643],
+                vec![
+                    8349, 3173, 264, 10001, 21975, 304, 279, 22670, 28809, 151643,
+                ],
             ),
             (
                 "fn main() { let x = 42; }",
-                vec![8822, 1887, 368, 314, 1077, 856, 284, 220, 19, 17, 26, 335, 151643],
+                vec![
+                    8822, 1887, 368, 314, 1077, 856, 284, 220, 19, 17, 26, 335, 151643,
+                ],
             ),
             (
                 "12345 678.90 $1,000.50",
                 vec![
-                    16, 17, 18, 19, 20, 220, 21, 22, 23, 13, 24, 15, 400, 16, 11, 15, 15, 15,
-                    13, 20, 15, 151643,
+                    16, 17, 18, 19, 20, 220, 21, 22, 23, 13, 24, 15, 400, 16, 11, 15, 15, 15, 13,
+                    20, 15, 151643,
                 ],
             ),
             (
@@ -552,13 +566,15 @@ mod tests {
             ),
             (
                 "The embedding model pools the last token of the sequence.",
-                vec![785, 39088, 1614, 33139, 279, 1537, 3950, 315, 279, 8500, 13, 151643],
+                vec![
+                    785, 39088, 1614, 33139, 279, 1537, 3950, 315, 279, 8500, 13, 151643,
+                ],
             ),
             (
                 "naïve façade — coördinated piñata",
                 vec![
-                    3376, 37572, 586, 94872, 1021, 1959, 1062, 2956, 6498, 15479, 8938, 5653,
-                    459, 151643,
+                    3376, 37572, 586, 94872, 1021, 1959, 1062, 2956, 6498, 15479, 8938, 5653, 459,
+                    151643,
                 ],
             ),
         ];

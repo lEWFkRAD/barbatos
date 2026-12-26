@@ -40,6 +40,5 @@ pub use worker_client::{
     DEFAULT_MAX_RPC_LINE_BYTES, DEFAULT_WORKER_TIMEOUT,
 };
 
-
 #[cfg(test)]
 mod tests;

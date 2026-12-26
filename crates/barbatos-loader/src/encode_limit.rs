@@ -1,6 +1,5 @@
 //! Early stop for encoding a prompt that cannot fit, or that nobody waits for any more.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -154,14 +153,17 @@ impl MinTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bpe_common::gpt2_bytes_to_unicode;
 
     fn min_tokens(words: &[&str], drop: Option<u8>) -> MinTokens {
         let mut vocab: Vec<Box<[u8]>> = (0..=255u8)
             .filter(|b| Some(*b) != drop)
             .map(|b| vec![b].into_boxed_slice())
             .collect();
-        vocab.extend(words.iter().map(|w| w.as_bytes().to_vec().into_boxed_slice()));
+        vocab.extend(
+            words
+                .iter()
+                .map(|w| w.as_bytes().to_vec().into_boxed_slice()),
+        );
         MinTokens::new(vocab.iter().map(|v| &v[..]))
     }
 

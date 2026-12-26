@@ -19,7 +19,7 @@ pub(super) fn needs_restore(s: &GlimmerSlotRuntime, p: usize, w: usize, cap: usi
 /// when the ring still holds it, `tail` more tokens so a restored turn re-prefills
 /// the whole drafter window. An unsynced slot would stop speculation for every chat.
 pub(super) fn checkpoint_pos(len: usize, tail: usize, w: usize, cap: usize) -> usize {
-    let tail = if tail + w + 1 <= cap { tail } else { 0 };
+    let tail = if tail + w < cap { tail } else { 0 };
     len.saturating_sub(1 + tail)
 }
 

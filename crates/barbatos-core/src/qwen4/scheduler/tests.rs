@@ -597,8 +597,8 @@ impl MockAsyncBatchDriver {
                         }
                         let dec_now = dec_d.load(Acquire).clamp(1, max_b);
                         if st.queue.len() < dec_now {
-                            let deadline = std::time::Instant::now()
-                                + std::time::Duration::from_micros(1500);
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_micros(1500);
                             loop {
                                 let target = dec_d.load(Acquire).clamp(1, max_b);
                                 if st.queue.len() >= target || st.shutdown {
@@ -629,17 +629,16 @@ impl MockAsyncBatchDriver {
                     let step_idx = steps_d.fetch_add(1, Relaxed) + 1;
                     let b_len = batch.len();
                     let should_panic = panic_on_step.load(Acquire) == step_idx;
-                    let res =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let mut guard = MockReplyGuard(batch);
-                            if should_panic {
-                                panic!("simulated driver step panic at step {step_idx}");
-                            }
-                            for req in guard.0.drain(..) {
-                                let out = req.token.wrapping_mul(31).wrapping_add(req.lane_id);
-                                req.reply.complete(Ok(out));
-                            }
-                        }));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let mut guard = MockReplyGuard(batch);
+                        if should_panic {
+                            panic!("simulated driver step panic at step {step_idx}");
+                        }
+                        for req in guard.0.drain(..) {
+                            let out = req.token.wrapping_mul(31).wrapping_add(req.lane_id);
+                            req.reply.complete(Ok(out));
+                        }
+                    }));
                     last_b = if res.is_ok() { b_len } else { 0 };
                 }
                 exited_d.store(true, Release);

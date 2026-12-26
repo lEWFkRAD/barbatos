@@ -30,7 +30,12 @@ fn main() -> anyhow::Result<()> {
     for (i, text) in TEXTS.iter().enumerate() {
         let t0 = std::time::Instant::now();
         let v = enc.encode_tokens(&tk.encode_for_embedding(text))?;
-        eprintln!("encoded {} tokens in {:?}: {}", tk.encode_for_embedding(text).len(), t0.elapsed(), &text[..40.min(text.len())]);
+        eprintln!(
+            "encoded {} tokens in {:?}: {}",
+            tk.encode_for_embedding(text).len(),
+            t0.elapsed(),
+            &text[..40.min(text.len())]
+        );
         if i > 0 {
             out.push(',');
         }

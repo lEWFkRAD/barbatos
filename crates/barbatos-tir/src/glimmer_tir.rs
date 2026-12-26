@@ -143,7 +143,10 @@ impl AtemRegexes {
                     .get(&name)
                     .and_then(|params| params.get(key))
                     .map(String::as_str);
-                args.insert(key.to_string(), decode_parameter_value_typed(value, declared));
+                args.insert(
+                    key.to_string(),
+                    decode_parameter_value_typed(value, declared),
+                );
             }
             out.push(ToolCall {
                 name,
@@ -427,7 +430,9 @@ mod tests {
         );
         assert_eq!(c.arguments["flags"], json!(["a", "b"]));
         assert_eq!(c.arguments["meta"], json!({"a": true, "z": 1}));
-        assert!(c.raw_payload.starts_with("<atem:invoke name=\"write_file\">"));
+        assert!(c
+            .raw_payload
+            .starts_with("<atem:invoke name=\"write_file\">"));
         assert!(c.raw_payload.ends_with("</atem:invoke>"));
     }
 
@@ -444,9 +449,15 @@ mod tests {
         assert_eq!(calls[1].arguments["y"], json!("two"));
 
         // Unclosed invoke: no complete block -> no calls, no panic.
-        assert!(parse_atem_tool_calls("<atem:invoke name=\"a\"><atem:parameter name=\"x\">1").is_empty());
+        assert!(
+            parse_atem_tool_calls("<atem:invoke name=\"a\"><atem:parameter name=\"x\">1")
+                .is_empty()
+        );
         // Missing name attribute: skipped.
-        assert!(parse_atem_tool_calls("<atem:invoke><atem:parameter name=\"x\">1</atem:parameter></atem:invoke>").is_empty());
+        assert!(parse_atem_tool_calls(
+            "<atem:invoke><atem:parameter name=\"x\">1</atem:parameter></atem:invoke>"
+        )
+        .is_empty());
         // Unclosed parameter is ignored; invoke still complete with remaining params.
         let calls = parse_atem_tool_calls(
             "<atem:invoke name=\"a\"><atem:parameter name=\"bad\">oops</atem:invoke>",
@@ -493,7 +504,10 @@ mod tests {
             got.extend(det.feed(s));
         }
         let names: Vec<String> = got.iter().map(|c| c.name.clone()).collect();
-        assert_eq!(names, vec!["search_files".to_string(), "terminal".to_string()]);
+        assert_eq!(
+            names,
+            vec!["search_files".to_string(), "terminal".to_string()]
+        );
         assert_eq!(got[0].arguments, json!({"pattern": "TODO"}));
         assert_eq!(got[1].arguments, json!({"command": "ls -la"}));
     }
@@ -638,8 +652,7 @@ mod tests {
             }
         })];
         let types = tool_param_types(&tools);
-        let text = "<atem:function_calls><atem:invoke name=\"send_package\">"
-            .to_string()
+        let text = "<atem:function_calls><atem:invoke name=\"send_package\">".to_string()
             + "<atem:parameter name=\"zip\">90210</atem:parameter>"
             + "<atem:parameter name=\"fragile\">true</atem:parameter>"
             + "<atem:parameter name=\"manifest\">{\"name\": \"widget\"}</atem:parameter>"
@@ -650,7 +663,10 @@ mod tests {
         let args = &calls[0].arguments;
         assert_eq!(args["zip"], Value::String("90210".to_string()));
         assert_eq!(args["fragile"], Value::String("true".to_string()));
-        assert_eq!(args["manifest"], Value::String("{\"name\": \"widget\"}".to_string()));
+        assert_eq!(
+            args["manifest"],
+            Value::String("{\"name\": \"widget\"}".to_string())
+        );
         assert_eq!(args["count"], serde_json::json!(3));
         // Without schema knowledge the legacy coercion still applies.
         let blind = parse_atem_tool_calls(&text);
@@ -673,7 +689,10 @@ mod tests {
             "<|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"zip\">90210</atem:parameter></atem:invoke></atem:function_calls><|eom|>",
         );
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments["zip"], Value::String("90210".to_string()));
+        assert_eq!(
+            calls[0].arguments["zip"],
+            Value::String("90210".to_string())
+        );
     }
     #[test]
     fn detector_work_grows_with_the_turn_and_not_with_its_square() {

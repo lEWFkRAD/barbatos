@@ -18,9 +18,10 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+use crate::bpe_common::for_each_pretokenized_chunk;
 use crate::bpe_common::{
-    bpe_merge_spans, bpe_merge_spans_until, for_each_pretokenized_chunk, gpt2_bytes_to_unicode,
-    pretokenizer_regex, try_for_each_pretokenized_chunk, MAX_VOCAB_ID,
+    gpt2_bytes_to_unicode, pretokenizer_regex, try_for_each_pretokenized_chunk, MAX_VOCAB_ID,
 };
 use crate::bpe_ids::{FoldMap, IdPairBpe};
 pub use crate::encode_limit::{EncodeLimit, EncodeStop};
@@ -74,11 +75,12 @@ const MAX_MARKER_LEN: usize = 12; // len("<|message|>")
 // Reasoning effort
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlimmerReasoningEffort {
     Low,
     Medium,
     High,
+    #[default]
     XHigh,
 }
 
@@ -112,12 +114,6 @@ impl GlimmerReasoningEffort {
                 "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."
             ),
         }
-    }
-}
-
-impl Default for GlimmerReasoningEffort {
-    fn default() -> Self {
-        Self::XHigh
     }
 }
 
@@ -250,7 +246,7 @@ pub fn glimmer_esc(value: &str) -> String {
 }
 
 pub fn glimmer_esc_header(value: &str) -> String {
-    glimmer_esc(value).replace('\r', " ").replace('\n', " ")
+    glimmer_esc(value).replace(['\r', '\n'], " ")
 }
 
 pub fn glimmer_esc_attr(value: &str) -> String {
@@ -390,8 +386,8 @@ impl GlimmerTokenizer {
     }
 
     pub fn from_tokenizer_json(json: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(json)
-            .map_err(|e| anyhow!("invalid tokenizer.json: {e}"))?;
+        let root: Value =
+            serde_json::from_str(json).map_err(|e| anyhow!("invalid tokenizer.json: {e}"))?;
         let model = root
             .get("model")
             .and_then(Value::as_object)
@@ -745,7 +741,10 @@ impl GlimmerTokenizer {
             }
             if i < n_sentinels {
                 out.push(GLIMMER_IMAGE_START_TOKEN_ID);
-                out.extend(std::iter::repeat(GLIMMER_IMAGE_TOKEN_ID).take(image_token_counts[i]));
+                out.extend(std::iter::repeat_n(
+                    GLIMMER_IMAGE_TOKEN_ID,
+                    image_token_counts[i],
+                ));
                 out.push(GLIMMER_IMAGE_END_TOKEN_ID);
                 limit.check(out.len())?;
             }
@@ -781,13 +780,14 @@ impl GlimmerTokenizer {
             };
             desc.push_str("[deferred: use tool_search to load full schema]");
             let name_json = glimmer_esc(&glimmer_jinja_tojson(&Value::String(name.to_string())));
-            let desc_json =
-                glimmer_esc(&glimmer_jinja_tojson(&Value::String(desc)));
+            let desc_json = glimmer_esc(&glimmer_jinja_tojson(&Value::String(desc)));
             format!(
                 "\n{{\"name\": {name_json}, \"description\": {desc_json}, \"defer_loading\": true}}"
             )
         } else {
-            let p: Value = params_val.cloned().unwrap_or_else(|| Value::Object(Map::new()));
+            let p: Value = params_val
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new()));
             let p_str = if let Some(map) = p.as_object() {
                 if map.is_empty() {
                     "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
@@ -805,9 +805,8 @@ impl GlimmerTokenizer {
                 glimmer_jinja_tojson(&p)
             };
             let name_json = glimmer_esc(&glimmer_jinja_tojson(&Value::String(name.to_string())));
-            let desc_json = glimmer_esc(&glimmer_jinja_tojson(&Value::String(
-                desc_raw.to_string(),
-            )));
+            let desc_json =
+                glimmer_esc(&glimmer_jinja_tojson(&Value::String(desc_raw.to_string())));
             let params_json = glimmer_esc(&p_str);
             format!(
                 "\n{{\"name\": {name_json}, \"description\": {desc_json}, \"parameters\": {params_json}}}"
@@ -876,9 +875,7 @@ impl GlimmerTokenizer {
                     tool_name.to_string(),
                 ))));
                 meta.push_str(", \"description\": ");
-                meta.push_str(&glimmer_esc(&glimmer_jinja_tojson(&Value::String(
-                    ns_desc,
-                ))));
+                meta.push_str(&glimmer_esc(&glimmer_jinja_tojson(&Value::String(ns_desc))));
                 if ns_deferred {
                     meta.push_str(", \"has_deferred_functions\": true}");
                 } else {
@@ -896,10 +893,17 @@ impl GlimmerTokenizer {
                         let deferred_arg = if ns_deferred {
                             !eager
                         } else {
-                            mfn.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)
+                            mfn.get("defer_loading")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
                         };
                         let full_name = format!("{tool_name}.{mname}");
-                        fns.push_str(&self.fn_line(&full_name, mfn, deferred_arg, deferred_render_mode));
+                        fns.push_str(&self.fn_line(
+                            &full_name,
+                            mfn,
+                            deferred_arg,
+                            deferred_render_mode,
+                        ));
                     }
                 }
             } else {
@@ -941,7 +945,8 @@ impl GlimmerTokenizer {
         let tools_active = tools.map(|t| !t.is_empty()).unwrap_or(false);
         let mut s = String::new();
         s.push_str("Use the appropriate recipient for each message:\n\n");
-        let mut recipients: Vec<String> = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+        let mut recipients: Vec<String> =
+            vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
         s.push_str("- \"self\": private reasoning and tool planning.\n");
         s.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
         if tools_active {
@@ -1083,10 +1088,7 @@ impl GlimmerTokenizer {
                 }
             }
         }
-        let instr_lower = instructions
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let instr_lower = instructions.as_deref().unwrap_or("").to_ascii_lowercase();
         if !instr_lower.contains("reasoning strength:") {
             sys_parts.push(format!(
                 "Reasoning strength: {}.",
@@ -1094,11 +1096,7 @@ impl GlimmerTokenizer {
             ));
         }
         let tools_slice: Option<&[Value]> = opts.tools.as_deref();
-        sys_parts.push(
-            self.render_valid_recipients(tools_slice)
-                .trim()
-                .to_string(),
-        );
+        sys_parts.push(self.render_valid_recipients(tools_slice).trim().to_string());
         if opts.tool_choice_required && tools_slice.is_some_and(|t| !t.is_empty()) {
             sys_parts.push(
                 "Tool use is REQUIRED for this turn: you MUST invoke at least one provided tool via its tool recipient; do not end the turn with \"user\" without calling a tool."
@@ -1168,10 +1166,7 @@ impl GlimmerTokenizer {
                         }
                         for (j, tc) in tcs.iter().enumerate() {
                             let fn_obj = tc.get("function").unwrap_or(tc);
-                            let fname = fn_obj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let fname = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
                             let args_val = fn_obj
                                 .get("arguments")
                                 .or_else(|| tc.get("arguments"))
@@ -1200,7 +1195,11 @@ impl GlimmerTokenizer {
                             s.push_str(&glimmer_esc_header(fname));
                             s.push_str("<|message|>");
                             s.push_str(&self.render_atem(fname, &args_obj));
-                            s.push_str(if j + 1 == tcs.len() { end_token } else { "<|eom|>" });
+                            s.push_str(if j + 1 == tcs.len() {
+                                end_token
+                            } else {
+                                "<|eom|>"
+                            });
                         }
                     } else if !body.is_empty() || reasoning.is_none() {
                         let recipient = message.recipient.as_deref().unwrap_or("user");
@@ -1208,10 +1207,8 @@ impl GlimmerTokenizer {
                             true
                         } else if recipient == "self" || recipient == "commentary" {
                             false
-                        } else if let Some(et) = message.end_turn {
-                            et
                         } else {
-                            false
+                            message.end_turn.unwrap_or_default()
                         };
                         s.push_str("<|start|>assistant to=");
                         s.push_str(&glimmer_esc_header(recipient));
@@ -1238,9 +1235,7 @@ impl GlimmerTokenizer {
                     // Close `to=self` empty so zero thinking tokens are generated, while leaving
                     // the next recipient open so the model can still pick `to=<tool>`,
                     // `to=commentary`, or `to=user` instead of being trapped in `to=user`.
-                    s.push_str(
-                        "<|start|>assistant to=self<|message|><|eom|><|start|>assistant",
-                    );
+                    s.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant");
                 } else {
                     // Direct no-thinking prefix using Glimmer's exact recipients (`self` = private
                     // thought, `user` = final response) so token 0 generates directly in `user`.
@@ -1606,7 +1601,11 @@ impl GlimmerStreamParser {
             let Some(name_cap) = self.name_re.captures(invoke) else {
                 continue;
             };
-            let name = name_cap.get(1).map(|x| x.as_str()).unwrap_or("").to_string();
+            let name = name_cap
+                .get(1)
+                .map(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if name.is_empty() {
                 continue;
             }
@@ -1622,13 +1621,11 @@ impl GlimmerStreamParser {
                 if i > 0 {
                     args_json.push(',');
                 }
-                args_json.push_str(
-                    &serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()),
-                );
+                args_json
+                    .push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
                 args_json.push(':');
-                args_json.push_str(
-                    &serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
-                );
+                args_json
+                    .push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
             }
             args_json.push('}');
             calls.push(ParsedToolCall {
@@ -1763,29 +1760,29 @@ impl GlimmerStreamParser {
         };
         let mut events = Vec::new();
 
-        if reason_is_prefix(&self.emitted_reasoning, &reasoning) {
-            if reasoning.len() > self.emitted_reasoning.len() {
-                events.push(GlimmerParseEvent::ReasoningDelta(
-                    reasoning[self.emitted_reasoning.len()..].to_string(),
-                ));
-                self.emitted_reasoning = reasoning;
-            }
+        if reason_is_prefix(&self.emitted_reasoning, &reasoning)
+            && reasoning.len() > self.emitted_reasoning.len()
+        {
+            events.push(GlimmerParseEvent::ReasoningDelta(
+                reasoning[self.emitted_reasoning.len()..].to_string(),
+            ));
+            self.emitted_reasoning = reasoning;
         }
-        if reason_is_prefix(&self.emitted_content, &content) {
-            if content.len() > self.emitted_content.len() {
-                events.push(GlimmerParseEvent::ContentDelta(
-                    content[self.emitted_content.len()..].to_string(),
-                ));
-                self.emitted_content = content;
-            }
+        if reason_is_prefix(&self.emitted_content, &content)
+            && content.len() > self.emitted_content.len()
+        {
+            events.push(GlimmerParseEvent::ContentDelta(
+                content[self.emitted_content.len()..].to_string(),
+            ));
+            self.emitted_content = content;
         }
-        if reason_is_prefix(&self.emitted_commentary, &commentary) {
-            if commentary.len() > self.emitted_commentary.len() {
-                events.push(GlimmerParseEvent::CommentaryDelta(
-                    commentary[self.emitted_commentary.len()..].to_string(),
-                ));
-                self.emitted_commentary = commentary;
-            }
+        if reason_is_prefix(&self.emitted_commentary, &commentary)
+            && commentary.len() > self.emitted_commentary.len()
+        {
+            events.push(GlimmerParseEvent::CommentaryDelta(
+                commentary[self.emitted_commentary.len()..].to_string(),
+            ));
+            self.emitted_commentary = commentary;
         }
         if calls.len() > self.emitted_tool_calls {
             for c in &calls[self.emitted_tool_calls..] {
@@ -1895,12 +1892,12 @@ pub fn format_tool_response(tool_name: &str, output: &str) -> String {
 }
 
 #[cfg(test)]
+mod encode_tests;
+#[cfg(test)]
 #[allow(clippy::collapsible_if)] // an unchanged copy
 mod stream_reference;
 #[cfg(test)]
 mod stream_tests;
-#[cfg(test)]
-mod encode_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1932,7 +1929,10 @@ mod tests {
         assert_eq!(tok.special_token_id("<|eot|>"), Some(200_008));
         assert_eq!(tok.special_token_id("<|start|>"), Some(200_022));
         assert_eq!(tok.special_token_id("<|message|>"), Some(200_023));
-        assert_eq!(tok.special_token_id("<|finetune_right_pad|>"), Some(200_018));
+        assert_eq!(
+            tok.special_token_id("<|finetune_right_pad|>"),
+            Some(200_018)
+        );
         assert_eq!(tok.special_token_id("<|image|>"), Some(200_090));
         assert_eq!(tok.special_token_id("<|video|>"), Some(200_091));
         assert_eq!(tok.special_token_id("<|patch|>"), Some(200_092));
@@ -2115,7 +2115,9 @@ mod tests {
             name: None,
             images: vec![],
         }];
-        let out = tok.render_chat_prompt(&msg, &GlimmerTemplateOptions::default()).unwrap();
+        let out = tok
+            .render_chat_prompt(&msg, &GlimmerTemplateOptions::default())
+            .unwrap();
         assert!(out.contains("<atem:parameter name=\"items\">[1, 2]</atem:parameter>"));
         assert!(out.contains("<atem:parameter name=\"ok\">true</atem:parameter>"));
         assert!(out.contains("<atem:parameter name=\"n\">null</atem:parameter>"));
@@ -2290,7 +2292,9 @@ mod tests {
         let mut p = GlimmerStreamParser::new_with_recipient(opts.pre_opened_recipient());
         let mut evs = p.feed("<atem:function_calls>\n<atem:invoke name=\"terminal\">\n<atem:parameter name=\"command\">uptime</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>");
         evs.extend(p.finish());
-        assert!(evs.iter().any(|e| matches!(e, GlimmerParseEvent::ToolCall { name, .. } if name == "terminal")));
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, GlimmerParseEvent::ToolCall { name, .. } if name == "terminal")));
     }
 
     #[test]
@@ -2305,7 +2309,8 @@ mod tests {
             name: None,
             images: vec![],
         }];
-        let suffix = "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>";
+        let suffix =
+            "<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>";
         for effort in ["none", "off"] {
             let opts = GlimmerTemplateOptions::from_chat_template_options(&ChatTemplateOptions {
                 reasoning_effort: effort.to_string(),
@@ -2344,11 +2349,14 @@ mod tests {
         let events = p.feed(
             "<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
         );
-        assert!(events.iter().any(|e| matches!(
-            e,
-            GlimmerParseEvent::ToolCall { name, arguments_json, .. }
-                if name == "read_file" && arguments_json == "{\"path\":\"a.txt\"}"
-        )), "events: {events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                GlimmerParseEvent::ToolCall { name, arguments_json, .. }
+                    if name == "read_file" && arguments_json == "{\"path\":\"a.txt\"}"
+            )),
+            "events: {events:?}"
+        );
     }
 
     #[test]
@@ -2386,20 +2394,23 @@ mod tests {
         let one = format!("pre{GLIMMER_IMAGE_SENTINEL}post");
         let mut expected = tok.encode_prompt("pre");
         expected.push(200_080);
-        expected.extend(std::iter::repeat(200_092).take(3));
+        expected.extend(std::iter::repeat_n(200_092, 3));
         expected.push(200_081);
         expected.extend(tok.encode_prompt("post"));
         assert_eq!(tok.encode_prompt_with_images(&one, &[3]).unwrap(), expected);
-        assert_eq!(tok.encode_prompt_with_images(&one, &[3]).unwrap().len(), expected.len());
+        assert_eq!(
+            tok.encode_prompt_with_images(&one, &[3]).unwrap().len(),
+            expected.len()
+        );
         // Two interleaved images.
         let two = format!("a{GLIMMER_IMAGE_SENTINEL}b{GLIMMER_IMAGE_SENTINEL}c");
         let mut expected2 = tok.encode_prompt("a");
         expected2.push(200_080);
-        expected2.extend(std::iter::repeat(200_092).take(2));
+        expected2.extend(std::iter::repeat_n(200_092, 2));
         expected2.push(200_081);
         expected2.extend(tok.encode_prompt("b"));
         expected2.push(200_080);
-        expected2.extend(std::iter::repeat(200_092).take(4));
+        expected2.extend(std::iter::repeat_n(200_092, 4));
         expected2.push(200_081);
         expected2.extend(tok.encode_prompt("c"));
         assert_eq!(
@@ -2529,7 +2540,8 @@ mod tests {
         let mut p = GlimmerStreamParser::new();
         let mid = p.feed(truncated);
         assert!(
-            !mid.iter().any(|e| matches!(e, GlimmerParseEvent::ToolCall { .. })),
+            !mid.iter()
+                .any(|e| matches!(e, GlimmerParseEvent::ToolCall { .. })),
             "truncated invoke must not emit mid-stream: {mid:?}"
         );
         let fin = p.finish();
@@ -2557,7 +2569,11 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, GlimmerParseEvent::ToolCall { .. }))
             .collect();
-        assert_eq!(calls.len(), 1, "expected exactly 1 complete call: {calls:?}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected exactly 1 complete call: {calls:?}"
+        );
     }
 
     #[test]

@@ -6,7 +6,9 @@ mod bpe_ids;
 pub mod bulk_read;
 mod encode_limit;
 pub mod chat_types {
-    pub use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
+    pub use crate::tokenizer::{
+        vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions,
+    };
 }
 pub mod dsv41;
 pub mod dsv41_tokenizer;
@@ -31,9 +33,7 @@ pub use qwen3_embed::{
 };
 
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
-pub use rowcache::{
-    AlignedIoBuf, DirectRowFile, NvmeRowCache, RowWindow, DEFAULT_SECTOR_BYTES,
-};
+pub use rowcache::{AlignedIoBuf, DirectRowFile, NvmeRowCache, RowWindow, DEFAULT_SECTOR_BYTES};
 pub use tokenizer::{
     vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions, InklingTokenizer,
 };

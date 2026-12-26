@@ -470,9 +470,8 @@ async fn main() -> Result<()> {
             let assets = pack.tokenizer_assets()?;
             if pack.arch() == ModelArch::MuseGlimmer {
                 glimmer_server::print_glimmer_inspect(&pack)?;
-                let gtok = barbatos_loader::glimmer_tokenizer::GlimmerTokenizer::from_assets(
-                    &assets,
-                )?;
+                let gtok =
+                    barbatos_loader::glimmer_tokenizer::GlimmerTokenizer::from_assets(&assets)?;
                 println!(
                     "Tokenizer (Muse-Glimmer BPE): {} vocab tokens",
                     gtok.vocab_size()
@@ -1166,13 +1165,8 @@ async fn main() -> Result<()> {
                     max_ctx,
                     model_name.as_deref(),
                 );
-                let serve_res = dsv41_server::serve_dsv41_standalone(
-                    &model,
-                    cfg,
-                    &bind,
-                    security_gate,
-                )
-                .await;
+                let serve_res =
+                    dsv41_server::serve_dsv41_standalone(&model, cfg, &bind, security_gate).await;
                 if let Some(mut sup) = worker_supervisor.take() {
                     sup.shutdown_async().await;
                 }

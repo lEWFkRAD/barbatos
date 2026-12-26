@@ -564,14 +564,7 @@ fn bf16_gemm(
 }
 
 /// a += b, elementwise over n floats (the vec_add kernel is alias-safe).
-fn vec_add_ptr(
-    a: *mut f32,
-    b: *const f32,
-    n: usize,
-    st: *mut std::ffi::c_void,
-) -> Result<()> {
-    check(unsafe {
-        ffi::barbatos_cuda_vec_add_f32(a as *const f32, b, a, n as i32, st)
-    })?;
+fn vec_add_ptr(a: *mut f32, b: *const f32, n: usize, st: *mut std::ffi::c_void) -> Result<()> {
+    check(unsafe { ffi::barbatos_cuda_vec_add_f32(a as *const f32, b, a, n as i32, st) })?;
     Ok(())
 }

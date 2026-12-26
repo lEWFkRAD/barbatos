@@ -181,10 +181,18 @@ impl Dsv41TemplateOptions {
             return m;
         }
         if let Some(t) = self.thinking {
-            return if t { Dsv41ThinkingMode::Thinking } else { Dsv41ThinkingMode::Chat };
+            return if t {
+                Dsv41ThinkingMode::Thinking
+            } else {
+                Dsv41ThinkingMode::Chat
+            };
         }
         if let Some(t) = self.enable_thinking {
-            return if t { Dsv41ThinkingMode::Thinking } else { Dsv41ThinkingMode::Chat };
+            return if t {
+                Dsv41ThinkingMode::Thinking
+            } else {
+                Dsv41ThinkingMode::Chat
+            };
         }
         if self.reasoning_effort.trim().eq_ignore_ascii_case("none") {
             Dsv41ThinkingMode::Chat
@@ -346,8 +354,7 @@ impl DeepSeek41Tokenizer {
 
         // JoyAI-LLM pre-tokenizer (see Basalt pretok_joyai.cpp).
         let pre_nums = Regex::new(r"\p{N}{1,3}")?;
-        let pre_cjk =
-            Regex::new(r"[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+")?;
+        let pre_cjk = Regex::new(r"[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+")?;
         let pre_words = Regex::new(
             r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+"##,
         )?;
@@ -383,11 +390,7 @@ impl DeepSeek41Tokenizer {
         };
         let bos_token_id = resolve_cfg("bos_token_id", DSV41_BOS_TOKEN, 0);
         let eos_token_id = resolve_cfg("eos_token_id", DSV41_EOS_TOKEN, 1);
-        let pad_token_id = resolve_cfg(
-            "pad_token_id",
-            "<\u{ff5c}pad\u{ff5c}>",
-            2,
-        );
+        let pad_token_id = resolve_cfg("pad_token_id", "<\u{ff5c}pad\u{ff5c}>", 2);
 
         Ok(Self {
             vocab: vocab_map,
@@ -509,7 +512,10 @@ impl DeepSeek41Tokenizer {
                 key_buf.push_str(&gpt2_str[ls..le]);
                 key_buf.push('\0');
                 key_buf.push_str(&gpt2_str[rs..re]);
-                self.merges.get(key_buf.as_str()).copied().unwrap_or(usize::MAX)
+                self.merges
+                    .get(key_buf.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
             },
             |s, e| {
                 if let Some(&id) = self.vocab.get(&gpt2_str[s..e]) {
@@ -667,10 +673,7 @@ impl DeepSeek41Tokenizer {
                         .insert("tools".to_string(), Value::Array(tools.to_vec()));
                 }
             } else {
-                msgs.insert(
-                    0,
-                    json!({"role": "system", "content": "", "tools": tools}),
-                );
+                msgs.insert(0, json!({"role": "system", "content": "", "tools": tools}));
             }
         }
 
@@ -710,7 +713,11 @@ impl DeepSeek41Tokenizer {
         let mut out = String::new();
         let total = msgs.len();
         for (idx, m) in msgs.iter().enumerate() {
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+            let role = m
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let last = idx + 1 == total;
 
             if idx == 0 {
@@ -763,16 +770,22 @@ impl DeepSeek41Tokenizer {
                                     let tc = if let Some(arr) = tc_val.as_array() {
                                         let mut sub: Vec<String> = Vec::new();
                                         for s in arr {
-                                            let st = s.get("type").and_then(Value::as_str).unwrap_or("");
+                                            let st =
+                                                s.get("type").and_then(Value::as_str).unwrap_or("");
                                             match st {
                                                 "text" => {
-                                                    let t = s.get("text").and_then(Value::as_str).unwrap_or("");
+                                                    let t = s
+                                                        .get("text")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
                                                     if t.contains(DSV41_IMAGE_TOKEN) {
                                                         bail!("Text block contains image placeholder {DSV41_IMAGE_TOKEN}. Images should be separate content blocks.");
                                                     }
                                                     sub.push(t.to_string());
                                                 }
-                                                "image" | "image_url" => sub.push(DSV41_IMAGE_TOKEN.to_string()),
+                                                "image" | "image_url" => {
+                                                    sub.push(DSV41_IMAGE_TOKEN.to_string())
+                                                }
                                                 other => sub.push(format!("[Unsupported {other}]")),
                                             }
                                         }
@@ -820,10 +833,8 @@ impl DeepSeek41Tokenizer {
                             let mut lines: Vec<String> = Vec::new();
                             for tc in tcs {
                                 let fn_val = tc.get("function").unwrap_or(tc);
-                                let fn_name = fn_val
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
+                                let fn_name =
+                                    fn_val.get("name").and_then(Value::as_str).unwrap_or("");
                                 let ns = tc
                                     .get("namespace")
                                     .filter(|v| !v.is_null())
@@ -958,10 +969,7 @@ fn value_truthy(v: &Value) -> bool {
 fn assistant_reasoning(m: &Value) -> &str {
     match m.get("reasoning_content") {
         Some(Value::String(s)) => s.as_str(),
-        Some(Value::Null) | None => m
-            .get("thinking")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+        Some(Value::Null) | None => m.get("thinking").and_then(Value::as_str).unwrap_or(""),
         Some(other) => other.as_str().unwrap_or(""),
     }
 }
@@ -1083,10 +1091,13 @@ fn normalize_dsv41_messages(messages: &[Value]) -> Result<Vec<Value>> {
                 };
                 vec![json!({"type": "text", "text": text})]
             };
-            let can_merge = out.last().map(|prev| {
-                prev.get("role").and_then(Value::as_str) == Some("user")
-                    && prev.get("task").map(|t| t.is_null()).unwrap_or(true)
-            }).unwrap_or(false);
+            let can_merge = out
+                .last()
+                .map(|prev| {
+                    prev.get("role").and_then(Value::as_str) == Some("user")
+                        && prev.get("task").map(|t| t.is_null()).unwrap_or(true)
+                })
+                .unwrap_or(false);
             if can_merge {
                 let prev = out.last_mut().unwrap();
                 let obj = prev.as_object_mut().unwrap();
@@ -1157,10 +1168,7 @@ fn reorder_tool_results(msgs: &mut [Value]) {
                     if b.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
                     }
-                    let tid = b
-                        .get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                     let mut order = 0usize;
                     for (i, id) in last_ids.iter().enumerate() {
                         if !id.is_empty() && id == tid {
@@ -1193,10 +1201,7 @@ fn qualified_tool_name(name: &str, ns: Option<&Value>) -> Result<String> {
     let mut ns_str: Option<String> = match ns {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Object(m)) => m
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string()),
+        Some(Value::Object(m)) => m.get("name").and_then(Value::as_str).map(|s| s.to_string()),
         Some(other) => Some(dsv41_json(other)),
     };
     let mut bare = name.to_string();
@@ -1260,10 +1265,7 @@ fn tools_from_openai_format(tools: &[Value]) -> Result<Vec<Value>> {
             .get("namespace")
             .filter(|v| !v.is_null())
             .or_else(|| fn_val.get("namespace").filter(|v| !v.is_null()));
-        let raw_name = fn_val
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let raw_name = fn_val.get("name").and_then(Value::as_str).unwrap_or("");
         let name = qualified_tool_name(raw_name, ns)?;
         let mut schema: Map<String, Value> = match fn_val.as_object() {
             Some(m) => m.clone(),
@@ -1599,7 +1601,11 @@ impl Dsv41StreamParser {
         let calls_gap = format!("\n\n{}", self.calls_start);
         let keep = hold_back(
             &self.buf,
-            &[DSV41_THINK_END, calls_gap.as_str(), self.calls_start.as_str()],
+            &[
+                DSV41_THINK_END,
+                calls_gap.as_str(),
+                self.calls_start.as_str(),
+            ],
         );
         if self.buf.len() > keep {
             let cut = self.buf.len() - keep;
@@ -1641,7 +1647,10 @@ impl Dsv41StreamParser {
                     return true;
                 }
                 if let Some(caps) = self.invoke_head.captures(&s) {
-                    let name = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    let name = caps
+                        .get(1)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
                     let index = self.next_index;
                     self.next_index += 1;
                     let id = next_call_id();
@@ -1663,9 +1672,7 @@ impl Dsv41StreamParser {
                 }
                 let is_prefix = self.calls_end.starts_with(&s)
                     || self.invoke_start.starts_with(&s)
-                    || (s.starts_with(&self.invoke_start)
-                        && !s.contains('>')
-                        && !s.contains('\n'));
+                    || (s.starts_with(&self.invoke_start) && !s.contains('>') && !s.contains('\n'));
                 if !s.is_empty() && !is_prefix {
                     if !self.block_called {
                         out.push(Dsv41ParseEvent::ContentDelta(self.calls_start.clone()));
@@ -1687,7 +1694,10 @@ impl Dsv41StreamParser {
                     return true;
                 }
                 if let Some(caps) = self.param_head.captures(&s) {
-                    self.pname = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    self.pname = caps
+                        .get(1)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
                     self.pstring = caps.get(2).map(|m| m.as_str()) == Some("true");
                     self.pvalue.clear();
                     let prefix = format!(
@@ -1707,9 +1717,7 @@ impl Dsv41StreamParser {
                 let waiting = s.is_empty()
                     || self.invoke_end.starts_with(&s)
                     || self.param_start.starts_with(&s)
-                    || (s.starts_with(&self.param_start)
-                        && !s.contains('>')
-                        && !s.contains('\n'));
+                    || (s.starts_with(&self.param_start) && !s.contains('>') && !s.contains('\n'));
                 if waiting {
                     return false;
                 }
@@ -1803,7 +1811,9 @@ impl Dsv41StreamParser {
             }
             ParserState::Reasoning => {
                 if !self.buf.is_empty() {
-                    out.push(Dsv41ParseEvent::ReasoningDelta(std::mem::take(&mut self.buf)));
+                    out.push(Dsv41ParseEvent::ReasoningDelta(std::mem::take(
+                        &mut self.buf,
+                    )));
                 }
             }
             ParserState::Content => {
@@ -1841,12 +1851,7 @@ mod tests {
         }
         // A few multi-byte merges for the word "hello" and spaces.
         let g = byte_enc[b' ' as usize];
-        let extras: &[(&str, u32)] = &[
-            ("he", 256),
-            ("ll", 257),
-            ("hello", 258),
-            (" hello", 259),
-        ];
+        let extras: &[(&str, u32)] = &[("he", 256), ("ll", 257), ("hello", 258), (" hello", 259)];
         for &(piece, id) in extras {
             vocab.insert(piece.to_string(), json!(id));
         }
@@ -1939,23 +1944,26 @@ mod tests {
                 }
             }
         })];
-        let msgs = vec![ChatMessage {
-            role: "system".to_string(),
-            content: Some("You are helpful.".to_string()),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-            images: Vec::new(),
-        }, ChatMessage {
-            role: "user".to_string(),
-            content: Some("Weather in Paris?".to_string()),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-            images: Vec::new(),
-        }];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some("You are helpful.".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some("Weather in Paris?".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                images: Vec::new(),
+            },
+        ];
         let opts = Dsv41TemplateOptions {
             reasoning_effort: "high".to_string(),
             thinking_mode: Some(Dsv41ThinkingMode::Thinking),
@@ -1993,13 +2001,22 @@ mod tests {
         // Tool results are merged into one user message and reordered to match tool_calls order.
         let pos_a = prompt.find("<tool_result>A out</tool_result>").unwrap();
         let pos_b = prompt.find("<tool_result>B out</tool_result>").unwrap();
-        assert!(pos_a < pos_b, "tool results must follow call_a then call_b: {prompt}");
+        assert!(
+            pos_a < pos_b,
+            "tool results must follow call_a then call_b: {prompt}"
+        );
         assert_eq!(prompt.matches(DSV41_USER_TOKEN).count(), 2);
         // DSML call block from the assistant turn.
         assert!(prompt.contains(&format!("<{} calls>", DSV41_DSML)));
         assert!(prompt.contains(&format!("<{} invoke name=\"a\">", DSV41_DSML)));
-        assert!(prompt.contains(&format!("<{} parameter name=\"x\" string=\"false\">1</{} parameter>", DSV41_DSML, DSV41_DSML)));
-        assert!(prompt.contains(&format!("<{} parameter name=\"y\" string=\"true\">z</{} parameter>", DSV41_DSML, DSV41_DSML)));
+        assert!(prompt.contains(&format!(
+            "<{} parameter name=\"x\" string=\"false\">1</{} parameter>",
+            DSV41_DSML, DSV41_DSML
+        )));
+        assert!(prompt.contains(&format!(
+            "<{} parameter name=\"y\" string=\"true\">z</{} parameter>",
+            DSV41_DSML, DSV41_DSML
+        )));
     }
 
     #[test]
@@ -2065,7 +2082,9 @@ mod tests {
             match ev {
                 Dsv41ParseEvent::ReasoningDelta(s) => reasoning.push_str(s),
                 Dsv41ParseEvent::ContentDelta(s) => content.push_str(s),
-                Dsv41ParseEvent::ToolCall { name, arguments, .. } => {
+                Dsv41ParseEvent::ToolCall {
+                    name, arguments, ..
+                } => {
                     calls.push((name.clone(), arguments.clone()));
                 }
                 _ => {}
@@ -2094,23 +2113,17 @@ mod tests {
     #[test]
     fn parser_parallel_tool_calls_and_thinking_across_chunk_splits() {
         let full = format!(
-            "Let me think.</think>I will call two tools.\n\n{}",
-            format!(
-                "<{} calls>\n{}\n{}\n</{} calls>",
-                DSV41_DSML,
-                dsml_call(
-                    "read_file",
-                    &[("path", "/tmp/a.txt", true), ("lines", "42", false)]
-                ),
-                dsml_call(
-                    "calc",
-                    &[
-                        ("expr", "6*7", true),
-                        ("meta", "{\"a\":1}", false),
-                    ]
-                ),
-                DSV41_DSML
-            )
+            "Let me think.</think>I will call two tools.\n\n<{} calls>\n{}\n{}\n</{} calls>",
+            DSV41_DSML,
+            dsml_call(
+                "read_file",
+                &[("path", "/tmp/a.txt", true), ("lines", "42", false)]
+            ),
+            dsml_call(
+                "calc",
+                &[("expr", "6*7", true), ("meta", "{\"a\":1}", false),]
+            ),
+            DSV41_DSML
         );
         let baseline = Dsv41StreamParser::parse_complete(true, &full);
         let (r, c, calls) = collect_events(&baseline);
@@ -2158,11 +2171,8 @@ mod tests {
         assert!(c.contains("world"));
         // Malformed parameter tag inside an invoke closes without emitting a ToolCall.
         let malformed = format!(
-            "answer\n\n{}",
-            format!(
-                "<{} calls>\n<{} invoke name=\"x\">\nnot a parameter\n</{} invoke>\n</{} calls>",
-                DSV41_DSML, DSV41_DSML, DSV41_DSML, DSV41_DSML
-            )
+            "answer\n\n<{} calls>\n<{} invoke name=\"x\">\nnot a parameter\n</{} invoke>\n</{} calls>",
+            DSV41_DSML, DSV41_DSML, DSV41_DSML, DSV41_DSML
         );
         let events = Dsv41StreamParser::parse_complete(false, &malformed);
         let (_r, _c, calls) = collect_events(&events);

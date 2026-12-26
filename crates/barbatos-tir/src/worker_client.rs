@@ -475,7 +475,9 @@ impl TirWorkerClient {
 
         let allow_retry = !is_mutating_worker_method(method);
         let max_line_bytes = if method == VIEW_IMAGE_TOOL_NAME {
-            self.config.max_rpc_line_bytes.max(VIEW_IMAGE_MAX_RPC_LINE_BYTES)
+            self.config
+                .max_rpc_line_bytes
+                .max(VIEW_IMAGE_MAX_RPC_LINE_BYTES)
         } else {
             self.config.max_rpc_line_bytes
         };
@@ -579,9 +581,7 @@ impl TirWorkerClient {
             };
 
             let active_gen = active.generation;
-            match send_and_read_line(&mut active.reader, payload, max_line_bytes)
-                .await
-            {
+            match send_and_read_line(&mut active.reader, payload, max_line_bytes).await {
                 Ok(line) => {
                     active.last_used = Instant::now();
                     let mut idle = self.idle.lock().await;

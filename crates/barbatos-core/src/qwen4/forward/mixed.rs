@@ -517,13 +517,14 @@ impl Qwen4Executor {
                     match exec {
                         Ok(exec) => {
                             let before_insert = self.mixed_graphs.len().saturating_add(1);
-                            self.mixed_graphs.evict_lru_for_insert(
-                                &graph_key,
+                            self.mixed_graphs
+                                .evict_lru_for_insert(&graph_key, QWEN4_MAX_MIXED_GRAPH_CACHE);
+                            exec.launch(&self.stream)?;
+                            self.mixed_graphs.insert_mru(
+                                graph_key,
+                                exec,
                                 QWEN4_MAX_MIXED_GRAPH_CACHE,
                             );
-                            exec.launch(&self.stream)?;
-                            self.mixed_graphs
-                                .insert_mru(graph_key, exec, QWEN4_MAX_MIXED_GRAPH_CACHE);
                             self.graph_probe.filled(
                                 shape,
                                 measurement,

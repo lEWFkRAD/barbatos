@@ -67,7 +67,11 @@ fn amax_grid(items: i64) -> u32 {
     ((items + 255) / 256).clamp(1, 2048) as u32
 }
 fn check(rc: i32) -> i32 {
-    if rc == 0 { OK } else { ERR_CUDA }
+    if rc == 0 {
+        OK
+    } else {
+        ERR_CUDA
+    }
 }
 
 // ---- host-only size/layout helpers ------------------------------------------------------------
@@ -93,8 +97,7 @@ pub fn barbatos_glimmer_lt_act_scratch_bytes(max_rows: i32, max_k: i32) -> usize
         return 0;
     }
     let codes_bytes = max_rows as usize * (max_k as usize >> 1);
-    let scales_bytes =
-        round_up_i32(max_rows, 128) as usize * round_up_i32(max_k >> 4, 4) as usize;
+    let scales_bytes = round_up_i32(max_rows, 128) as usize * round_up_i32(max_k >> 4, 4) as usize;
     let off_scales = align256(codes_bytes);
     let off_gscale = align256(off_scales + scales_bytes);
     let off_alpha = align256(off_gscale + 8);
@@ -126,11 +129,31 @@ pub unsafe fn barbatos_glimmer_lt_scratch_layout(
         ao = align256(go + 8);
         bo = align256(ao + 4);
     }
-    if !codes_off.is_null() { unsafe { *codes_off = co; } }
-    if !scales_off.is_null() { unsafe { *scales_off = so; } }
-    if !gscale_off.is_null() { unsafe { *gscale_off = go; } }
-    if !alpha_off.is_null() { unsafe { *alpha_off = ao; } }
-    if !bf16_off.is_null() { unsafe { *bf16_off = bo; } }
+    if !codes_off.is_null() {
+        unsafe {
+            *codes_off = co;
+        }
+    }
+    if !scales_off.is_null() {
+        unsafe {
+            *scales_off = so;
+        }
+    }
+    if !gscale_off.is_null() {
+        unsafe {
+            *gscale_off = go;
+        }
+    }
+    if !alpha_off.is_null() {
+        unsafe {
+            *alpha_off = ao;
+        }
+    }
+    if !bf16_off.is_null() {
+        unsafe {
+            *bf16_off = bo;
+        }
+    }
 }
 
 // ---- weight conversion -----------------------------------------------------------------------
@@ -155,8 +178,18 @@ pub unsafe fn barbatos_glimmer_lt_convert_weight(
         if cudaMemsetAsync(dst_swizzled_scales.cast(), 0, bytes, stream) != 0 {
             return ERR_CUDA;
         }
-        check(launch!(CONVERT_WEIGHT, [grid_for((out_dim as i64) * ((in_dim >> 6) as i64)), 1, 1], 256, 0, stream,
-            w_36b_nvfp4, dst_codes, dst_swizzled_scales, out_dim, in_dim))
+        check(launch!(
+            CONVERT_WEIGHT,
+            [grid_for((out_dim as i64) * ((in_dim >> 6) as i64)), 1, 1],
+            256,
+            0,
+            stream,
+            w_36b_nvfp4,
+            dst_codes,
+            dst_swizzled_scales,
+            out_dim,
+            in_dim
+        ))
     }
 }
 
@@ -171,7 +204,11 @@ pub unsafe fn barbatos_glimmer_lt_quant_f32(
     k: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if x_f32.is_null() || dst_codes.is_null() || dst_swizzled_scales.is_null() || dst_a_gscale_dev.is_null() {
+    if x_f32.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
+        || dst_a_gscale_dev.is_null()
+    {
         return ERR_ARG;
     }
     if rows < 0 || k <= 0 || (k & 63) != 0 {
@@ -182,14 +219,38 @@ pub unsafe fn barbatos_glimmer_lt_quant_f32(
     }
     unsafe {
         let mut rc = launch!(RESET_PAIR, [1, 1, 1], 1, 0, stream, dst_a_gscale_dev);
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
         let slot = dst_a_gscale_dev.add(1);
         let n4 = (rows as i64) * ((k >> 2) as i64);
-        rc = launch!(AMAX_F32, [amax_grid(n4), 1, 1], 256, 0, stream, x_f32, n4, slot);
-        if rc != 0 { return check(rc); }
+        rc = launch!(
+            AMAX_F32,
+            [amax_grid(n4), 1, 1],
+            256,
+            0,
+            stream,
+            x_f32,
+            n4,
+            slot
+        );
+        if rc != 0 {
+            return check(rc);
+        }
         let total = round_up_i32(rows, 128) as i64 * ((k >> 4) as i64);
-        check(launch!(QUANT_F32, [grid_for(total), 1, 1], 256, 0, stream,
-            x_f32, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k))
+        check(launch!(
+            QUANT_F32,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            x_f32,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_a_gscale_dev,
+            rows,
+            k
+        ))
     }
 }
 
@@ -202,7 +263,11 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_f32(
     n_ff: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if gate_up_f32.is_null() || dst_codes.is_null() || dst_swizzled_scales.is_null() || dst_gscale_dev.is_null() {
+    if gate_up_f32.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
+        || dst_gscale_dev.is_null()
+    {
         return ERR_ARG;
     }
     if rows < 0 || n_ff <= 0 || (n_ff & 63) != 0 {
@@ -213,15 +278,39 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_f32(
     }
     unsafe {
         let mut rc = launch!(RESET_PAIR, [1, 1, 1], 1, 0, stream, dst_gscale_dev);
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
         let slot = dst_gscale_dev.add(1);
         let total4 = (rows as i64) * ((n_ff >> 2) as i64);
-        rc = launch!(SWIGLU_AMAX_F32, [amax_grid(total4), 1, 1], 256, 0, stream,
-            gate_up_f32, rows as i64, n_ff, slot);
-        if rc != 0 { return check(rc); }
+        rc = launch!(
+            SWIGLU_AMAX_F32,
+            [amax_grid(total4), 1, 1],
+            256,
+            0,
+            stream,
+            gate_up_f32,
+            rows as i64,
+            n_ff,
+            slot
+        );
+        if rc != 0 {
+            return check(rc);
+        }
         let total = round_up_i32(rows, 128) as i64 * ((n_ff >> 4) as i64);
-        check(launch!(SWIGLU_QUANT_F32, [grid_for(total), 1, 1], 256, 0, stream,
-            gate_up_f32, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff))
+        check(launch!(
+            SWIGLU_QUANT_F32,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            gate_up_f32,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_gscale_dev,
+            rows,
+            n_ff
+        ))
     }
 }
 
@@ -234,7 +323,11 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_bf16(
     n_ff: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if gate_up_bf16.is_null() || dst_codes.is_null() || dst_swizzled_scales.is_null() || dst_gscale_dev.is_null() {
+    if gate_up_bf16.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
+        || dst_gscale_dev.is_null()
+    {
         return ERR_ARG;
     }
     if rows < 0 || n_ff <= 0 || (n_ff & 63) != 0 {
@@ -245,16 +338,40 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_bf16(
     }
     unsafe {
         let mut rc = launch!(RESET_PAIR, [1, 1, 1], 1, 0, stream, dst_gscale_dev);
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
         let slot = dst_gscale_dev.add(1);
         let gu = gate_up_bf16.cast::<u16>();
         let total4 = (rows as i64) * ((n_ff >> 2) as i64);
-        rc = launch!(SWIGLU_AMAX_BF16, [amax_grid(total4), 1, 1], 256, 0, stream,
-            gu, rows as i64, n_ff, slot);
-        if rc != 0 { return check(rc); }
+        rc = launch!(
+            SWIGLU_AMAX_BF16,
+            [amax_grid(total4), 1, 1],
+            256,
+            0,
+            stream,
+            gu,
+            rows as i64,
+            n_ff,
+            slot
+        );
+        if rc != 0 {
+            return check(rc);
+        }
         let total = round_up_i32(rows, 128) as i64 * ((n_ff >> 4) as i64);
-        check(launch!(SWIGLU_QUANT_BF16, [grid_for(total), 1, 1], 256, 0, stream,
-            gu, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff))
+        check(launch!(
+            SWIGLU_QUANT_BF16,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            gu,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_gscale_dev,
+            rows,
+            n_ff
+        ))
     }
 }
 
@@ -271,8 +388,11 @@ pub unsafe fn barbatos_glimmer_lt_rmsnorm_quant_f32(
     k: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if x_f32.is_null() || norm_w_f32.is_null() || dst_codes.is_null()
-        || dst_swizzled_scales.is_null() || dst_a_gscale_dev.is_null()
+    if x_f32.is_null()
+        || norm_w_f32.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
+        || dst_a_gscale_dev.is_null()
     {
         return ERR_ARG;
     }
@@ -291,31 +411,96 @@ pub unsafe fn barbatos_glimmer_lt_rmsnorm_quant_f32(
     unsafe {
         if static_a_gscale > 0.0 {
             if use_smem {
-            return check(launch!(RMSNORM_QUANT_STATIC_TRUE, [rows_pad as u32, 1, 1], 256, smem, stream,
-                x_f32, norm_w_f32, eps, static_a_gscale,
-                dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k));
-        }
-        return check(launch!(RMSNORM_QUANT_STATIC_FALSE, [rows_pad as u32, 1, 1], 256, smem, stream,
-            x_f32, norm_w_f32, eps, static_a_gscale,
-            dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k));
+                return check(launch!(
+                    RMSNORM_QUANT_STATIC_TRUE,
+                    [rows_pad as u32, 1, 1],
+                    256,
+                    smem,
+                    stream,
+                    x_f32,
+                    norm_w_f32,
+                    eps,
+                    static_a_gscale,
+                    dst_codes,
+                    dst_swizzled_scales,
+                    dst_a_gscale_dev,
+                    rows,
+                    k
+                ));
+            }
+            return check(launch!(
+                RMSNORM_QUANT_STATIC_FALSE,
+                [rows_pad as u32, 1, 1],
+                256,
+                smem,
+                stream,
+                x_f32,
+                norm_w_f32,
+                eps,
+                static_a_gscale,
+                dst_codes,
+                dst_swizzled_scales,
+                dst_a_gscale_dev,
+                rows,
+                k
+            ));
         }
         if x_norm_scratch_opt.is_null() {
             return ERR_ARG;
         }
         let mut rc = launch!(RESET_PAIR, [1, 1, 1], 1, 0, stream, dst_a_gscale_dev);
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
         let slot = dst_a_gscale_dev.add(1);
         rc = if use_smem {
-            launch!(RMSNORM_AMAX_TRUE, [rows as u32, 1, 1], 256, smem, stream,
-            x_f32, norm_w_f32, eps, x_norm_scratch_opt, slot, rows, k)
+            launch!(
+                RMSNORM_AMAX_TRUE,
+                [rows as u32, 1, 1],
+                256,
+                smem,
+                stream,
+                x_f32,
+                norm_w_f32,
+                eps,
+                x_norm_scratch_opt,
+                slot,
+                rows,
+                k
+            )
         } else {
-            launch!(RMSNORM_AMAX_FALSE, [rows as u32, 1, 1], 256, smem, stream,
-                x_f32, norm_w_f32, eps, x_norm_scratch_opt, slot, rows, k)
+            launch!(
+                RMSNORM_AMAX_FALSE,
+                [rows as u32, 1, 1],
+                256,
+                smem,
+                stream,
+                x_f32,
+                norm_w_f32,
+                eps,
+                x_norm_scratch_opt,
+                slot,
+                rows,
+                k
+            )
         };
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
         let total = rows_pad as i64 * ((k >> 4) as i64);
-        check(launch!(QUANT_F32, [grid_for(total), 1, 1], 256, 0, stream,
-            x_norm_scratch_opt, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k))
+        check(launch!(
+            QUANT_F32,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            x_norm_scratch_opt,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_a_gscale_dev,
+            rows,
+            k
+        ))
     }
 }
 
@@ -329,7 +514,11 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_bf16_ex(
     n_ff: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if gate_up_bf16.is_null() || dst_codes.is_null() || dst_swizzled_scales.is_null() || dst_gscale_dev.is_null() {
+    if gate_up_bf16.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
+        || dst_gscale_dev.is_null()
+    {
         return ERR_ARG;
     }
     if rows < 0 || n_ff <= 0 || (n_ff & 63) != 0 {
@@ -339,13 +528,34 @@ pub unsafe fn barbatos_glimmer_lt_swiglu_quant_bf16_ex(
         return OK;
     }
     if static_a_gscale <= 0.0 || static_a_gscale.is_nan() {
-        return unsafe { barbatos_glimmer_lt_swiglu_quant_bf16(gate_up_bf16, dst_codes, dst_swizzled_scales, dst_gscale_dev, rows, n_ff, stream) };
+        return unsafe {
+            barbatos_glimmer_lt_swiglu_quant_bf16(
+                gate_up_bf16,
+                dst_codes,
+                dst_swizzled_scales,
+                dst_gscale_dev,
+                rows,
+                n_ff,
+                stream,
+            )
+        };
     }
     unsafe {
         let total = round_up_i32(rows, 128) as i64 * ((n_ff >> 4) as i64);
-        check(launch!(SWIGLU_QUANT_BF16_STATIC, [grid_for(total), 1, 1], 256, 0, stream,
-            gate_up_bf16.cast::<u16>(), dst_codes, dst_swizzled_scales,
-            dst_gscale_dev, static_a_gscale, rows, n_ff))
+        check(launch!(
+            SWIGLU_QUANT_BF16_STATIC,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            gate_up_bf16.cast::<u16>(),
+            dst_codes,
+            dst_swizzled_scales,
+            dst_gscale_dev,
+            static_a_gscale,
+            rows,
+            n_ff
+        ))
     }
 }
 
@@ -368,8 +578,12 @@ pub unsafe fn barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
     k: i32,
     stream: *mut c_void,
 ) -> i32 {
-    if sublayer_bf16.is_null() || post_norm_w_f32.is_null() || residual_inout_f32.is_null()
-        || next_norm_w_f32.is_null() || dst_codes.is_null() || dst_swizzled_scales.is_null()
+    if sublayer_bf16.is_null()
+        || post_norm_w_f32.is_null()
+        || residual_inout_f32.is_null()
+        || next_norm_w_f32.is_null()
+        || dst_codes.is_null()
+        || dst_swizzled_scales.is_null()
         || dst_a_gscale_dev.is_null()
     {
         return ERR_ARG;
@@ -383,12 +597,18 @@ pub unsafe fn barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
     if !(0..=2).contains(&ablate_rank) {
         return ERR_ARG;
     }
-    if !sublayer_bf16.addr().is_multiple_of(8) || !post_norm_w_f32.addr().is_multiple_of(16)
-        || !next_norm_w_f32.addr().is_multiple_of(16) || !residual_inout_f32.addr().is_multiple_of(16)
+    if !sublayer_bf16.addr().is_multiple_of(8)
+        || !post_norm_w_f32.addr().is_multiple_of(16)
+        || !next_norm_w_f32.addr().is_multiple_of(16)
+        || !residual_inout_f32.addr().is_multiple_of(16)
     {
         return ERR_ARG;
     }
-    let rank = if ablate_rank > 0 && !ablate_v_f32.is_null() && !ablate_s_f32.is_null() { ablate_rank } else { 0 };
+    let rank = if ablate_rank > 0 && !ablate_v_f32.is_null() && !ablate_s_f32.is_null() {
+        ablate_rank
+    } else {
+        0
+    };
     if rank > 0 && !ablate_v_f32.addr().is_multiple_of(16) {
         return ERR_ARG;
     }
@@ -404,22 +624,73 @@ pub unsafe fn barbatos_glimmer_lt_post_add_rmsnorm_quant_bf16(
     let sub = sublayer_bf16.cast::<u16>();
     unsafe {
         if use_static {
-            return check(launch!(POST_ADD_TRUE, [rows_pad as u32, 1, 1], 256, smem, stream,
-                sub, post_norm_w_f32, ablate_v_f32, ablate_s_f32,
-                rank, post_eps, residual_inout_f32, next_norm_w_f32, next_eps,
-                static_next_gscale, core::ptr::null_mut::<f32>(), dst_codes,
-                dst_swizzled_scales, dst_a_gscale_dev, rows, k));
+            return check(launch!(
+                POST_ADD_TRUE,
+                [rows_pad as u32, 1, 1],
+                256,
+                smem,
+                stream,
+                sub,
+                post_norm_w_f32,
+                ablate_v_f32,
+                ablate_s_f32,
+                rank,
+                post_eps,
+                residual_inout_f32,
+                next_norm_w_f32,
+                next_eps,
+                static_next_gscale,
+                core::ptr::null_mut::<f32>(),
+                dst_codes,
+                dst_swizzled_scales,
+                dst_a_gscale_dev,
+                rows,
+                k
+            ));
         }
         let mut rc = launch!(RESET_PAIR, [1, 1, 1], 1, 0, stream, dst_a_gscale_dev);
-        if rc != 0 { return check(rc); }
-        rc = launch!(POST_ADD_FALSE, [rows_pad as u32, 1, 1], 256, smem, stream,
-            sub, post_norm_w_f32, ablate_v_f32, ablate_s_f32,
-            rank, post_eps, residual_inout_f32, next_norm_w_f32, next_eps,
-            0.0f32, x_norm_scratch_opt, dst_codes,
-            dst_swizzled_scales, dst_a_gscale_dev, rows, k);
-        if rc != 0 { return check(rc); }
+        if rc != 0 {
+            return check(rc);
+        }
+        rc = launch!(
+            POST_ADD_FALSE,
+            [rows_pad as u32, 1, 1],
+            256,
+            smem,
+            stream,
+            sub,
+            post_norm_w_f32,
+            ablate_v_f32,
+            ablate_s_f32,
+            rank,
+            post_eps,
+            residual_inout_f32,
+            next_norm_w_f32,
+            next_eps,
+            0.0f32,
+            x_norm_scratch_opt,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_a_gscale_dev,
+            rows,
+            k
+        );
+        if rc != 0 {
+            return check(rc);
+        }
         let total = rows_pad as i64 * ((k >> 4) as i64);
-        check(launch!(QUANT_F32, [grid_for(total), 1, 1], 256, 0, stream,
-            x_norm_scratch_opt, dst_codes, dst_swizzled_scales, dst_a_gscale_dev, rows, k))
+        check(launch!(
+            QUANT_F32,
+            [grid_for(total), 1, 1],
+            256,
+            0,
+            stream,
+            x_norm_scratch_opt,
+            dst_codes,
+            dst_swizzled_scales,
+            dst_a_gscale_dev,
+            rows,
+            k
+        ))
     }
 }

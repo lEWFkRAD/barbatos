@@ -132,8 +132,7 @@ impl TierBudget {
     }
 
     pub fn kv_bytes_total(&self) -> u64 {
-        fp8_kv_bytes_per_session(self.context_len)
-            .saturating_mul(self.sessions as u64)
+        fp8_kv_bytes_per_session(self.context_len).saturating_mul(self.sessions as u64)
     }
 
     pub fn fixed_vram_bytes(&self) -> u64 {
@@ -167,7 +166,9 @@ impl ZipfParams {
             return Err("n_experts must be > 0".into());
         }
         if !(exponent.is_finite() && exponent > 0.0) {
-            return Err(format!("Zipf exponent must be finite and > 0, got {exponent}"));
+            return Err(format!(
+                "Zipf exponent must be finite and > 0, got {exponent}"
+            ));
         }
         Ok(Self {
             n_experts,
@@ -188,9 +189,7 @@ pub fn zipf_weights(n: usize, exponent: f64) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
-    let mut raw: Vec<f64> = (1..=n)
-        .map(|r| (r as f64).powf(-exponent))
-        .collect();
+    let mut raw: Vec<f64> = (1..=n).map(|r| (r as f64).powf(-exponent)).collect();
     let sum: f64 = raw.iter().sum();
     if sum > 0.0 {
         for w in &mut raw {
@@ -622,9 +621,7 @@ impl ExpertProfile {
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != PROFILE_VERSION {
-            return Err(format!(
-                "unsupported expert-profile.bin version {version}"
-            ));
+            return Err(format!("unsupported expert-profile.bin version {version}"));
         }
         let n_layers = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let n_experts = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
@@ -651,9 +648,8 @@ impl ExpertProfile {
             ));
         }
         let counts_slice = &bytes[20..20 + count_bytes];
-        let stored_checksum = u64::from_le_bytes(
-            bytes[20 + count_bytes..expected_len].try_into().unwrap(),
-        );
+        let stored_checksum =
+            u64::from_le_bytes(bytes[20 + count_bytes..expected_len].try_into().unwrap());
         let computed = fnv64(counts_slice);
         if stored_checksum != computed {
             return Err(format!(
@@ -672,13 +668,11 @@ impl ExpertProfile {
     }
 
     pub fn save_bin(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.to_bytes())
-            .map_err(|e| format!("write {}: {e}", path.display()))
+        std::fs::write(path, self.to_bytes()).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     pub fn load_bin(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         Self::from_bytes(&bytes)
     }
 }
@@ -882,14 +876,11 @@ pub fn coalesce_step_misses(
                 acc.experts.push(expert);
                 acc.by_expert.insert(expert, Vec::new());
             }
-            acc.by_expert
-                .get_mut(&expert)
-                .unwrap()
-                .push(WaveRequest {
-                    session_id: req.session_id,
-                    expert,
-                    route_index,
-                });
+            acc.by_expert.get_mut(&expert).unwrap().push(WaveRequest {
+                session_id: req.session_id,
+                expert,
+                route_index,
+            });
         }
     }
 
@@ -967,10 +958,7 @@ impl TierManager {
         self.hits.record_step(requests)
     }
 
-    pub fn plan_step_misses(
-        &self,
-        requests: &[RouteRequest],
-    ) -> Result<StepStagingPlan, String> {
+    pub fn plan_step_misses(&self, requests: &[RouteRequest]) -> Result<StepStagingPlan, String> {
         coalesce_step_misses(requests, &self.hot, self.ring_slots)
     }
 }
@@ -1225,8 +1213,8 @@ mod tests {
         for e in 0..10 {
             profile.counts[e] = (10 - e) as u64;
         }
-        let set = HotExpertSet::from_plan(&plan, Some(&profile), ZipfParams::default_384())
-            .unwrap();
+        let set =
+            HotExpertSet::from_plan(&plan, Some(&profile), ZipfParams::default_384()).unwrap();
         assert_eq!(set.hot[0][0], 383, "top profile expert must be hot");
         assert!(set.hot[0].contains(&0));
         assert_eq!(set.hot[0].len(), hot_count);
@@ -1237,14 +1225,11 @@ mod tests {
         assert!(!set.is_hot(0, first_cold));
         assert_eq!(set.hot_counts[0], hot_count);
         // Without a profile, Zipf default ranks expert 0 first.
-        let zipf_set =
-            HotExpertSet::from_plan(&plan, None, ZipfParams::default_384()).unwrap();
+        let zipf_set = HotExpertSet::from_plan(&plan, None, ZipfParams::default_384()).unwrap();
         assert_eq!(zipf_set.hot[0][0], 0);
         // Dimension mismatch is rejected.
         let bad = ExpertProfile::new(39, 384).unwrap();
-        assert!(
-            HotExpertSet::from_plan(&plan, Some(&bad), ZipfParams::default_384()).is_err()
-        );
+        assert!(HotExpertSet::from_plan(&plan, Some(&bad), ZipfParams::default_384()).is_err());
     }
 
     fn sample_requests(hot: &HotExpertSet, sessions: usize) -> Vec<RouteRequest> {
@@ -1308,7 +1293,10 @@ mod tests {
             coalesced.dedup_saved,
             coalesced.cold_requests - coalesced.unique_misses
         );
-        assert!(coalesced.dedup_saved > 0, "overlapping cold misses must dedup");
+        assert!(
+            coalesced.dedup_saved > 0,
+            "overlapping cold misses must dedup"
+        );
 
         // Every layer's waves cover each unique expert exactly once, each wave
         // <= ring_slots, and every cold request occurrence appears once.
@@ -1377,8 +1365,7 @@ mod tests {
             ZipfParams::default_384(),
         )
         .unwrap();
-        let mut mgr =
-            TierManager::new(plan, None, ZipfParams::default_384(), 64 * MIB).unwrap();
+        let mut mgr = TierManager::new(plan, None, ZipfParams::default_384(), 64 * MIB).unwrap();
         assert_eq!(mgr.ring_slots, 8);
         assert!(mgr.is_hot(0, 0));
 
@@ -1387,7 +1374,10 @@ mod tests {
         assert_eq!(hits, 16 * 6 * 4);
         assert_eq!(mgr.hits.total_hits(), hits as u64);
         let staging = mgr.plan_step_misses(&reqs).unwrap();
-        assert_eq!(staging.unique_misses, staging.cold_requests - staging.dedup_saved);
+        assert_eq!(
+            staging.unique_misses,
+            staging.cold_requests - staging.dedup_saved
+        );
 
         // Save the online hit counter and rebuild a HotExpertSet from it.
         let path = dir.join("expert-profile.bin");

@@ -128,7 +128,8 @@ struct LtLayout {
 fn lt_offsets(rows: i32, in_dim: i32) -> [usize; 4] {
     let align = |x: usize| x.next_multiple_of(256);
     let codes = rows as usize * (in_dim / 2) as usize;
-    let scales = (rows as usize).next_multiple_of(128) * ((in_dim / 16) as usize).next_multiple_of(4);
+    let scales =
+        (rows as usize).next_multiple_of(128) * ((in_dim / 16) as usize).next_multiple_of(4);
     let so = align(codes);
     let go = align(so + scales);
     let ao = align(go + 8);
@@ -145,7 +146,13 @@ fn lt_can(d: &GdfDescriptor, rows: i32, in_dim: i32, w: &GdfLtMatrix) -> bool {
 }
 
 /// Quantizes `x [rows, in_dim]` into the workspace scratch.
-unsafe fn lt_quant(t: &Work, x: *const f32, rows: i32, in_dim: i32, st: *mut c_void) -> Result<LtLayout, i32> {
+unsafe fn lt_quant(
+    t: &Work,
+    x: *const f32,
+    rows: i32,
+    in_dim: i32,
+    st: *mut c_void,
+) -> Result<LtLayout, i32> {
     let base = t.scratch.cast::<u8>();
     let [so, go, ao, _] = lt_offsets(rows, in_dim);
     let l = LtLayout {
@@ -154,7 +161,8 @@ unsafe fn lt_quant(t: &Work, x: *const f32, rows: i32, in_dim: i32, st: *mut c_v
         gscale: base.wrapping_add(go).cast(),
         alpha: base.wrapping_add(ao).cast(),
     };
-    match unsafe { barbatos_glimmer_lt_quant_f32(x, l.codes, l.scales, l.gscale, rows, in_dim, st) } {
+    match unsafe { barbatos_glimmer_lt_quant_f32(x, l.codes, l.scales, l.gscale, rows, in_dim, st) }
+    {
         0 => Ok(l),
         rc => Err(rc),
     }
@@ -176,8 +184,19 @@ unsafe fn lt_gemm(
 ) -> i32 {
     unsafe {
         barbatos_glimmer_lt_gemm_prequant_f32(
-            d.lt_ctx.cast(), wl.codes, wl.scales, w.scale, l.codes, l.scales, l.gscale, y,
-            l.alpha.wrapping_add(alpha_slot), rows, out_dim, in_dim, st,
+            d.lt_ctx.cast(),
+            wl.codes,
+            wl.scales,
+            w.scale,
+            l.codes,
+            l.scales,
+            l.gscale,
+            y,
+            l.alpha.wrapping_add(alpha_slot),
+            rows,
+            out_dim,
+            in_dim,
+            st,
         )
     }
 }
@@ -195,8 +214,19 @@ unsafe fn lt_gemm_bf16(
 ) -> i32 {
     unsafe {
         barbatos_glimmer_lt_gemm_prequant_bf16(
-            d.lt_ctx.cast(), wl.codes, wl.scales, w.scale, l.codes, l.scales, l.gscale, y,
-            l.alpha.wrapping_add(alpha_slot), rows, out_dim, in_dim, st,
+            d.lt_ctx.cast(),
+            wl.codes,
+            wl.scales,
+            w.scale,
+            l.codes,
+            l.scales,
+            l.gscale,
+            y,
+            l.alpha.wrapping_add(alpha_slot),
+            rows,
+            out_dim,
+            in_dim,
+            st,
         )
     }
 }
@@ -218,11 +248,32 @@ unsafe fn gemm_dense(
     unsafe {
         if d.fast != 0 {
             return barbatos_qwen4_nvfp4_dense_gemm_f32(
-                w.data.cast(), w.scale, x, y, rows, out_dim, in_dim, t.scratch.cast(), st,
+                w.data.cast(),
+                w.scale,
+                x,
+                y,
+                rows,
+                out_dim,
+                in_dim,
+                t.scratch.cast(),
+                st,
             );
         }
         let grid = [(out_dim as u32).div_ceil(8), rows as u32, 1];
-        launch!(NVFP4_LINEAR, grid, 256, 0, st, w.data, w.scale, x, y, rows, out_dim, in_dim)
+        launch!(
+            NVFP4_LINEAR,
+            grid,
+            256,
+            0,
+            st,
+            w.data,
+            w.scale,
+            x,
+            y,
+            rows,
+            out_dim,
+            in_dim
+        )
     }
 }
 
@@ -238,7 +289,10 @@ unsafe fn gemm_shared(
     st: *mut c_void,
 ) -> i32 {
     unsafe {
-        if outs.iter().all(|((_, wl), _, _)| lt_can(d, rows, in_dim, wl)) {
+        if outs
+            .iter()
+            .all(|((_, wl), _, _)| lt_can(d, rows, in_dim, wl))
+        {
             let l = match lt_quant(t, x, rows, in_dim, st) {
                 Ok(l) => l,
                 Err(rc) => return rc,
@@ -290,7 +344,11 @@ unsafe fn gemm_any_bf16(
             gemm_dense(d, w, x, y, rows, out_dim, in_dim, t, st)
         }
     };
-    if rc == 0 { Ok(bf16) } else { Err(rc) }
+    if rc == 0 {
+        Ok(bf16)
+    } else {
+        Err(rc)
+    }
 }
 
 unsafe fn bf16_linear_any(
@@ -307,11 +365,31 @@ unsafe fn bf16_linear_any(
     unsafe {
         if d.lt != 0 && !d.lt_ctx.is_null() {
             return barbatos_glimmer_lt_bf16_gemm_f32(
-                d.lt_ctx.cast(), w, x, t.scratch.cast(), y, rows, out_dim, in_dim, st,
+                d.lt_ctx.cast(),
+                w,
+                x,
+                t.scratch.cast(),
+                y,
+                rows,
+                out_dim,
+                in_dim,
+                st,
             );
         }
         let grid = [(out_dim as u32).div_ceil(8), rows as u32, 1];
-        launch!(BF16_LINEAR, grid, 256, 0, st, w, x, y, rows, out_dim, in_dim)
+        launch!(
+            BF16_LINEAR,
+            grid,
+            256,
+            0,
+            st,
+            w,
+            x,
+            y,
+            rows,
+            out_dim,
+            in_dim
+        )
     }
 }
 
@@ -332,28 +410,79 @@ unsafe fn commit_impl(
     let mut src = taps;
     unsafe {
         if !src_rows.is_null() {
-            ok!(launch!(GATHER_INDEXED, gather_grid, 256, 0, st, taps, src_rows, n, token_stride, tap_stride, t.logits));
+            ok!(launch!(
+                GATHER_INDEXED,
+                gather_grid,
+                256,
+                0,
+                st,
+                taps,
+                src_rows,
+                n,
+                token_stride,
+                tap_stride,
+                t.logits
+            ));
             src = t.logits;
         } else if token_stride != 5 * H || tap_stride != H {
-            ok!(launch!(GATHER, gather_grid, 256, 0, st, taps, n, token_stride, tap_stride, t.logits));
+            ok!(launch!(
+                GATHER,
+                gather_grid,
+                256,
+                0,
+                st,
+                taps,
+                n,
+                token_stride,
+                tap_stride,
+                t.logits
+            ));
             src = t.logits;
         }
         // The five taps have very different scales, so `fc` stays on the W4A16 kernel.
         ok!(gemm_dense(d, d.fc, src, t.x, n, H, 5 * H, &t, st));
-        ok!(launch!(NORM, [n as u32, 1, 1], 256, 0, st, t.x.cast_const(), d.hidden_norm, t.z, 0i32));
+        ok!(launch!(
+            NORM,
+            [n as u32, 1, 1],
+            256,
+            0,
+            st,
+            t.x.cast_const(),
+            d.hidden_norm,
+            t.z,
+            0i32
+        ));
         for l in &d.layers {
             let outs = [((l.k, &l.k_lt), t.k, D), ((l.v, &l.v_lt), t.v, D)];
             ok!(gemm_shared(d, &outs, t.z, n, H, &t, st));
             ok!(launch!(
-                COMMIT_KV, [KV_HEADS as u32, n as u32, 1], 64, 0, st,
-                t.k.cast_const(), t.v.cast_const(), l.kn, pairs, slot, pos0, l.keys, l.values, d.ring_cap,
+                COMMIT_KV,
+                [KV_HEADS as u32, n as u32, 1],
+                64,
+                0,
+                st,
+                t.k.cast_const(),
+                t.v.cast_const(),
+                l.kn,
+                pairs,
+                slot,
+                pos0,
+                l.keys,
+                l.values,
+                d.ring_cap,
             ));
         }
         0
     }
 }
 
-fn commit_ready(d: &GdfDescriptor, n: i32, taps: *const f32, token_stride: i32, tap_stride: i32) -> bool {
+fn commit_ready(
+    d: &GdfDescriptor,
+    n: i32,
+    taps: *const f32,
+    token_stride: i32,
+    tap_stride: i32,
+) -> bool {
     !taps.is_null()
         && !d.workspace.is_null()
         && !d.fc.data.is_null()
@@ -375,12 +504,25 @@ pub unsafe fn barbatos_glimmer_df2_commit_slot(
     stream: *mut c_void,
 ) -> i32 {
     unsafe {
-        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else { return 1 };
+        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else {
+            return 1;
+        };
         if !commit_ready(d, n, taps, token_stride, tap_stride) || slot < 0 || pos0 < 0 {
             return 1;
         }
         let none = std::ptr::null();
-        commit_impl(d, n, taps, token_stride, tap_stride, none, none, slot, pos0, stream)
+        commit_impl(
+            d,
+            n,
+            taps,
+            token_stride,
+            tap_stride,
+            none,
+            none,
+            slot,
+            pos0,
+            stream,
+        )
     }
 }
 
@@ -395,16 +537,38 @@ pub unsafe fn barbatos_glimmer_df2_commit_indexed(
     stream: *mut c_void,
 ) -> i32 {
     unsafe {
-        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else { return 1 };
-        if !commit_ready(d, n, taps, token_stride, tap_stride) || src_rows.is_null() || pairs.is_null() {
+        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else {
+            return 1;
+        };
+        if !commit_ready(d, n, taps, token_stride, tap_stride)
+            || src_rows.is_null()
+            || pairs.is_null()
+        {
             return 1;
         }
-        commit_impl(d, n, taps, token_stride, tap_stride, src_rows, pairs, 0, 0, stream)
+        commit_impl(
+            d,
+            n,
+            taps,
+            token_stride,
+            tap_stride,
+            src_rows,
+            pairs,
+            0,
+            0,
+            stream,
+        )
     }
 }
 
 /// Attention half of a layer: writes the projected output to `t.z`. Returns whether it is BF16.
-unsafe fn attention(d: &GdfDescriptor, l: usize, b: i32, t: &Work, st: *mut c_void) -> Result<bool, i32> {
+unsafe fn attention(
+    d: &GdfDescriptor,
+    l: usize,
+    b: i32,
+    t: &Work,
+    st: *mut c_void,
+) -> Result<bool, i32> {
     let layer = &d.layers[l];
     let rows = BLOCK * b;
     let run = |rc: i32| if rc == 0 { Ok(()) } else { Err(rc) };
@@ -415,20 +579,60 @@ unsafe fn attention(d: &GdfDescriptor, l: usize, b: i32, t: &Work, st: *mut c_vo
             ((layer.v, &layer.v_lt), t.v, D),
         ];
         run(gemm_shared(d, &outs, t.a, rows, H, t, st))?;
-        run(launch!(QK_NORM_ROPE, [32, rows as u32, 1], 64, 0, st, t.q, layer.qn, d.positions, 32i32))?;
-        run(launch!(QK_NORM_ROPE, [KV_HEADS as u32, rows as u32, 1], 64, 0, st, t.k, layer.kn, d.positions, KV_HEADS))?;
+        run(launch!(
+            QK_NORM_ROPE,
+            [32, rows as u32, 1],
+            64,
+            0,
+            st,
+            t.q,
+            layer.qn,
+            d.positions,
+            32i32
+        ))?;
+        run(launch!(
+            QK_NORM_ROPE,
+            [KV_HEADS as u32, rows as u32, 1],
+            64,
+            0,
+            st,
+            t.k,
+            layer.kn,
+            d.positions,
+            KV_HEADS
+        ))?;
         let n_splits = (b * KV_HEADS * BLOCK * 4 * ATTN_SPLITS) as usize;
         let p_acc = t.logits;
         let p_m = p_acc.wrapping_add(n_splits * 128);
         let p_l = p_m.wrapping_add(n_splits);
         run(launch!(
-            ATTN_SPLIT, [KV_HEADS as u32, ATTN_SPLITS as u32, b as u32], 512, 0, st,
-            t.q.cast_const(), t.k.cast_const(), t.v.cast_const(), layer.keys.cast_const(),
-            layer.values.cast_const(), d.positions, d.slot_ids, p_acc, p_m, p_l, d.ring_cap,
+            ATTN_SPLIT,
+            [KV_HEADS as u32, ATTN_SPLITS as u32, b as u32],
+            512,
+            0,
+            st,
+            t.q.cast_const(),
+            t.k.cast_const(),
+            t.v.cast_const(),
+            layer.keys.cast_const(),
+            layer.values.cast_const(),
+            d.positions,
+            d.slot_ids,
+            p_acc,
+            p_m,
+            p_l,
+            d.ring_cap,
         ))?;
         run(launch!(
-            ATTN_MERGE, [KV_HEADS as u32, BLOCK as u32, b as u32], 128, 0, st,
-            p_acc.cast_const(), p_m.cast_const(), p_l.cast_const(), t.att,
+            ATTN_MERGE,
+            [KV_HEADS as u32, BLOCK as u32, b as u32],
+            128,
+            0,
+            st,
+            p_acc.cast_const(),
+            p_m.cast_const(),
+            p_l.cast_const(),
+            t.att,
         ))?;
         gemm_any_bf16(d, (layer.o, &layer.o_lt), t.att, t.z, rows, H, Q, t, st)
     }
@@ -447,24 +651,74 @@ unsafe fn mlp(d: &GdfDescriptor, l: usize, b: i32, t: &Work, st: *mut c_void) ->
             let gate_bf16 = t.up.cast::<u16>();
             let up_bf16 = gate_bf16.wrapping_add(n as usize);
             let q = lt_quant(t, t.a, rows, H, st)?;
-            run(lt_gemm_bf16(d, gate, &q, gate_bf16.cast(), rows, I, H, 0, st))?;
+            run(lt_gemm_bf16(
+                d,
+                gate,
+                &q,
+                gate_bf16.cast(),
+                rows,
+                I,
+                H,
+                0,
+                st,
+            ))?;
             run(lt_gemm_bf16(d, up, &q, up_bf16.cast(), rows, I, H, 1, st))?;
             run(launch!(
-                SILU_MUL_BF16, [(n as u32).div_ceil(256), 1, 1], 256, 0, st,
-                gate_bf16.cast_const(), up_bf16.cast_const(), t.gate, n,
+                SILU_MUL_BF16,
+                [(n as u32).div_ceil(256), 1, 1],
+                256,
+                0,
+                st,
+                gate_bf16.cast_const(),
+                up_bf16.cast_const(),
+                t.gate,
+                n,
             ))?;
         } else {
-            run(gemm_shared(d, &[(gate, t.gate, I), (up, t.up, I)], t.a, rows, H, t, st))?;
-            run(launch!(SILU_MUL, [n as u32 / 256, 1, 1], 256, 0, st, t.gate, t.up.cast_const()))?;
+            run(gemm_shared(
+                d,
+                &[(gate, t.gate, I), (up, t.up, I)],
+                t.a,
+                rows,
+                H,
+                t,
+                st,
+            ))?;
+            run(launch!(
+                SILU_MUL,
+                [n as u32 / 256, 1, 1],
+                256,
+                0,
+                st,
+                t.gate,
+                t.up.cast_const()
+            ))?;
         }
-        gemm_any_bf16(d, (layer.down, &layer.down_lt), t.gate, t.z, rows, H, I, t, st)
+        gemm_any_bf16(
+            d,
+            (layer.down, &layer.down_lt),
+            t.gate,
+            t.z,
+            rows,
+            H,
+            I,
+            t,
+            st,
+        )
     }
 }
 
-pub unsafe fn barbatos_glimmer_df2_forward(d: *const c_void, b: i32, k: i32, stream: *mut c_void) -> i32 {
+pub unsafe fn barbatos_glimmer_df2_forward(
+    d: *const c_void,
+    b: i32,
+    k: i32,
+    stream: *mut c_void,
+) -> i32 {
     let st = stream;
     unsafe {
-        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else { return 1 };
+        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else {
+            return 1;
+        };
         if d.workspace.is_null()
             || d.anchors.is_null()
             || d.positions.is_null()
@@ -487,63 +741,182 @@ pub unsafe fn barbatos_glimmer_df2_forward(d: *const c_void, b: i32, k: i32, str
         let t = Work::new(d.workspace, rows);
         let row_grid = [rows as u32, 1, 1];
 
-        ok!(launch!(EMBED, row_grid, 256, 0, st, d.embedding.data, d.embedding.scale, d.anchors, t.x));
+        ok!(launch!(
+            EMBED,
+            row_grid,
+            256,
+            0,
+            st,
+            d.embedding.data,
+            d.embedding.scale,
+            d.anchors,
+            t.x
+        ));
         for (l, layer) in d.layers.iter().enumerate() {
             for side in 0..2 {
-                let norm_w = if side == 0 { layer.input_norm } else { layer.post_norm };
-                ok!(launch!(NORM, row_grid, 256, 0, st, t.x.cast_const(), norm_w, t.z, 0i32));
-                ok!(bf16_linear_any(d, layer.projection[side], t.z, t.dynw, rows, 4 * G, H, &t, st));
+                let norm_w = if side == 0 {
+                    layer.input_norm
+                } else {
+                    layer.post_norm
+                };
+                ok!(launch!(
+                    NORM,
+                    row_grid,
+                    256,
+                    0,
+                    st,
+                    t.x.cast_const(),
+                    norm_w,
+                    t.z,
+                    0i32
+                ));
+                ok!(bf16_linear_any(
+                    d,
+                    layer.projection[side],
+                    t.z,
+                    t.dynw,
+                    rows,
+                    4 * G,
+                    H,
+                    &t,
+                    st
+                ));
                 let (z, dynw, base) = (t.z.cast_const(), t.dynw.cast_const(), layer.base[side]);
-                ok!(launch!(CONV_F32, row_grid, 256, 0, st, z, dynw, base, t.a, 0i32, rows));
-                let sublayer = if side == 0 { attention(d, l, b, &t, st) } else { mlp(d, l, b, &t, st) };
+                ok!(launch!(
+                    CONV_F32, row_grid, 256, 0, st, z, dynw, base, t.a, 0i32, rows
+                ));
+                let sublayer = if side == 0 {
+                    attention(d, l, b, &t, st)
+                } else {
+                    mlp(d, l, b, &t, st)
+                };
                 ok!(match sublayer {
-                    Ok(true) => launch!(CONV_BF16, row_grid, 256, 0, st, z, dynw, base, t.x, 1i32, rows),
-                    Ok(false) => launch!(CONV_F32, row_grid, 256, 0, st, z, dynw, base, t.x, 1i32, rows),
+                    Ok(true) =>
+                        launch!(CONV_BF16, row_grid, 256, 0, st, z, dynw, base, t.x, 1i32, rows),
+                    Ok(false) =>
+                        launch!(CONV_F32, row_grid, 256, 0, st, z, dynw, base, t.x, 1i32, rows),
                     Err(rc) => rc,
                 });
             }
         }
 
         let out_grid = [out_rows as u32, 1, 1];
-        ok!(launch!(NORM, out_grid, 256, 0, st, t.x.cast_const(), d.norm, t.z, k));
+        ok!(launch!(
+            NORM,
+            out_grid,
+            256,
+            0,
+            st,
+            t.x.cast_const(),
+            d.norm,
+            t.z,
+            k
+        ));
         // Four lanes share the prewarmed 64-row head plan.
-        let head_rows = if b == 4 && (5..64).contains(&out_rows) { 64 } else { out_rows };
+        let head_rows = if b == 4 && (5..64).contains(&out_rows) {
+            64
+        } else {
+            out_rows
+        };
         let head = (d.head, &d.head_lt);
         let logits_bf16 = lt_can(d, head_rows, H, head.1);
         if logits_bf16 {
             if head_rows > out_rows {
                 let pad = t.z.wrapping_add(out_rows as usize * H as usize);
-                ok!(cudaMemsetAsync(pad.cast(), 0, (head_rows - out_rows) as usize * H as usize * 4, st));
+                ok!(cudaMemsetAsync(
+                    pad.cast(),
+                    0,
+                    (head_rows - out_rows) as usize * H as usize * 4,
+                    st
+                ));
             }
             let q = match lt_quant(&t, t.z, head_rows, H, st) {
                 Ok(q) => q,
                 Err(rc) => return rc,
             };
-            ok!(lt_gemm_bf16(d, head, &q, t.logits.cast(), head_rows, V, H, 0, st));
+            ok!(lt_gemm_bf16(
+                d,
+                head,
+                &q,
+                t.logits.cast(),
+                head_rows,
+                V,
+                H,
+                0,
+                st
+            ));
         } else {
-            ok!(gemm_shared(d, &[(head, t.logits, V)], t.z, out_rows, H, &t, st));
+            ok!(gemm_shared(
+                d,
+                &[(head, t.logits, V)],
+                t.z,
+                out_rows,
+                H,
+                &t,
+                st
+            ));
         }
-        ok!(bf16_linear_any(d, d.selector, t.z, t.a, out_rows, RANK, H, &t, st));
+        ok!(bf16_linear_any(
+            d, d.selector, t.z, t.a, out_rows, RANK, H, &t, st
+        ));
 
         let n_cand = out_rows as usize * TOP16_CHUNKS * TOP_K;
         let top_vals = t.gate;
         let top_idx = t.gate.wrapping_add(n_cand).cast::<i32>();
         let final_vals = t.gate.wrapping_add(2 * n_cand);
-        let final_idx = final_vals.wrapping_add(out_rows as usize * TOP_K).cast::<i32>();
+        let final_idx = final_vals
+            .wrapping_add(out_rows as usize * TOP_K)
+            .cast::<i32>();
         let chunk_grid = [TOP16_CHUNKS as u32, out_rows as u32, 1];
         let logits = t.logits.cast_const();
         ok!(if logits_bf16 {
-            launch!(TOP16_CHUNKS_BF16, chunk_grid, 256, 0, st, logits, top_vals, top_idx)
+            launch!(
+                TOP16_CHUNKS_BF16,
+                chunk_grid,
+                256,
+                0,
+                st,
+                logits,
+                top_vals,
+                top_idx
+            )
         } else {
-            launch!(TOP16_CHUNKS_F32, chunk_grid, 256, 0, st, logits, top_vals, top_idx)
+            launch!(
+                TOP16_CHUNKS_F32,
+                chunk_grid,
+                256,
+                0,
+                st,
+                logits,
+                top_vals,
+                top_idx
+            )
         });
         ok!(launch!(
-            TOP16_MERGE, out_grid, 256, 0, st,
-            top_vals.cast_const(), top_idx.cast_const(), final_vals, final_idx,
+            TOP16_MERGE,
+            out_grid,
+            256,
+            0,
+            st,
+            top_vals.cast_const(),
+            top_idx.cast_const(),
+            final_vals,
+            final_idx,
         ));
         launch!(
-            RERANK, [b as u32, 1, 1], 256, 0, st,
-            final_vals.cast_const(), final_idx.cast_const(), t.a.cast_const(), d.pred, d.succ, d.anchors, d.ids, k,
+            RERANK,
+            [b as u32, 1, 1],
+            256,
+            0,
+            st,
+            final_vals.cast_const(),
+            final_idx.cast_const(),
+            t.a.cast_const(),
+            d.pred,
+            d.succ,
+            d.anchors,
+            d.ids,
+            k,
         )
     }
 }
@@ -556,14 +929,23 @@ pub unsafe fn barbatos_glimmer_df2_clear_cells(
     stream: *mut c_void,
 ) -> i32 {
     unsafe {
-        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else { return 0 };
+        let Some(d) = d.cast::<GdfDescriptor>().as_ref() else {
+            return 0;
+        };
         if slot < 0 || d.workspace.is_null() || d.ring_cap != RING_CAP || hi_pos <= lo_pos {
             return 0;
         }
         let cells = (hi_pos as i64 - lo_pos as i64).min(d.ring_cap as i64) as u32;
         let grid = [(cells * D as u32).div_ceil(256), 1, 1];
-        for l in d.layers.iter().filter(|l| !l.keys.is_null() && !l.values.is_null()) {
-            ok!(launch!(CLEAR_RING, grid, 256, 0, stream, l.keys, l.values, slot, d.ring_cap, lo_pos, hi_pos));
+        for l in d
+            .layers
+            .iter()
+            .filter(|l| !l.keys.is_null() && !l.values.is_null())
+        {
+            ok!(launch!(
+                CLEAR_RING, grid, 256, 0, stream, l.keys, l.values, slot, d.ring_cap, lo_pos,
+                hi_pos
+            ));
         }
         0
     }

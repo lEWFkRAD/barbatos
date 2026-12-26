@@ -436,9 +436,9 @@ impl DenseLoraBundle {
                 e.target,
                 e.rank
             );
-            let (exp_in, exp_out) = e
-                .target
-                .expected_dims(hidden_size, intermediate_size, q_dim, kv_dim);
+            let (exp_in, exp_out) =
+                e.target
+                    .expected_dims(hidden_size, intermediate_size, q_dim, kv_dim);
             ensure!(
                 e.in_dim == exp_in && e.out_dim == exp_out,
                 "BARBRSI3 entry {idx} (L{} {:?}) dims ({}, {}) != expected ({exp_in}, {exp_out})",
@@ -618,7 +618,7 @@ impl DenseLoraBundle {
             let rank = me.rank.unwrap_or(manifest.rank);
             let dtype = me.dtype.unwrap_or(manifest.dtype);
             ensure!(
-                rank >= 1 && rank <= MAX_DENSE_LORA_RANK,
+                (1..=MAX_DENSE_LORA_RANK).contains(&rank),
                 "BARBRSI3 entry {idx} rank {rank} out of bounds"
             );
             ensure!(
@@ -739,7 +739,7 @@ pub fn decode_lora_matrix_to_f32(dtype: DenseLoraDtype, raw: &[u8]) -> Result<Ve
         raw.len()
     );
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for ch in raw.chunks_exact(2) {
+    for ch in raw.as_chunks::<2>().0 {
         let bits = u16::from_le_bytes([ch[0], ch[1]]);
         let v = match dtype {
             DenseLoraDtype::F16 => f16_bits_to_f32(bits),
@@ -1296,6 +1296,7 @@ impl DenseOverlayRegistry {
 
     /// Load a `BARBRSI3` binary file from disk and upload its `(A, B * scale)` matrices
     /// to CUDA device memory on `stream` after validating against explicit Glimmer geometry.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_from_path_gpu_for_dims(
         &self,
         path: impl AsRef<Path>,
@@ -1342,9 +1343,8 @@ impl DenseOverlayRegistry {
                 *v *= scale;
             }
             let b_bytes_len = b_f32.len() * std::mem::size_of::<f32>();
-            let b_raw = unsafe {
-                std::slice::from_raw_parts(b_f32.as_ptr() as *const u8, b_bytes_len)
-            };
+            let b_raw =
+                unsafe { std::slice::from_raw_parts(b_f32.as_ptr() as *const u8, b_bytes_len) };
             let mut b_dev = DeviceBuf::alloc(b_bytes_len)?;
             b_dev.copy_range_h2d_async(0, b_raw, stream)?;
             stream.sync()?;
@@ -1464,10 +1464,7 @@ impl DenseOverlayRegistry {
         }
         let _guard = self.write_lock.lock();
         let mut pins = self.pins.lock();
-        let removed = pins
-            .get_mut(&id)
-            .map(|s| s.remove(holder))
-            .unwrap_or(false);
+        let removed = pins.get_mut(&id).map(|s| s.remove(holder)).unwrap_or(false);
         if pins.get(&id).is_some_and(|s| s.is_empty()) {
             pins.remove(&id);
         }
@@ -1743,9 +1740,15 @@ mod tests {
         let out_dim = 5usize;
         let rank = 2usize;
         let x: Vec<f32> = (0..rows * in_dim).map(|i| (i as f32) * 0.5 - 1.0).collect();
-        let a_vals: Vec<f32> = (0..rank * in_dim).map(|i| (i as f32 + 1.0) * 0.25).collect();
-        let b_vals: Vec<f32> = (0..out_dim * rank).map(|i| (i as f32 - 2.0) * 0.5).collect();
-        let base_out: Vec<f32> = (0..rows * out_dim).map(|i| (i as f32) * 0.1 - 0.3).collect();
+        let a_vals: Vec<f32> = (0..rank * in_dim)
+            .map(|i| (i as f32 + 1.0) * 0.25)
+            .collect();
+        let b_vals: Vec<f32> = (0..out_dim * rank)
+            .map(|i| (i as f32 - 2.0) * 0.5)
+            .collect();
+        let base_out: Vec<f32> = (0..rows * out_dim)
+            .map(|i| (i as f32) * 0.1 - 0.3)
+            .collect();
 
         for dtype in [DenseLoraDtype::F16, DenseLoraDtype::Bf16] {
             let a_raw = encode_f32_to_lora_bytes(dtype, &a_vals);
@@ -1807,18 +1810,19 @@ mod tests {
 
     #[test]
     fn validate_against_dims_rejects_mismatched_in_dim_out_dim_layer_and_rank() {
-        let make_entry = |layer: u16, target: DenseLoraTarget, in_dim: usize, out_dim: usize, rank: u16| {
-            DenseLoraEntry {
-                layer,
-                target,
-                rank,
-                dtype: DenseLoraDtype::Bf16,
-                in_dim,
-                out_dim,
-                a_bytes: vec![0u8; (rank as usize) * in_dim * 2],
-                b_bytes: vec![0u8; out_dim * (rank as usize) * 2],
-            }
-        };
+        let make_entry =
+            |layer: u16, target: DenseLoraTarget, in_dim: usize, out_dim: usize, rank: u16| {
+                DenseLoraEntry {
+                    layer,
+                    target,
+                    rank,
+                    dtype: DenseLoraDtype::Bf16,
+                    in_dim,
+                    out_dim,
+                    a_bytes: vec![0u8; (rank as usize) * in_dim * 2],
+                    b_bytes: vec![0u8; out_dim * (rank as usize) * 2],
+                }
+            };
 
         // Toy Glimmer dimensions: n_layers=4, hidden=16, q_dim=12, kv_dim=4, n_ff=32, max_rank=8.
         let valid = DenseLoraBundle::new(
@@ -1875,7 +1879,9 @@ mod tests {
             vec![DenseLoraTarget::KProj],
             vec![make_entry(4, DenseLoraTarget::KProj, 16, 4, 4)],
         );
-        assert!(bad_layer.validate_against_dims(4, 16, 12, 4, 32, 8).is_err());
+        assert!(bad_layer
+            .validate_against_dims(4, 16, 12, 4, 32, 8)
+            .is_err());
 
         // Rank exceeds active max_rank
         let bad_rank = DenseLoraBundle::new(

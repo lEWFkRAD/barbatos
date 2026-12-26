@@ -142,9 +142,7 @@ pub fn rope_steps_yarn(
         return rope_steps_plain(base, rope_dim);
     }
     let n = rope_dim as f32;
-    let corr = |beta: f32| {
-        n * (orig_ctx / (beta * std::f32::consts::TAU)).ln() / (2.0 * base.ln())
-    };
+    let corr = |beta: f32| n * (orig_ctx / (beta * std::f32::consts::TAU)).ln() / (2.0 * base.ln());
     let lo = corr(beta_fast).floor().max(0.0);
     let hi = corr(beta_slow).ceil().min(n - 1.0);
     let theta_scale = base.powf(-2.0 / n);
@@ -173,9 +171,8 @@ unsafe impl Sync for Dsv41GroupedWs {}
 impl Dsv41GroupedWs {
     pub fn create(max_pairs: usize, n_expert: usize) -> Result<Self> {
         let mut ptr: *mut ffi::Dsv41GroupedWorkspace = std::ptr::null_mut();
-        let rc = unsafe {
-            ffi::dsv41_grouped_ws_create(&mut ptr, max_pairs as i32, n_expert as i32)
-        };
+        let rc =
+            unsafe { ffi::dsv41_grouped_ws_create(&mut ptr, max_pairs as i32, n_expert as i32) };
         if rc != 0 || ptr.is_null() {
             bail!(
                 "dsv41_grouped_ws_create failed (rc={rc}, max_pairs={max_pairs}, n_expert={n_expert})"
@@ -414,45 +411,34 @@ impl Dsv41Scratch {
 
         // FFI-derived workspace sizes.
         let (mut xq_bytes, mut hq_bytes, mut h_bytes) = (0u64, 0u64, 0u64);
-        check_rc(
-            "dsv41_scratch_bytes",
-            unsafe {
-                ffi::dsv41_scratch_bytes(
-                    r as i32,
-                    top_k as i32,
-                    h as i32,
-                    n_ff as i32,
-                    &mut xq_bytes,
-                    &mut hq_bytes,
-                    &mut h_bytes,
-                )
-            },
-        )?;
+        check_rc("dsv41_scratch_bytes", unsafe {
+            ffi::dsv41_scratch_bytes(
+                r as i32,
+                top_k as i32,
+                h as i32,
+                n_ff as i32,
+                &mut xq_bytes,
+                &mut hq_bytes,
+                &mut h_bytes,
+            )
+        })?;
         let hc_ws_floats = unsafe { ffi::dsv41_ops_hc_mixes_workspace_floats(r as i32) } as usize;
         let sparse_mqa_floats =
             unsafe { ffi::dsv41_ops_sparse_mqa_workspace_floats(r as i32, DSV41_IDX_TOPK as i32) }
                 as usize;
-        let comp_ws_bytes =
-            unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as usize;
+        let comp_ws_bytes = unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as usize;
 
         let score_cap = kv_pool.max_ctx.max(1) + 1;
         let block_size = geom.candidate_block_size.max(1);
         let n_blk = (score_cap + block_size - 1) / block_size;
-        let idx_scores_bytes = unsafe {
-            ffi::dsv41_ops_indexer_scores_bytes(r as i32, score_cap as i32)
-        } as usize;
+        let idx_scores_bytes =
+            unsafe { ffi::dsv41_ops_indexer_scores_bytes(r as i32, score_cap as i32) } as usize;
 
         // RoPE tables: window layers (ratio 0) base 10000, compressed layers
         // (ratio != 0) base 160000 with YaRN factor 16 / original context 65536.
         let rope_steps_win = rope_steps_plain(10_000.0, DSV41_ROPE_DIMS);
-        let rope_steps_comp = rope_steps_yarn(
-            160_000.0,
-            DSV41_ROPE_DIMS,
-            16.0,
-            65_536.0,
-            32.0,
-            1.0,
-        );
+        let rope_steps_comp =
+            rope_steps_yarn(160_000.0, DSV41_ROPE_DIMS, 16.0, 65_536.0, 32.0, 1.0);
         let mut rope_freq_win = DeviceBuf::alloc(DSV41_ROPE_STEPS * 4)?;
         rope_freq_win.copy_from_host_async(as_f32_bytes(&rope_steps_win), init_stream)?;
         let mut rope_freq_comp = DeviceBuf::alloc(DSV41_ROPE_STEPS * 4)?;
@@ -572,9 +558,7 @@ impl Dsv41Scratch {
             rope_freq_win,
             rope_freq_comp,
 
-            dspark_tap_buf: DeviceBuf::alloc(
-                r * 3 * h * 4,
-            )?,
+            dspark_tap_buf: DeviceBuf::alloc(r * 3 * h * 4)?,
             dspark_tap_coef,
             dspark_tap_active: false,
             dspark_pred_ids_dev: DeviceBuf::alloc(r * 4)?,
@@ -585,10 +569,7 @@ impl Dsv41Scratch {
             sample_params_pinned: PinnedBuf::alloc(r * sample_size)?,
             sample_out_ids_dev: DeviceBuf::alloc(r * 4)?,
             sample_out_ids_pinned: PinnedBuf::alloc(r * 4)?,
-            grouped_ws: Dsv41GroupedWs::create(
-                (r * top_k).max(DSV41_MIN_GROUPED_PAIRS),
-                n_expert,
-            )?,
+            grouped_ws: Dsv41GroupedWs::create((r * top_k).max(DSV41_MIN_GROUPED_PAIRS), n_expert)?,
         })
     }
 
@@ -607,11 +588,7 @@ impl Dsv41Scratch {
     /// Validate that a batch fits the preallocated row / slot budgets.
     pub fn validate_batch(&self, rows: usize, sessions: usize) -> Result<()> {
         if rows == 0 || rows > self.max_rows {
-            bail!(
-                "Dsv41 batch rows {} out of 1..={}",
-                rows,
-                self.max_rows
-            );
+            bail!("Dsv41 batch rows {} out of 1..={}", rows, self.max_rows);
         }
         if sessions == 0 || sessions > self.max_batch_sessions() {
             bail!(
@@ -665,26 +642,22 @@ pub fn estimated_scratch_bytes(
     let o_width = (geom.o_groups * geom.o_lora_rank) as u64;
     let engram_cols = geom.engram_n_cols() as u64;
     let (mut xq_bytes, mut hq_bytes, mut h_bytes) = (0u64, 0u64, 0u64);
-    check_rc(
-        "dsv41_scratch_bytes",
-        unsafe {
-            ffi::dsv41_scratch_bytes(
-                r as i32,
-                top_k as i32,
-                h as i32,
-                n_ff as i32,
-                &mut xq_bytes,
-                &mut hq_bytes,
-                &mut h_bytes,
-            )
-        },
-    )?;
+    check_rc("dsv41_scratch_bytes", unsafe {
+        ffi::dsv41_scratch_bytes(
+            r as i32,
+            top_k as i32,
+            h as i32,
+            n_ff as i32,
+            &mut xq_bytes,
+            &mut hq_bytes,
+            &mut h_bytes,
+        )
+    })?;
     let hc_ws_floats = unsafe { ffi::dsv41_ops_hc_mixes_workspace_floats(r as i32) } as u64;
-    let sparse_mqa_floats = unsafe {
-        ffi::dsv41_ops_sparse_mqa_workspace_floats(r as i32, DSV41_IDX_TOPK as i32)
-    } as u64;
-    let comp_ws_bytes =
-        unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as u64;
+    let sparse_mqa_floats =
+        unsafe { ffi::dsv41_ops_sparse_mqa_workspace_floats(r as i32, DSV41_IDX_TOPK as i32) }
+            as u64;
+    let comp_ws_bytes = unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as u64;
     let score_cap = max_ctx.max(1) as u64 + 1;
     let block_size = geom.candidate_block_size.max(1) as u64;
     let n_blk = (score_cap + block_size - 1) / block_size;
@@ -826,17 +799,14 @@ pub fn upload_i32_async(
 ) -> Result<()> {
     fill_pinned_i32(pinned, values)?;
     let bytes = values.len() * 4;
-    check_rc(
-        "barbatos_cuda_memcpy_h2d_async",
-        unsafe {
-            ffi::barbatos_cuda_memcpy_h2d_async(
-                dev.as_mut_ptr(),
-                pinned.as_ptr() as *const std::ffi::c_void,
-                bytes,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_cuda_memcpy_h2d_async", unsafe {
+        ffi::barbatos_cuda_memcpy_h2d_async(
+            dev.as_mut_ptr(),
+            pinned.as_ptr() as *const std::ffi::c_void,
+            bytes,
+            stream.raw(),
+        )
+    })
 }
 
 /// Upload an f32 slice from pinned memory to a device buffer.
@@ -848,17 +818,14 @@ pub fn upload_f32_async(
 ) -> Result<()> {
     fill_pinned_f32(pinned, values)?;
     let bytes = values.len() * 4;
-    check_rc(
-        "barbatos_cuda_memcpy_h2d_async",
-        unsafe {
-            ffi::barbatos_cuda_memcpy_h2d_async(
-                dev.as_mut_ptr(),
-                pinned.as_ptr() as *const std::ffi::c_void,
-                bytes,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_cuda_memcpy_h2d_async", unsafe {
+        ffi::barbatos_cuda_memcpy_h2d_async(
+            dev.as_mut_ptr(),
+            pinned.as_ptr() as *const std::ffi::c_void,
+            bytes,
+            stream.raw(),
+        )
+    })
 }
 
 /// Download an i32 device buffer into a pinned buffer (async; caller syncs).
@@ -872,17 +839,14 @@ pub fn download_i32_async(
     if bytes > pinned.bytes() || bytes > dev.bytes() {
         bail!("download_i32_async: count {} exceeds buffer sizes", count);
     }
-    check_rc(
-        "barbatos_cuda_memcpy_d2h_async",
-        unsafe {
-            ffi::barbatos_cuda_memcpy_d2h_async(
-                pinned.as_mut_ptr() as *mut std::ffi::c_void,
-                dev.as_ptr(),
-                bytes,
-                stream.raw(),
-            )
-        },
-    )
+    check_rc("barbatos_cuda_memcpy_d2h_async", unsafe {
+        ffi::barbatos_cuda_memcpy_d2h_async(
+            pinned.as_mut_ptr() as *mut std::ffi::c_void,
+            dev.as_ptr(),
+            bytes,
+            stream.raw(),
+        )
+    })
 }
 
 #[cfg(test)]

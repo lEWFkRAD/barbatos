@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::embeddings::{EmbeddingsLane, EmbeddingsRequest};
 use anyhow::Result;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -23,7 +24,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use crate::embeddings::{EmbeddingsLane, EmbeddingsRequest};
 use barbatos_core::{BarbatosEngine, Qwen4PeerRuntime};
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_tir::TirSecurityGate;

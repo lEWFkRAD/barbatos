@@ -118,10 +118,13 @@ pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
 /// Round `x` up to the next multiple of `a` (`a == 0` leaves `x` unchanged).
 #[inline]
 pub fn round_up_usize(x: usize, a: usize) -> usize {
-    if a == 0 {
-        x
-    } else {
-        ((x + a - 1) / a) * a
+    match a.checked_sub(1) {
+        None => x,
+        Some(a_minus_one) => x
+            .checked_add(a_minus_one)
+            .and_then(|v| v.checked_div(a))
+            .map(|q| q.saturating_mul(a))
+            .unwrap_or(x),
     }
 }
 
@@ -641,25 +644,17 @@ impl GlimmerScratch {
         stream: &CudaStream,
     ) -> Result<Self> {
         if max_rows == 0 || max_rows > GLIMMER_MAX_ROWS {
-            bail!(
-                "GlimmerScratch: max_rows {max_rows} out of 1..={GLIMMER_MAX_ROWS}"
-            );
+            bail!("GlimmerScratch: max_rows {max_rows} out of 1..={GLIMMER_MAX_ROWS}");
         }
         if max_slots == 0 || max_slots > GLIMMER_MAX_SLOTS_LIMIT {
-            bail!(
-                "GlimmerScratch: max_slots {max_slots} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}"
-            );
+            bail!("GlimmerScratch: max_slots {max_slots} out of 1..={GLIMMER_MAX_SLOTS_LIMIT}");
         }
         if max_slots > kv_max_slots {
-            bail!(
-                "GlimmerScratch: max_slots {max_slots} exceeds KV pool max_slots {kv_max_slots}"
-            );
+            bail!("GlimmerScratch: max_slots {max_slots} exceeds KV pool max_slots {kv_max_slots}");
         }
         let sample_rows = max_sample_rows.max(max_slots);
         if sample_rows > GLIMMER_MAX_ROWS {
-            bail!(
-                "GlimmerScratch: max_sample_rows {sample_rows} exceeds {GLIMMER_MAX_ROWS}"
-            );
+            bail!("GlimmerScratch: max_sample_rows {sample_rows} exceeds {GLIMMER_MAX_ROWS}");
         }
         geom.validate()?;
         let _ = stream;
@@ -774,9 +769,8 @@ impl GlimmerScratch {
     /// Lazily allocate the `[5][max_rows][n_embd]` DFlash-2 tap buffer.
     pub fn ensure_taps(&mut self) -> Result<&DeviceBuf> {
         if self.tap_out.is_none() {
-            let bytes = (GLIMMER_TAP_COUNT as u64) * (self.max_rows as u64)
-                * (self.n_embd as u64)
-                * 4;
+            let bytes =
+                (GLIMMER_TAP_COUNT as u64) * (self.max_rows as u64) * (self.n_embd as u64) * 4;
             let n = usize::try_from(bytes)
                 .map_err(|_| anyhow!("GlimmerScratch: tap buffer {bytes} B overflows usize"))?;
             let buf = DeviceBuf::alloc(n).context("allocating glimmer tap_out")?;
@@ -884,7 +878,10 @@ mod tests {
             s.gqa_splitk_bytes,
             gqa_splitk_scratch_bytes(2048, 32, GLIMMER_GQA_MAX_SPLITS)
         );
-        assert_eq!(s.gqa_splitk_bytes, (2048u64 * 32 * 16 * 136 * 4 + 255) & !255);
+        assert_eq!(
+            s.gqa_splitk_bytes,
+            (2048u64 * 32 * 16 * 136 * 4 + 255) & !255
+        );
         assert_eq!(s.lora_rank_bytes, 2048 * GLIMMER_MAX_LORA_RANK as u64 * 4);
         assert_eq!(s.lora_delta_bytes, 2048 * 39936 * 4);
         let sum = s.meta_bytes
