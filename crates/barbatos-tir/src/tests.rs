@@ -760,10 +760,13 @@ fn fsm_dispatch_routes_tier0_tier1_fork_refused_and_passthrough() {
     }
 
     // Authorized local KernelMerge FSM
+    // allowed_roots must be explicit: effective_allowed_roots() falls back
+    // to $HOME, which is /home/runner on GitHub Actions, not this cwd.
     let mut fsm = TirSessionFsm::new(TirSessionConfig {
         mode: TirMode::KernelMerge,
         tier1_authorized: true,
         cwd: Some("/home/modesty-owner/barbatos".to_string()),
+        allowed_roots: vec![PathBuf::from("/home/modesty-owner/barbatos")],
         client_tool_names: client_tools.clone(),
         ..Default::default()
     });
