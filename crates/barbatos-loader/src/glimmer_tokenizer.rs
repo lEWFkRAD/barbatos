@@ -583,67 +583,10 @@ impl GlimmerTokenizer {
 
     /// Adds nothing once `cancelled` is set; the caller checks that before it uses `out`.
     fn encode_bpe_chunk(&self, piece: &str, out: &mut Vec<u32>, cancelled: &AtomicBool) {
-        if piece.is_empty() {
+        if piece.is_empty() || cancelled.load(Ordering::Relaxed) {
             return;
         }
-        // Map raw UTF-8 bytes to GPT-2 printable Unicode chars.
-        let mut mapped = String::with_capacity(piece.len());
-        for &b in piece.as_bytes() {
-            mapped.push(self.byte_encoder[b as usize]);
-        }
-        let n_chars = mapped.chars().count();
-        if n_chars == 0 {
-            return;
-        }
-        if let Some(&id) = self.vocab.get(&mapped) {
-            out.push(id);
-            return;
-        }
-        let mut starts: Vec<usize> = Vec::with_capacity(n_chars);
-        let mut ends: Vec<usize> = Vec::with_capacity(n_chars);
-        for (idx, ch) in mapped.char_indices() {
-            starts.push(idx);
-            ends.push(idx + ch.len_utf8());
-        }
-        bpe_merge_spans_until(
-            &starts,
-            &mut ends,
-            |(ls, le), (rs, re)| {
-                let mut key = String::with_capacity((le - ls) + (re - rs) + 1);
-                key.push_str(&mapped[ls..le]);
-                key.push('\0');
-                key.push_str(&mapped[rs..re]);
-                match self.merges.get(&key) {
-                    Some(&rank) => {
-                        let mut merged = String::with_capacity(re - ls);
-                        merged.push_str(&mapped[ls..le]);
-                        merged.push_str(&mapped[rs..re]);
-                        if self.vocab.contains_key(&merged) {
-                            rank
-                        } else {
-                            usize::MAX
-                        }
-                    }
-                    None => usize::MAX,
-                }
-            },
-            |s, e| {
-                let sub = &mapped[s..e];
-                if let Some(&id) = self.vocab.get(sub) {
-                    out.push(id);
-                } else {
-                    // Fallback: emit single mapped chars (all single bytes exist).
-                    for ch in sub.chars() {
-                        let mut one = String::new();
-                        one.push(ch);
-                        if let Some(&id) = self.vocab.get(&one) {
-                            out.push(id);
-                        }
-                    }
-                }
-            },
-            || cancelled.load(Ordering::Relaxed),
-        );
+        self.bpe.encode_piece(piece.as_bytes(), out);
     }
 
     fn encode_ordinary(
@@ -676,7 +619,7 @@ impl GlimmerTokenizer {
         let room = limit.max_tokens - have;
         let fewest = self
             .min_tokens
-            .get_or_init(|| MinTokens::new(self.vocab.keys(), &self.byte_encoder))
+            .get_or_init(|| MinTokens::new(self.bpe.piece_keys()))
             .at_least(piece.as_bytes(), room, limit.cancelled);
         limit.check(have + fewest)
     }

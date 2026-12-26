@@ -81,21 +81,10 @@ pub(crate) struct MinTokens {
 }
 
 impl MinTokens {
-    pub(crate) fn new<'v>(
-        vocab: impl Iterator<Item = &'v String>,
-        byte_encoder: &[char; 256],
-    ) -> Self {
-        let byte_of: HashMap<char, u8> =
-            (0u8..=255).map(|b| (byte_encoder[b as usize], b)).collect();
-        // An entry with any other character can never match encoded text.
+    pub(crate) fn new<'v>(vocab: impl Iterator<Item = &'v [u8]>) -> Self {
         let mut tokens: Vec<Box<[u8]>> = vocab
-            .filter_map(|t| {
-                t.chars()
-                    .map(|c| byte_of.get(&c).copied())
-                    .collect::<Option<Vec<u8>>>()
-            })
             .filter(|t| !t.is_empty())
-            .map(Vec::into_boxed_slice)
+            .map(|t| t.to_vec().into_boxed_slice())
             .collect();
         tokens.sort_unstable();
         let first: Vec<usize> = (0..=256usize)
@@ -168,14 +157,12 @@ mod tests {
     use crate::bpe_common::gpt2_bytes_to_unicode;
 
     fn min_tokens(words: &[&str], drop: Option<u8>) -> MinTokens {
-        let (enc, _) = gpt2_bytes_to_unicode();
-        let mapped = |w: &[u8]| -> String { w.iter().map(|&b| enc[b as usize]).collect() };
-        let mut vocab: Vec<String> = (0..=255u8)
+        let mut vocab: Vec<Box<[u8]>> = (0..=255u8)
             .filter(|b| Some(*b) != drop)
-            .map(|b| mapped(&[b]))
+            .map(|b| vec![b].into_boxed_slice())
             .collect();
-        vocab.extend(words.iter().map(|w| mapped(w.as_bytes())));
-        MinTokens::new(vocab.iter(), &enc)
+        vocab.extend(words.iter().map(|w| w.as_bytes().to_vec().into_boxed_slice()));
+        MinTokens::new(vocab.iter().map(|v| &v[..]))
     }
 
     /// Fewest tokens by trying every split.
