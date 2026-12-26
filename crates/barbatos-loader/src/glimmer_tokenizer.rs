@@ -8,6 +8,7 @@
 //! Streaming parsing ports vLLM's `muse_glimmer_reasoning_parser.py` and
 //! `muse_glimmer_tool_parser.py` channel scoping + structural-marker holdback.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -1023,6 +1024,7 @@ impl GlimmerTokenizer {
         s.push_str(&sys_parts.join("\n\n"));
         s.push_str("<|eot|>");
 
+        let call_names = LazyCell::new(|| tool_call_names(messages));
         for (idx, message) in rest.iter().enumerate() {
             let role = message.role.as_str();
             let end_token = if idx + 1 < rest.len() && rest[idx + 1].role == role {
@@ -1051,7 +1053,8 @@ impl GlimmerTokenizer {
                     s.push_str("<|eot|>");
                 }
                 "tool" => {
-                    let tname = resolve_tool_message_name(message, messages)?;
+                    let tname =
+                        resolve_tool_message_name(message, |id| call_names.get(id).copied())?;
                     s.push_str("<|start|>tool ");
                     s.push_str(&glimmer_esc_header(&tname));
                     s.push_str("<|message|><tool_output name=\"");
@@ -1177,29 +1180,35 @@ impl GlimmerTokenizer {
     }
 }
 
-fn resolve_tool_message_name(
-    message: &GlimmerChatMessage,
-    all_messages: &[GlimmerChatMessage],
-) -> Result<String> {
-    if let Some(ref name) = message.name {
-        if !name.is_empty() {
-            return Ok(name.clone());
+/// Tool call id -> name, for tool results that come without a name. When an id repeats, the first
+/// call that has a name counts.
+fn tool_call_names(messages: &[GlimmerChatMessage]) -> HashMap<&str, &str> {
+    let mut names = HashMap::new();
+    for tc in messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+    {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        if let (Some(id), Some(name)) = (
+            tc.get("id").and_then(Value::as_str),
+            fn_obj.get("name").and_then(Value::as_str),
+        ) {
+            names.entry(id).or_insert(name);
         }
     }
-    if let Some(ref tcid) = message.tool_call_id {
-        for m in all_messages {
-            if let Some(ref tcs) = m.tool_calls {
-                for tc in tcs {
-                    let id = tc.get("id").and_then(Value::as_str);
-                    if id == Some(tcid.as_str()) {
-                        let fn_obj = tc.get("function").unwrap_or(tc);
-                        if let Some(name) = fn_obj.get("name").and_then(Value::as_str) {
-                            return Ok(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    names
+}
+
+fn resolve_tool_message_name<'a>(
+    message: &GlimmerChatMessage,
+    called: impl FnOnce(&str) -> Option<&'a str>,
+) -> Result<String> {
+    if let Some(name) = message.name.as_ref().filter(|n| !n.is_empty()) {
+        return Ok(name.clone());
+    }
+    if let Some(name) = message.tool_call_id.as_deref().and_then(called) {
+        return Ok(name.to_string());
     }
     bail!("tool message has no name and no matching tool_call_id")
 }

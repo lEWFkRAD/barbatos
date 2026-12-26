@@ -387,3 +387,49 @@ fn ids_match_merging_by_text_on_ten_million_tokens() {
     println!("{tokens} tokens compared");
     assert!(tokens >= 10_000_000, "{tokens}");
 }
+
+#[test]
+fn tool_results_take_the_first_name_given_for_their_id() {
+    let calls = |list: Value| GlimmerChatMessage {
+        role: "assistant".into(),
+        tool_calls: list.as_array().cloned(),
+        ..Default::default()
+    };
+    let result = |id: Option<&str>, name: Option<&str>| GlimmerChatMessage {
+        role: "tool".into(),
+        tool_call_id: id.map(Into::into),
+        name: name.map(Into::into),
+        ..Default::default()
+    };
+    let messages = [
+        calls(json!([
+            {"id": "x", "function": {"arguments": {}}},
+            {"id": "x", "function": {"name": "first"}},
+            {"id": "x", "function": {"name": "second"}},
+            {"id": "flat", "name": "no_function_object"},
+            {"id": "", "function": {"name": "empty_id"}},
+            {"id": "blank", "function": {"name": ""}},
+            {"id": "number", "function": {"name": 7}},
+            {"function": {"name": "no_id"}},
+        ])),
+        calls(
+            json!([{"id": "x", "function": {"name": "third"}}, {"id": "late", "function": {"name": "later"}}]),
+        ),
+    ];
+    let names = tool_call_names(&messages);
+    let name =
+        |id, given| resolve_tool_message_name(&result(id, given), |id| names.get(id).copied()).ok();
+    assert_eq!(name(Some("x"), None).as_deref(), Some("first"));
+    assert_eq!(name(Some("x"), Some("")).as_deref(), Some("first"));
+    assert_eq!(name(Some("x"), Some("own")).as_deref(), Some("own"));
+    assert_eq!(name(Some("late"), None).as_deref(), Some("later"));
+    assert_eq!(
+        name(Some("flat"), None).as_deref(),
+        Some("no_function_object")
+    );
+    assert_eq!(name(Some(""), None).as_deref(), Some("empty_id"));
+    assert_eq!(name(Some("blank"), None).as_deref(), Some(""));
+    for id in [Some("number"), Some("unknown"), None] {
+        assert_eq!(name(id, None), None, "{id:?}");
+    }
+}
