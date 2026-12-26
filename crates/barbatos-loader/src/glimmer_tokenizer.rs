@@ -18,6 +18,8 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+use crate::bpe_common::for_each_pretokenized_chunk;
 use crate::bpe_common::{
     gpt2_bytes_to_unicode, pretokenizer_regex, try_for_each_pretokenized_chunk, MAX_VOCAB_ID,
 };

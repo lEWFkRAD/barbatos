@@ -266,4 +266,16 @@ int32_t barbatos_qwen3_transpose_f32(const float* x, float* out, int32_t rows, i
     return barbatos_metal::set_error(-1, "barbatos_qwen3_transpose_f32: not yet implemented on Metal backend");
 }
 
+int barbatos_glimmer_df2_commit_indexed(const GdfDescriptor *, int n, const float *taps, int token_stride, int tap_stride, const int *src_rows, const int *pairs, void *stream) {
+    return barbatos_metal::set_error(-1, "barbatos_glimmer_df2_commit_indexed: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_glimmer_lt_bf16_prewarm(BarbatosGlimmerLtCtx* ctx, int32_t rows, int32_t out_dim, int32_t in_dim) {
+    return barbatos_metal::set_error(-1, "barbatos_glimmer_lt_bf16_prewarm: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_glimmer_lt_bf16_gemm_f32(BarbatosGlimmerLtCtx* ctx, const uint16_t* w_bf16, const float* x_f32, uint16_t* x_bf16_scratch, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_glimmer_lt_bf16_gemm_f32: not yet implemented on Metal backend");
+}
+
 } // extern "C"
