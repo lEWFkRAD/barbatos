@@ -7,6 +7,9 @@
 //! in `pre_exec` so the Unix socket is created atomically with `0600` permissions, waits up to
 //! 3s for socket readiness, supervises the child asynchronously with bounded exponential backoff
 //! (1s -> 30s), and cleanly terminates the child process on `Drop` / graceful shutdown.
+//!
+//! A worker that is slow, or that stops, does not hold up the engine: chats work without its tools,
+//! and the supervisor goes on waiting for it, or starts it again.
 
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
@@ -29,7 +32,10 @@ use std::os::unix::net::UnixStream;
 #[cfg(all(unix, test))]
 use std::os::unix::process::CommandExt;
 
+/// How long the start of the engine waits for the worker.
 pub const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a worker may take in the background before it is stopped and started again.
+pub const WORKER_START_LIMIT: Duration = Duration::from_secs(60);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WORKER_STOP_GRACE: Duration = Duration::from_millis(1500);
 const RESTART_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -141,6 +147,7 @@ pub struct WorkerSupervisorConfig {
     pub socket_path: Option<PathBuf>,
     pub script_path: PathBuf,
     pub ready_timeout: Duration,
+    pub start_limit: Duration,
 }
 
 impl Default for WorkerSupervisorConfig {
@@ -149,6 +156,7 @@ impl Default for WorkerSupervisorConfig {
             socket_path: None,
             script_path: default_tir_worker_script(),
             ready_timeout: WORKER_READY_TIMEOUT,
+            start_limit: WORKER_START_LIMIT,
         }
     }
 }
@@ -170,6 +178,9 @@ impl TirWorkerSupervisor {
     /// `cfg.socket_path` (or a private `0700` runtime socket), spawns it without blocking Tokio
     /// threads, and starts a background supervision task that restarts the worker with bounded
     /// exponential backoff (`1s -> 30s`) if it crashes.
+    ///
+    /// Waits up to `ready_timeout` for the worker. Later it is still used once it is ready. Only a
+    /// wrong setup is an error, such as a missing script or a socket directory that is not private.
     pub async fn ensure_or_spawn_async(cfg: WorkerSupervisorConfig) -> Result<Self> {
         let (socket_path, owns_socket, owns_dir) = resolve_socket_location(cfg.socket_path)?;
 
@@ -210,30 +221,31 @@ impl TirWorkerSupervisor {
 
         let pythonpath = build_pythonpath(&cfg.script_path);
         let mut child = spawn_tokio_worker(&cfg.script_path, &socket_path, &pythonpath)?;
-
-        let ready_res =
-            wait_for_tokio_worker_ready(&mut child, &socket_path, cfg.ready_timeout, None).await;
-        if let Err(err) = ready_res {
-            terminate_tokio_child(&mut child).await;
-            cleanup_owned_paths(&socket_path, true, owns_dir.as_deref());
-            return Err(err);
-        }
-
         let initial_pid = child.id().unwrap_or(0);
-        tracing::info!(
-            pid = initial_pid,
-            socket = %socket_path.display(),
-            "auto-spawned TIR worker (mode 0600)"
-        );
+
+        let waited =
+            wait_for_tokio_worker_ready(&mut child, &socket_path, cfg.ready_timeout, None).await;
+        match &waited {
+            Ok(()) => tracing::info!(
+                pid = initial_pid,
+                socket = %socket_path.display(),
+                "auto-spawned TIR worker (mode 0600)"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "starting without the TIR worker; its tools are off until it is ready"
+            ),
+        }
 
         let current_pid = Arc::new(AtomicI32::new(initial_pid as i32));
         let (stop_tx, stop_rx) = watch::channel(false);
         let supervisor_task = tokio::spawn(supervise_worker_loop(
             child,
+            waited.is_ok(),
             cfg.script_path,
             socket_path.clone(),
             pythonpath,
-            cfg.ready_timeout,
+            cfg.start_limit,
             Arc::clone(&current_pid),
             stop_rx,
         ));
@@ -409,101 +421,103 @@ impl Drop for TirWorkerSupervisor {
     }
 }
 
+/// Runs until `stop_rx` says stop. `ready` tells whether `child` already answers.
+#[allow(clippy::too_many_arguments)]
 async fn supervise_worker_loop(
-    mut child: TokioChild,
+    child: TokioChild,
+    mut ready: bool,
     script_path: PathBuf,
     socket_path: PathBuf,
     pythonpath: String,
-    ready_timeout: Duration,
+    start_limit: Duration,
     current_pid: Arc<AtomicI32>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut backoff = RESTART_BACKOFF_MIN;
-    let mut started_at = Instant::now();
+    let mut running = Some(child);
 
     loop {
-        tokio::select! {
-            _ = wait_for_stop(&mut stop_rx) => {
-                terminate_tokio_child(&mut child).await;
-                current_pid.store(0, Ordering::SeqCst);
-                return;
-            }
-            exit_res = child.wait() => {
-                current_pid.store(0, Ordering::SeqCst);
-                if *stop_rx.borrow() {
-                    return;
-                }
-                if started_at.elapsed() >= HEALTHY_UPTIME_RESET {
-                    backoff = RESTART_BACKOFF_MIN;
-                }
-                tracing::warn!(
-                    status = ?exit_res,
-                    socket = %socket_path.display(),
-                    backoff_secs = backoff.as_secs(),
-                    "TIR worker exited unexpectedly; restarting with backoff"
+        if let Some(mut child) = running.take() {
+            if !ready {
+                let started = wait_for_tokio_worker_ready(
+                    &mut child,
+                    &socket_path,
+                    start_limit,
+                    Some(&mut stop_rx),
                 );
+                match started.await {
+                    Ok(()) => {
+                        ready = true;
+                        tracing::info!(
+                            pid = child.id().unwrap_or(0),
+                            socket = %socket_path.display(),
+                            "TIR worker is ready (mode 0600)"
+                        );
+                    }
+                    Err(err) => {
+                        terminate_tokio_child(&mut child).await;
+                        current_pid.store(0, Ordering::SeqCst);
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                        tracing::error!(
+                            error = %err,
+                            backoff_secs = backoff.as_secs(),
+                            "TIR worker did not start; trying again"
+                        );
+                    }
+                }
+            }
+            if ready {
+                let started_at = Instant::now();
+                tokio::select! {
+                    _ = wait_for_stop(&mut stop_rx) => {
+                        terminate_tokio_child(&mut child).await;
+                        current_pid.store(0, Ordering::SeqCst);
+                        return;
+                    }
+                    exit_res = child.wait() => {
+                        current_pid.store(0, Ordering::SeqCst);
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                        if started_at.elapsed() >= HEALTHY_UPTIME_RESET {
+                            backoff = RESTART_BACKOFF_MIN;
+                        }
+                        tracing::warn!(
+                            status = ?exit_res,
+                            socket = %socket_path.display(),
+                            backoff_secs = backoff.as_secs(),
+                            "TIR worker exited unexpectedly; restarting with backoff"
+                        );
+                    }
+                }
             }
         }
 
         // Wait backoff duration, aborting immediately if shutdown is requested.
-        loop {
-            tokio::select! {
-                _ = wait_for_stop(&mut stop_rx) => {
-                    return;
-                }
-                _ = tokio::time::sleep(backoff) => {}
+        tokio::select! {
+            _ = wait_for_stop(&mut stop_rx) => {}
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+        if !ready {
+            backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+        }
+        ready = false;
+        let _ = fs::remove_file(&socket_path);
+        match spawn_tokio_worker(&script_path, &socket_path, &pythonpath) {
+            Ok(child) => {
+                current_pid.store(child.id().unwrap_or(0) as i32, Ordering::SeqCst);
+                running = Some(child);
             }
-            if *stop_rx.borrow() {
-                return;
-            }
-            if socket_path.exists() {
-                let _ = fs::remove_file(&socket_path);
-            }
-            match spawn_tokio_worker(&script_path, &socket_path, &pythonpath) {
-                Ok(mut next_child) => {
-                    match wait_for_tokio_worker_ready(
-                        &mut next_child,
-                        &socket_path,
-                        ready_timeout,
-                        Some(&mut stop_rx),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            let pid = next_child.id().unwrap_or(0);
-                            current_pid.store(pid as i32, Ordering::SeqCst);
-                            tracing::info!(
-                                pid,
-                                socket = %socket_path.display(),
-                                "restarted TIR worker successfully (mode 0600)"
-                            );
-                            child = next_child;
-                            started_at = Instant::now();
-                            break;
-                        }
-                        Err(err) => {
-                            terminate_tokio_child(&mut next_child).await;
-                            if *stop_rx.borrow() {
-                                return;
-                            }
-                            backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
-                            tracing::error!(
-                                error = %err,
-                                next_backoff_secs = backoff.as_secs(),
-                                "restarted TIR worker failed readiness; backing off"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
-                    tracing::error!(
-                        error = %err,
-                        next_backoff_secs = backoff.as_secs(),
-                        "failed to respawn TIR worker; backing off"
-                    );
-                }
-            }
+            Err(err) => tracing::error!(
+                error = %err,
+                next_backoff_secs = backoff.as_secs(),
+                "failed to respawn TIR worker; backing off"
+            ),
         }
     }
 }
@@ -939,6 +953,7 @@ mod tests {
             socket_path: Some(sock.clone()),
             script_path: PathBuf::from("/nonexistent/should_not_be_invoked.py"),
             ready_timeout: Duration::from_secs(1),
+            ..Default::default()
         })
         .expect("should reuse already listening socket");
 
@@ -987,6 +1002,7 @@ sock.close()
             socket_path: Some(sock.clone()),
             script_path: script.clone(),
             ready_timeout: Duration::from_secs(3),
+            ..Default::default()
         })
         .expect("supervisor should spawn mock worker and wait for readiness");
 
@@ -1052,6 +1068,7 @@ sock.close()
             socket_path: Some(sock.clone()),
             script_path: script.clone(),
             ready_timeout: Duration::from_secs(3),
+            ..Default::default()
         })
         .await
         .expect("async supervisor should spawn mock worker");
@@ -1089,5 +1106,117 @@ sock.close()
         let _ = fs::remove_file(&leaked_file);
         let _ = fs::remove_file(&script);
         let _ = fs::remove_dir(&dir);
+    }
+
+    /// A worker script that runs `before` first, then listens until it is stopped.
+    #[cfg(unix)]
+    fn write_worker(dir: &Path, before: &str) -> PathBuf {
+        let script = dir.join("mock_worker.py");
+        let text = format!(
+            r#"import os, socket, sys, time
+D = os.path.dirname(os.path.abspath(sys.argv[0]))
+with open(D + "/starts.log", "a") as f: f.write("x")
+N = os.path.getsize(D + "/starts.log")
+{before}
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[sys.argv.index("--socket") + 1])
+s.listen(4)
+while True: s.accept()[0].close()
+"#
+        );
+        fs::write(&script, text).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    async fn start(dir: &Path, before: &str, limit_ms: u64) -> Result<TirWorkerSupervisor> {
+        TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
+            socket_path: Some(dir.join("worker.sock")),
+            script_path: write_worker(dir, before),
+            ready_timeout: Duration::from_millis(200),
+            start_limit: Duration::from_millis(limit_ms),
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn answers_within(sup: &TirWorkerSupervisor, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if probe_unix_socket(sup.socket_path()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn starts(dir: &Path) -> u64 {
+        fs::metadata(dir.join("starts.log")).map_or(0, |m| m.len())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_worker_does_not_hold_up_the_engine_and_is_used_later() {
+        let dir = unique_temp_dir("slow");
+        let t = Instant::now();
+        let mut sup = start(&dir, "time.sleep(1.5)", 20_000).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(1200), "waited for it");
+        assert!(!probe_unix_socket(sup.socket_path()));
+        assert!(answers_within(&sup, Duration::from_secs(10)).await);
+        assert_eq!(starts(&dir), 1, "the same worker, not a new one");
+        sup.shutdown_async().await;
+        assert!(!sup.socket_path().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_that_stops_or_hangs_at_the_start_is_started_again() {
+        for (name, before, limit) in [
+            ("exits", "if N == 1: sys.exit(3)", 20_000),
+            ("hangs", "if N == 1: time.sleep(600)", 1000),
+        ] {
+            let dir = unique_temp_dir(name);
+            let mut sup = start(&dir, before, limit).await.unwrap();
+            assert!(
+                answers_within(&sup, Duration::from_secs(15)).await,
+                "{name}"
+            );
+            assert_eq!(starts(&dir), 2, "{name}");
+            sup.shutdown_async().await;
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_the_engine_also_stops_a_worker_that_is_still_starting() {
+        let dir = unique_temp_dir("stop");
+        let mut sup = start(&dir, "time.sleep(600)", 60_000).await.unwrap();
+        let pid = sup.current_pid.load(Ordering::SeqCst);
+        assert!(pid > 0);
+        let t = Instant::now();
+        sup.shutdown_async().await;
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_ne!(unsafe { kill(pid, 0) }, 0, "still running");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_script_is_still_an_error() {
+        let dir = unique_temp_dir("missing");
+        let cfg = WorkerSupervisorConfig {
+            socket_path: Some(dir.join("worker.sock")),
+            script_path: dir.join("nothing.py"),
+            ..Default::default()
+        };
+        assert!(TirWorkerSupervisor::ensure_or_spawn_async(cfg)
+            .await
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
