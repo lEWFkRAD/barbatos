@@ -2576,10 +2576,10 @@ impl GlimmerExecutor {
         let has_vision = vision.is_some();
         if let Some(v) = vision.as_ref() {
             let n_embd = self.weights.geometry.n_embd;
-            if v.hidden != n_embd {
+            if v.hidden() != n_embd {
                 bail!(
                     "glimmer vision: vision row width {} != LM embedding width {n_embd}",
-                    v.hidden
+                    v.hidden()
                 );
             }
         }
