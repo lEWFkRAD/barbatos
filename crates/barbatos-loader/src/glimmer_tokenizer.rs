@@ -352,8 +352,10 @@ pub struct GlimmerTokenizer {
     /// token id -> raw bytes (for decoding)
     id_to_bytes: Vec<Vec<u8>>,
     is_special: Vec<bool>,
-    /// Special tokens sorted longest-first for greedy matching.
-    special_tokens: Vec<(String, u32)>,
+    /// Text of a special token -> id. The first entry counts when a text is listed twice.
+    special_tokens: FoldMap<Box<[u8]>, u32>,
+    /// The lengths that occur in `special_tokens`, longest first, for greedy matching.
+    special_lens: Vec<usize>,
     special_by_name: HashMap<String, u32>,
     pre_regex: Regex,
     pub bos_token_id: u32,
@@ -470,17 +472,21 @@ impl GlimmerTokenizer {
             id_to_bytes[id as usize] = raw;
         }
 
-        let mut special_tokens: Vec<(String, u32)> = Vec::with_capacity(added.len());
+        let mut special_tokens: FoldMap<Box<[u8]>, u32> = FoldMap::default();
         let mut special_by_name: HashMap<String, u32> = HashMap::with_capacity(added.len());
         for (id, content, special) in added {
             id_to_bytes[id as usize] = content.as_bytes().to_vec();
             is_special[id as usize] = special;
             if special {
                 special_by_name.insert(content.clone(), id);
-                special_tokens.push((content, id));
+                special_tokens
+                    .entry(content.into_bytes().into())
+                    .or_insert(id);
             }
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut special_lens: Vec<usize> = special_tokens.keys().map(|t| t.len()).collect();
+        special_lens.sort_unstable_by(|a, b| b.cmp(a));
+        special_lens.dedup();
 
         // BPE merges: array of [left, right] pairs or "left right" strings.
         let merges_val = model
@@ -537,6 +543,7 @@ impl GlimmerTokenizer {
             id_to_bytes,
             is_special,
             special_tokens,
+            special_lens,
             special_by_name,
             pre_regex,
             bos_token_id,
@@ -580,17 +587,13 @@ impl GlimmerTokenizer {
         }
         let mut pos = 0usize;
         let mut ordinary_start = 0usize;
-        while pos < text.len() {
-            let rest = &text[pos..];
-            let mut matched: Option<(usize, u32)> = None;
-            if rest.starts_with("<|") {
-                for (tok, tid) in &self.special_tokens {
-                    if rest.starts_with(tok.as_str()) {
-                        matched = Some((tok.len(), *tid));
-                        break;
-                    }
-                }
-            }
+        while let Some(found) = text[pos..].find("<|") {
+            pos += found;
+            let rest = &text.as_bytes()[pos..];
+            let matched = self.special_lens.iter().find_map(|&len| {
+                let id = self.special_tokens.get(rest.get(..len)?)?;
+                Some((len, *id))
+            });
             if let Some((len, tid)) = matched {
                 if ordinary_start < pos {
                     self.encode_ordinary(&text[ordinary_start..pos], &mut out);
@@ -599,8 +602,7 @@ impl GlimmerTokenizer {
                 pos += len;
                 ordinary_start = pos;
             } else {
-                let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                pos += ch_len;
+                pos += 1;
             }
         }
         if ordinary_start < text.len() {
