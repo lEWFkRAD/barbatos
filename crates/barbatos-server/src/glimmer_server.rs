@@ -11,46 +11,54 @@
 //! The module intentionally mirrors `dsv41_server.rs`: same config/env conventions,
 //! same `GlimmerSessionEngine` trait seam (mockable for GPU-free CI), same SSE framing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use barbatos_core::glimmer::forward::{GlimmerHiddenProbeSummary, GlimmerVisionEmbeddings};
 use barbatos_core::glimmer::{
     glimmer_geometry_from_pack, glimmer_meta_json, glimmer_nvfp4_scales_from_meta, GlimmerExecutor,
     GlimmerExecutorConfig, GlimmerGeometry, GlimmerKvFormat,
-    GlimmerSamplingParams as CoreSamplingParams, GlimmerStopReason,
+    GlimmerSamplingParams as CoreSamplingParams, GlimmerStepOutput, GlimmerStopReason,
 };
 use barbatos_core::qwen4::tir_runner::{qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas};
-use barbatos_cuda_sys::CudaStream;
+use barbatos_cuda_sys::{CudaError, CudaStream};
 use barbatos_loader::glimmer_tokenizer::{
-    format_tool_response, GlimmerChatMessage, GlimmerParseEvent, GlimmerReasoningEffort,
-    GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
+    format_tool_response, glimmer_esc, EncodeLimit, EncodeStop, GlimmerChatMessage,
+    GlimmerParseEvent, GlimmerReasoningEffort, GlimmerStreamParser, GlimmerTemplateOptions,
+    GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
 };
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
+use barbatos_rsi::{DenseOverlayInfo, DenseOverlayRegistry};
 use barbatos_tir::glimmer_tir::GlimmerTirDetector;
 use barbatos_tir::{
     execute_tir_batch, AuthDecision, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode,
     TirSecurityGate, TirSessionConfig, TirSessionFsm, TirWorkerClient, TirWorkerConfig, ToolCall,
+    VIEW_IMAGE_TOOL_NAME,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 use crate::server::{
-    configured_cors_layer, health_ok_json, openai_error, require_control_auth, shutdown_signal,
-    sse_chunk_json, sse_stream_response, sse_usage_chunk_json, unix_now, MAX_CHAT_BODY_BYTES,
+    configured_cors_layer, health_ok_json, openai_error, require_control_auth, serve_app,
+    shutdown_signal, sse_chunk_json, sse_stream_response, sse_usage_chunk_json, unix_now,
+    MAX_CHAT_BODY_BYTES,
 };
+
+#[path = "glimmer_server/image_rows.rs"]
+mod image_rows;
+use image_rows::ImageRowCache;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const DEFAULT_MAX_TOKENS: usize = 8192;
@@ -91,6 +99,12 @@ const GLIMMER_NVFP4_TYPE_ID: i32 = 40;
 const GLIMMER_F32_TYPE_ID: i32 = 0;
 /// Maximum in-loop TIR hops served for one client turn.
 pub const MAX_TIR_HOPS_PER_TURN: usize = 6;
+/// Maximum images `view_image` may add to one turn (each costs up to 1024 prompt tokens).
+pub const MAX_TIR_IMAGES_PER_TURN: usize = 8;
+/// Longest a turn waits for the vision sidecar to encode one `view_image` result.
+const TIR_IMAGE_ENCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `view_image` definition rendered into the prompt when in-loop vision is on.
+const VIEW_IMAGE_TOOL_SCHEMA: &str = r#"{"type":"function","function":{"name":"view_image","description":"Open an image file on the host (png, jpeg, webp, gif, bmp) and see it directly. Use for screenshots, photos, charts and diagrams; fs_inspect cannot show images.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path, or relative to cwd."},"cwd":{"type":"string"}},"required":["path"]}}}"#;
 
 /// Compile-time git SHA baked into `barbatos` by `crates/barbatos-server/build.rs`.
 pub fn built_git_sha() -> &'static str {
@@ -783,6 +797,13 @@ pub struct GlimmerEngineRequest {
     pub pre_opened_recipient: Option<String>,
     /// Vision-tower embeddings for this prompt's `<|patch|>` positions, if any.
     pub vision_embeddings: Option<GlimmerVisionEmbeddings>,
+    /// Resolved `BARBRSI3` dense LoRA overlay ID (`0` = base model).
+    pub overlay_id: u64,
+    /// Raw `X-Barbatos-Overlay` tag requested by the caller (if any).
+    pub overlay_tag: Option<String>,
+    /// Set by the server once the answer reached one of `stop`. The engine then ends the turn
+    /// and still sends `Done`, with the real token counts.
+    pub end_turn: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -805,7 +826,11 @@ pub struct GlimmerSessionsTelemetry {
     pub active_turns: usize,
     pub prefilling_turns: usize,
     pub decoding_turns: usize,
+    /// Turns waiting for a slot.
+    pub waiting_turns: usize,
     pub completed_turns: u64,
+    /// Turns dropped because the client went away.
+    pub cancelled_turns: u64,
     pub max_slots: usize,
     pub max_ctx: usize,
 }
@@ -847,7 +872,12 @@ pub struct GlimmerTelemetrySnapshot {
     pub max_ctx_per_lane: usize,
     pub completed_turns: u64,
     pub dflash2_loaded: bool,
+    pub prompt_ckpt_saved: u64,
+    pub prompt_ckpt_restored: u64,
+    pub prompt_ckpt_tokens_saved: u64,
     pub dflash2_steps: u64,
+    pub interleaved_spec_steps: u64,
+    pub interleaved_prefill_steps: u64,
     pub dflash2_accepted_tokens: u64,
     pub dflash2_drafted_tokens: u64,
     pub dflash2_accept_rate: f64,
@@ -856,6 +886,12 @@ pub struct GlimmerTelemetrySnapshot {
     pub graph_replays: u64,
     pub graph_eager_fallbacks: u64,
     pub graph_hit_rate: f64,
+    /// Global KV memory is mapped as chats grow, not all at the start.
+    pub kv_paged: bool,
+    /// Global KV memory in use, when paged.
+    pub kv_mapped_mib: u64,
+    /// Cached chats given up to free GPU memory, when paged.
+    pub kv_reclaimed_chats: u64,
     pub tir_enabled: bool,
     pub tir_mode: String,
     pub tir_worker_connected: bool,
@@ -863,7 +899,16 @@ pub struct GlimmerTelemetrySnapshot {
     pub tir_hops: u64,
     pub tir_intercepted_calls: u64,
     pub vision_enabled: bool,
+    pub active_overlay_id: u64,
+    pub active_overlay_tag: String,
+    pub loaded_overlays: Vec<DenseOverlayInfo>,
     pub uptime_secs: u64,
+    /// Generated tokens per second over the last ten seconds or more. 0 while idle.
+    pub tok_s: f64,
+    /// Average tokens per second in each of the last 60 minutes, oldest first.
+    pub tok_s_history: Vec<f64>,
+    /// Median time to the first text over the last five minutes.
+    pub ttft_ms: Option<f64>,
 }
 
 impl GlimmerTelemetrySnapshot {
@@ -880,6 +925,9 @@ impl GlimmerTelemetrySnapshot {
         } else {
             0.0
         };
+        if self.active_overlay_tag.is_empty() && self.active_overlay_id == 0 {
+            self.active_overlay_tag = "base".to_string();
+        }
         self
     }
 }
@@ -929,6 +977,49 @@ pub trait GlimmerSessionEngine: Send + Sync {
             "glimmer engine does not support hidden-state probing"
         ))
     }
+
+    /// Resolve a requested `X-Barbatos-Overlay` tag (or active default when `None`) to `overlay_id`.
+    fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+        match tag.map(str::trim) {
+            None | Some("") | Some("base") => Ok(0),
+            Some(other) => Err(anyhow!("unknown muse_glimmer overlay tag '{other}'")),
+        }
+    }
+
+    /// List currently loaded `BARBRSI3` dense LoRA overlays (plus base `0`).
+    fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+        Vec::new()
+    }
+
+    /// Load a validated `BARBRSI3` overlay bundle from `path` in shadow mode.
+    fn load_rsi_overlay(&self, _path: &Path) -> Result<DenseOverlayInfo> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Promote mounted overlay `id` as the active default.
+    fn promote_rsi_overlay(&self, _id: u64) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Roll back active default overlay to base (`0`).
+    fn rollback_rsi_overlay(&self, _id: Option<u64>) -> Result<u64> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Pin mounted overlay `id` under `holder`.
+    fn pin_rsi_overlay(&self, _id: u64, _holder: &str) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
+
+    /// Unpin mounted overlay `id` under `holder`.
+    fn unpin_rsi_overlay(&self, _id: u64, _holder: &str) -> bool {
+        false
+    }
+
+    /// Unload a non-active, unpinned overlay `id`.
+    fn unload_rsi_overlay(&self, _id: u64) -> Result<()> {
+        Err(anyhow!("glimmer engine does not support RSI overlays"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +1035,117 @@ pub struct GlimmerTirRuntime {
     pub tier0: Arc<Tier0Engine>,
     pub worker_client: Option<Arc<TirWorkerClient>>,
     pub max_hops: usize,
+    /// Vision sidecar used for `view_image` results. `None` keeps in-loop vision off.
+    pub vision_url: Option<String>,
+    /// Roots for read-only interception. Empty means the engine host default
+    /// (`BARBATOS_TIR_ALLOWED_ROOTS` or `$HOME`); a remote worker sets its own root.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// Header that selects a named remote tool worker for one request.
+const TIR_WORKER_HEADER: &str = "x-barbatos-tir-worker";
+/// A remote worker sits behind a forwarded socket, so its ping gets longer than the local one.
+const REMOTE_WORKER_PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One `--tir-remote-worker` entry: `NAME=SOCKET,root=DIR,token-file=FILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTirWorkerSpec {
+    pub name: String,
+    pub socket: PathBuf,
+    pub root: PathBuf,
+    pub token_file: PathBuf,
+}
+
+impl RemoteTirWorkerSpec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut parts = raw.split(',').map(str::trim);
+        let (name, socket) = parts
+            .next()
+            .and_then(|head| head.split_once('='))
+            .ok_or_else(|| anyhow!("--tir-remote-worker must start with NAME=SOCKET"))?;
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            anyhow::bail!("remote worker name must be 1-32 characters of a-z, 0-9, - or _");
+        }
+        let (mut root, mut token_file) = (None, None);
+        for part in parts {
+            match part.split_once('=') {
+                Some(("root", v)) if root.is_none() => root = Some(PathBuf::from(v.trim())),
+                Some(("token-file", v)) if token_file.is_none() => {
+                    token_file = Some(PathBuf::from(v.trim()))
+                }
+                _ => anyhow::bail!("remote worker '{name}': unknown or repeated field '{part}'"),
+            }
+        }
+        let socket = PathBuf::from(socket.trim());
+        let root = root.ok_or_else(|| anyhow!("remote worker '{name}' needs root=DIR"))?;
+        let token_file =
+            token_file.ok_or_else(|| anyhow!("remote worker '{name}' needs token-file=FILE"))?;
+        if !socket.is_absolute() {
+            anyhow::bail!("remote worker '{name}': socket must be an absolute path");
+        }
+        // The root names a directory on the other machine, so it is only ever compared as text.
+        let plain = root.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        });
+        if !root.is_absolute() || !plain || root.components().count() < 2 {
+            anyhow::bail!(
+                "remote worker '{name}': root must be an absolute directory below / without . or .."
+            );
+        }
+        Ok(Self {
+            name,
+            socket,
+            root,
+            token_file,
+        })
+    }
+}
+
+/// A tool worker on another machine, reached through a forwarded Unix socket. It has its own
+/// token: that token authorizes this worker and nothing else on the engine.
+pub struct RemoteTirWorker {
+    name: String,
+    root: PathBuf,
+    gate: TirSecurityGate,
+    client: Arc<TirWorkerClient>,
+    check: WorkerCheck,
+}
+
+impl RemoteTirWorker {
+    pub fn from_spec(spec: &RemoteTirWorkerSpec, host_gate: &TirSecurityGate) -> Result<Self> {
+        let gate = TirSecurityGate::from_token_file(&spec.token_file)?;
+        if host_gate.same_token_as(&gate) {
+            anyhow::bail!(
+                "remote worker '{}' must not reuse the host kernel token",
+                spec.name
+            );
+        }
+        Ok(Self::new(&spec.name, &spec.socket, &spec.root, gate))
+    }
+
+    fn new(name: &str, socket: &Path, root: &Path, gate: TirSecurityGate) -> Self {
+        let config = TirWorkerConfig::new(socket.to_path_buf());
+        Self {
+            name: name.to_string(),
+            root: root.to_path_buf(),
+            gate,
+            client: Arc::new(TirWorkerClient::new(config.clone())),
+            check: WorkerCheck {
+                client: Some(TirWorkerClient::new(config)),
+                timeout: REMOTE_WORKER_PING_TIMEOUT,
+                last: Default::default(),
+            },
+        }
+    }
 }
 
 impl GlimmerTirRuntime {
@@ -958,11 +1160,14 @@ impl GlimmerTirRuntime {
             tier0: Arc::new(Tier0Engine::new(String::new())),
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
+            vision_url: None,
+            allowed_roots: Vec::new(),
         }
     }
 
     /// `BARBATOS_GLIMMER_TIR` (`off|kernel|intercept|both|kernel_merge`, default `off`) and
     /// `BARBATOS_GLIMMER_TIR_TIER1` (`1` authorizes Tier-1 interception, default `0`).
+    /// `BARBATOS_GLIMMER_TIR_VISION=1` adds the `view_image` tool (default `0`).
     pub fn from_env(tier0: Arc<Tier0Engine>, worker_client: Option<Arc<TirWorkerClient>>) -> Self {
         let mode = std::env::var("BARBATOS_GLIMMER_TIR")
             .ok()
@@ -980,7 +1185,17 @@ impl GlimmerTirRuntime {
             tier0,
             worker_client,
             max_hops: MAX_TIR_HOPS_PER_TURN,
+            vision_url: std::env::var("BARBATOS_GLIMMER_TIR_VISION")
+                .ok()
+                .filter(|raw| parse_env_bool(raw, false))
+                .and_then(|_| vision_url_from_env()),
+            allowed_roots: Vec::new(),
         }
+    }
+
+    /// In-loop vision needs both the sandboxed worker (file access) and the vision sidecar.
+    fn view_image_enabled(&self) -> bool {
+        self.worker_client.is_some() && self.vision_url.is_some()
     }
 
     pub fn mode_str(&self) -> &'static str {
@@ -1016,30 +1231,19 @@ fn build_tir_session_config(tir: &GlimmerTirRuntime, req: &GlimmerChatRequest) -
         mode: tir.mode,
         tier1_authorized: tir.tier1_authorized,
         cwd: tir.cwd.clone(),
+        allowed_roots: tir.allowed_roots.clone(),
         client_tool_names,
         kv_rollback_enabled: false,
         kv_fold_enabled: false,
         fork_enabled: false,
         max_tir_calls: tir.max_hops.max(1),
+        view_image_enabled: tir.view_image_enabled(),
         ..TirSessionConfig::default()
     }
 }
 
 fn build_tir_fsm(tir: &GlimmerTirRuntime, req: &GlimmerChatRequest) -> TirSessionFsm {
     TirSessionFsm::new(build_tir_session_config(tir, req))
-}
-
-/// Declared ATEM parameter types for this request, taken from the exact tool
-/// definitions rendered into the prompt (client tools plus native TIR kernel
-/// tools when active). Feeds `GlimmerTirDetector::set_param_types` so a
-/// parameter declared `string` is never JSON-coerced by the ATEM parser.
-fn atem_param_types(
-    req: &GlimmerChatRequest,
-    choice: &GlimmerToolChoice,
-    tir: &GlimmerTirRuntime,
-) -> barbatos_tir::glimmer_tir::ToolParamTypes {
-    let tools = tools_for_render_with_tir(req, choice, Some(tir));
-    barbatos_tir::glimmer_tir::tool_param_types(&tools)
 }
 
 fn is_intercepted(decision: &TirDispatchDecision) -> bool {
@@ -1051,6 +1255,19 @@ fn is_intercepted(decision: &TirDispatchDecision) -> bool {
     )
 }
 
+/// Declared ATEM parameter types for this request's tools (schema-aware
+/// decoding: string-declared parameters stay strings). Feeds
+/// `GlimmerTirDetector::set_param_types` so the streaming detector parses
+/// tool calls with the same schema knowledge as the non-streaming path.
+fn atem_param_types(
+    req: &GlimmerChatRequest,
+    choice: &GlimmerToolChoice,
+    tir: &GlimmerTirRuntime,
+) -> barbatos_tir::glimmer_tir::ToolParamTypes {
+    let tools = tools_for_render_with_tir(req, choice, Some(tir));
+    barbatos_tir::glimmer_tir::tool_param_types(&tools)
+}
+
 /// Glimmer ATEM tool-output injection (chat_template.jinja `role == 'tool'`) built with
 /// Lane 3's canonical `format_tool_response`. Each tool message is
 /// `<|start|>tool {name}<|message|><tool_output name="{name}">\n{output}\n</tool_output><|eot|>`;
@@ -1060,7 +1277,14 @@ pub fn build_glimmer_tool_injection(outcomes: &[PassOutcome]) -> String {
     let mut out = String::new();
     let last = outcomes.len().saturating_sub(1);
     for (i, o) in outcomes.iter().enumerate() {
-        let piece = format_tool_response(&o.tool_name, &o.output);
+        // Match the chat template: tool output is escaped, so text such as `<|patch|>` in a
+        // file can never become a control token or an image slot without pixels.
+        let mut body = glimmer_esc(&o.output.replace(GLIMMER_IMAGE_SENTINEL, "[image]"));
+        if o.image_b64.is_some() {
+            body.push('\n');
+            body.push_str(GLIMMER_IMAGE_SENTINEL);
+        }
+        let piece = format_tool_response(&o.tool_name, &body);
         if i == last {
             out.push_str(&piece);
         } else {
@@ -1070,12 +1294,119 @@ pub fn build_glimmer_tool_injection(outcomes: &[PassOutcome]) -> String {
     out
 }
 
+/// Encode every `view_image` result of a finished TIR batch. Returns the token count of each
+/// image still attached (in outcome order) and their embedding rows. An image that cannot be
+/// encoded becomes a readable tool error, so the turn continues instead of dying.
+async fn encode_tir_images(
+    outcomes: &mut [PassOutcome],
+    tir: &GlimmerTirRuntime,
+    images_used: &mut usize,
+    telemetry_block: &mut String,
+) -> (Vec<usize>, Option<GlimmerVisionEmbeddings>) {
+    let mut counts = Vec::new();
+    let mut rows: Option<GlimmerVisionEmbeddings> = None;
+    for o in outcomes.iter_mut() {
+        let Some(b64) = o.image_b64.clone() else {
+            continue;
+        };
+        let encoded = match tir.vision_url.clone() {
+            _ if *images_used >= MAX_TIR_IMAGES_PER_TURN => Err(anyhow!(
+                "image limit reached ({MAX_TIR_IMAGES_PER_TURN} per turn)"
+            )),
+            None => Err(anyhow!("in-loop vision is off")),
+            Some(url) => {
+                let rows = ImageRowCache::shared().rows(&url, vec![b64]);
+                match tokio::time::timeout(TIR_IMAGE_ENCODE_TIMEOUT, rows).await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("vision encoding timed out")),
+                }
+            }
+        };
+        let attached = encoded.and_then(|(_, emb)| {
+            let count = emb.row_count();
+            match rows.as_mut() {
+                Some(r) => r.append(emb)?,
+                None => rows = Some(emb),
+            }
+            Ok(count)
+        });
+        match attached {
+            Ok(count) => {
+                *images_used += 1;
+                counts.push(count);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "view_image result could not be shown");
+                let short: String = e.to_string().chars().take(200).collect();
+                o.output = format!("ERROR: image could not be shown: {short}");
+                o.is_error = true;
+                o.image_b64 = None;
+                telemetry_block.push_str(&format!("\n[tir:view_image] {}\n", o.output));
+            }
+        }
+    }
+    (counts, rows)
+}
+
+/// Tokenize a TIR injection, expanding each attached image into its patch slots.
+fn tir_injection_tokens(
+    tokenizer: &GlimmerTokenizer,
+    injection: &str,
+    image_counts: &[usize],
+) -> Result<Vec<i32>> {
+    Ok(tokenizer
+        .encode_prompt_with_images(injection, image_counts)?
+        .into_iter()
+        .map(|t| t as i32)
+        .collect())
+}
+
+/// Add rows for images seen mid-turn after the rows the request already carried.
+fn append_tir_vision(
+    req: &mut GlimmerEngineRequest,
+    rows: Option<GlimmerVisionEmbeddings>,
+) -> Result<()> {
+    if let Some(rows) = rows {
+        match req.vision_embeddings.as_mut() {
+            Some(prior) => prior.append(rows)?,
+            None => req.vision_embeddings = Some(rows),
+        }
+    }
+    Ok(())
+}
+
 fn estimate_tir_tokens(decisions: &[TirDispatchDecision]) -> usize {
     let bytes: usize = decisions
         .iter()
         .map(|d| serde_json::to_string(d).map(|s| s.len()).unwrap_or(64))
         .sum();
     bytes.div_ceil(4)
+}
+
+/// Where a response lists the tool calls that ran inside the engine.
+const TIR_CALLS_FIELD: &str = "barbatos_tir_calls";
+/// Longest tool output repeated in that list.
+const TIR_CALL_OUTPUT_CHARS: usize = 2_000;
+
+/// One hop's tool calls as data. The marker in the reasoning text says the same, but the model
+/// can write text that looks like a marker.
+fn tir_calls_json(hop: usize, outcomes: &[PassOutcome]) -> Vec<Value> {
+    let calls = outcomes.iter().enumerate();
+    calls
+        .map(|(index, o)| {
+            json!({
+                "hop": hop,
+                "index": index,
+                "name": o.tool_name,
+                "summary": o.summary,
+                "tier": u8::from(!o.is_tier0),
+                "ok": !o.is_error,
+                "latency_ms": o.latency_ms,
+                "output": o.output.chars().take(TIR_CALL_OUTPUT_CHARS).collect::<String>(),
+                "output_chars": o.output.chars().count(),
+            })
+        })
+        .collect()
 }
 
 async fn run_tir_batch(
@@ -1353,6 +1684,11 @@ pub fn tools_for_render_with_tir(
                 out.push(val);
             }
         }
+        if tir.view_image_enabled() && !seen.contains(VIEW_IMAGE_TOOL_NAME) {
+            if let Ok(val) = serde_json::from_str::<Value>(VIEW_IMAGE_TOOL_SCHEMA) {
+                out.push(val);
+            }
+        }
     }
     out
 }
@@ -1474,7 +1810,14 @@ fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str
     } else {
         u
     };
-    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    // Megabytes per image, on every turn: only look for whitespace char by char if the text has
+    // something besides base64 in it.
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() | matches!(b, b'+' | b'/' | b'=');
+    let clean: String = if payload.bytes().fold(true, |ok, b| ok & is_b64(b)) {
+        payload.to_string()
+    } else {
+        payload.chars().filter(|c| !c.is_whitespace()).collect()
+    };
     if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return Err("unparseable image");
     }
@@ -1485,10 +1828,7 @@ fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str
     } else {
         0
     };
-    if !clean
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-    {
+    if !clean.bytes().fold(true, |ok, b| ok & is_b64(b)) {
         return Err("unparseable image");
     }
     let decoded_len = clean.len() / 4 * 3 - pad;
@@ -1742,17 +2082,17 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, HashMap<String, St
     Ok((status, headers, body))
 }
 
-/// POST `{"images_b64": [...], "max_image_tokens": N}` to the vision sidecar's
+/// POST `{"images_b64": [image], "max_image_tokens": N}` to the vision sidecar's
 /// `/v1/encode` endpoint and decode its `X-Vision-Counts` header + f32 body.
 fn vision_encode_sidecar(
     vision_url: &str,
-    images_b64: &[String],
+    image_b64: &str,
     max_image_tokens: usize,
-) -> Result<(Vec<usize>, Vec<f32>)> {
+) -> Result<GlimmerVisionEmbeddings> {
     let endpoint = format!("{}/v1/encode", vision_url.trim_end_matches('/'));
     let (host, port, path) = parse_http_url(&endpoint)?;
     let body = serde_json::to_vec(&json!({
-        "images_b64": images_b64,
+        "images_b64": [image_b64],
         "max_image_tokens": max_image_tokens,
     }))?;
     let addr = format!("{host}:{port}");
@@ -1792,8 +2132,11 @@ fn vision_encode_sidecar(
                 .with_context(|| format!("invalid X-Vision-Counts entry {t:?}"))?,
         );
     }
-    if counts.is_empty() {
-        bail!("vision sidecar returned an empty X-Vision-Counts header");
+    if counts.len() != 1 {
+        bail!(
+            "vision sidecar returned {} counts for one image",
+            counts.len()
+        );
     }
     let hidden = match headers.get("x-vision-hidden") {
         Some(v) => v
@@ -1833,7 +2176,7 @@ fn vision_encode_sidecar(
         .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
-    Ok((counts, floats))
+    GlimmerVisionEmbeddings::new(floats, hidden)
 }
 
 /// Build the template options for a request. Returns `(options, effort, thinking)`.
@@ -1852,14 +2195,14 @@ pub fn build_template_options(req: &GlimmerChatRequest) -> (GlimmerTemplateOptio
 /// Validate and translate an OpenAI chat request into a `GlimmerEngineRequest`.
 ///
 /// Returns `(engine_request, effort, thinking)`. Any inline images in the
-/// request are downgraded to `[image]` placeholders (this path is used by the
-/// JEPA decision probe and non-vision callers).
+/// request are downgraded to `[image]` placeholders.
+#[cfg(test)]
 pub fn translate_chat_request(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
     max_ctx: usize,
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
-    translate_chat_request_with_image_counts(req, tokenizer, max_ctx, &[])
+    translate_chat_request_with_image_counts(req, tokenizer, &EncodeLimit::tokens(max_ctx), &[])
 }
 
 /// Validate and translate an OpenAI chat request, expanding each inline image
@@ -1868,19 +2211,22 @@ pub fn translate_chat_request(
 pub fn translate_chat_request_with_image_counts(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
-    max_ctx: usize,
+    limit: &EncodeLimit,
     image_counts: &[usize],
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
-    translate_chat_request_with_image_counts_and_tir(req, tokenizer, max_ctx, image_counts, None)
+    translate_chat_request_with_image_counts_and_tir(req, tokenizer, limit, image_counts, None)
 }
 
+/// `limit.max_tokens` is the context size: a prompt that reaches it is refused, and encoding
+/// stops as soon as that is certain.
 pub fn translate_chat_request_with_image_counts_and_tir(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
-    max_ctx: usize,
+    limit: &EncodeLimit,
     image_counts: &[usize],
     tir: Option<&GlimmerTirRuntime>,
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
+    let max_ctx = limit.max_tokens;
     validate_messages(&req.messages)?;
     let tool_choice = normalize_tool_choice(req.tool_choice.as_ref())?;
     let (mut opts, effort, thinking) = build_template_options(req);
@@ -1954,22 +2300,25 @@ pub fn translate_chat_request_with_image_counts_and_tir(
         );
     }
     let rendered = tokenizer.render_chat_prompt_ext(&glimmer_messages, &opts)?;
-    let prompt_u32 = if image_counts.is_empty() {
+    let encoded = if image_counts.is_empty() {
         // Downgrade any sentinel cleanly for non-vision/probe callers.
         let downgraded = rendered.replace(GLIMMER_IMAGE_SENTINEL, "[image]");
-        tokenizer.encode_prompt(&downgraded)
+        tokenizer
+            .encode_prompt_limited(&downgraded, limit)
+            .map_err(anyhow::Error::from)
     } else {
-        tokenizer.encode_prompt_with_images(&rendered, image_counts)?
+        tokenizer.encode_prompt_with_images_limited(&rendered, image_counts, limit)
     };
+    let prompt_u32 = encoded.map_err(|e| match e.downcast_ref::<EncodeStop>() {
+        // The full length is unknown: encoding stopped here. Clients look for the words
+        // "prompt length" and "max_ctx" to recognise a prompt that is too long.
+        Some(EncodeStop::TooLong { at_least }) => {
+            anyhow!("prompt length of at least {at_least} exceeds max_ctx {max_ctx}")
+        }
+        _ => e,
+    })?;
     if prompt_u32.is_empty() {
         anyhow::bail!("rendered prompt tokenized to 0 tokens");
-    }
-    if prompt_u32.len() >= max_ctx {
-        anyhow::bail!(
-            "prompt length {} exceeds max_ctx {}",
-            prompt_u32.len(),
-            max_ctx
-        );
     }
     let prompt_tokens: Vec<i32> = prompt_u32.into_iter().map(|t| t as i32).collect();
 
@@ -2095,6 +2444,9 @@ pub fn translate_chat_request_with_image_counts_and_tir(
             thinking,
             pre_opened_recipient: opts.pre_opened_recipient(),
             vision_embeddings: None,
+            overlay_id: 0,
+            overlay_tag: None,
+            end_turn: Arc::default(),
         },
         effort,
         thinking,
@@ -2312,6 +2664,70 @@ fn filter_glimmer_stop_piece(
     (emit, false)
 }
 
+/// Ends the visible answer at the first `stop` string, which may arrive in several pieces.
+/// Reasoning and tool calls are not searched.
+struct StopFilter {
+    stops: Vec<String>,
+    /// Text held back because it could be the start of a stop string.
+    held: String,
+    hit: bool,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        Self {
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            held: String::new(),
+            hit: false,
+        }
+    }
+
+    fn filter(&mut self, events: Vec<GlimmerParseEvent>) -> Vec<GlimmerParseEvent> {
+        if self.stops.is_empty() {
+            return events;
+        }
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            if self.hit {
+                break;
+            }
+            match ev {
+                // Both kinds reach the client as `content`.
+                GlimmerParseEvent::ContentDelta(s) | GlimmerParseEvent::CommentaryDelta(s) => {
+                    let (text, hit) = filter_glimmer_stop_piece(&mut self.held, &s, &self.stops);
+                    self.hit = hit;
+                    if !text.is_empty() {
+                        out.push(GlimmerParseEvent::ContentDelta(text));
+                    }
+                }
+                other => {
+                    out.extend(self.flush());
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
+    /// Text still held back once no more of the answer follows.
+    fn flush(&mut self) -> Option<GlimmerParseEvent> {
+        let held = std::mem::take(&mut self.held);
+        (!held.is_empty()).then_some(GlimmerParseEvent::ContentDelta(held))
+    }
+}
+
+/// The engine's next event, or `None` as soon as the client goes away.
+async fn next_event(
+    rx: &mut mpsc::UnboundedReceiver<GlimmerEngineEvent>,
+    client: &mpsc::UnboundedSender<String>,
+) -> Option<GlimmerEngineEvent> {
+    tokio::select! {
+        biased;
+        () = client.closed() => None,
+        ev = rx.recv() => ev,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JEPA hidden probe + decision gate (mirrors server/probe.rs & server/chat.rs)
 // ---------------------------------------------------------------------------
@@ -2474,9 +2890,69 @@ fn extract_glimmer_auth_pairs(
 
 struct GlimmerRequestAuth {
     tier1_authorized: bool,
+    /// Kernel control (overlays, decision gate). A remote worker's token never grants it.
+    control_authorized: bool,
     tir_mode: TirMode,
     cwd: Option<String>,
     scope: String,
+    remote_worker: Option<Arc<RemoteTirWorker>>,
+}
+
+impl GlimmerRequestAuth {
+    fn guest() -> Self {
+        Self {
+            tier1_authorized: false,
+            control_authorized: false,
+            tir_mode: TirMode::Off,
+            cwd: None,
+            scope: "guest".to_string(),
+            remote_worker: None,
+        }
+    }
+}
+
+/// A request that names a remote worker is judged by that worker's token alone. Anything
+/// short of a full pass leaves TIR off for the request, so its tool calls go to the outer
+/// harness: a call meant for the other machine must never run on the engine host's worker.
+fn resolve_remote_worker_auth(
+    state: &GlimmerRouterState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> GlimmerRequestAuth {
+    let mut names = headers.get_all(TIR_WORKER_HEADER).iter();
+    let name = match (names.next().map(|v| v.to_str()), names.next()) {
+        (Some(Ok(n)), None) => n.trim().to_ascii_lowercase(),
+        _ => {
+            tracing::warn!(peer = ?peer, "refusing repeated or unreadable x-barbatos-tir-worker");
+            return GlimmerRequestAuth::guest();
+        }
+    };
+    let Some(worker) = state.remote_workers.iter().find(|w| w.name == name) else {
+        tracing::warn!(peer = ?peer, "refusing unknown x-barbatos-tir-worker name");
+        return GlimmerRequestAuth::guest();
+    };
+    let Ok(pairs) = extract_glimmer_auth_pairs(headers) else {
+        return GlimmerRequestAuth::guest();
+    };
+    match worker.gate.authorize(peer.map(|p| p.ip()), pairs) {
+        AuthDecision::Authorized {
+            requested_mode,
+            cwd,
+            scope,
+            ..
+        } => GlimmerRequestAuth {
+            tier1_authorized: true,
+            control_authorized: false,
+            tir_mode: requested_mode.unwrap_or(state.tir.mode),
+            cwd,
+            scope,
+            remote_worker: Some(Arc::clone(worker)),
+        },
+        AuthDecision::Denied { reason } => {
+            tracing::warn!(peer = ?peer, worker = %worker.name, reason = reason.as_str(), "remote worker request denied");
+            GlimmerRequestAuth::guest()
+        }
+    }
 }
 
 fn resolve_glimmer_request_auth(
@@ -2484,6 +2960,9 @@ fn resolve_glimmer_request_auth(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
 ) -> GlimmerRequestAuth {
+    if headers.contains_key(TIR_WORKER_HEADER) {
+        return resolve_remote_worker_auth(state, peer, headers);
+    }
     let header_mode = headers
         .get("x-basalt-tir")
         .and_then(|v| v.to_str().ok())
@@ -2524,15 +3003,18 @@ fn resolve_glimmer_request_auth(
     }
     GlimmerRequestAuth {
         tier1_authorized,
+        control_authorized: tier1_authorized,
         tir_mode,
         cwd,
         scope,
+        remote_worker: None,
     }
 }
 
 /// Score the prompt with the Glimmer decision probe. Returns `(p_direct, enforced)`.
 async fn run_glimmer_decision_probe(
     engine: &Arc<dyn GlimmerSessionEngine>,
+    prompt_work: &PromptWork,
     pw: &'static ProbeWeights,
     req: &mut GlimmerChatRequest,
     enforce: bool,
@@ -2544,7 +3026,17 @@ async fn run_glimmer_decision_probe(
     probe_req.thinking = None;
     probe_req.enable_thinking = None;
     probe_req.chat_template_kwargs = None;
-    let engine_req = translate_chat_request(&probe_req, engine.tokenizer(), engine.max_ctx())
+    let eng = Arc::clone(engine);
+    let engine_req = prompt_work
+        .run(request_text_bytes(&probe_req), move |cancelled| {
+            let limit = EncodeLimit {
+                max_tokens: eng.max_ctx(),
+                cancelled,
+            };
+            translate_chat_request_with_image_counts(&probe_req, eng.tokenizer(), &limit, &[])
+        })
+        .await
+        .ok()?
         .ok()?
         .0;
     let max_probe_toks = decision_probe_max_tokens(engine.max_ctx());
@@ -2586,12 +3078,145 @@ struct HiddenProbeReq {
 // Axum router & endpoints
 // ---------------------------------------------------------------------------
 
+/// How long a worker ping may take. Short, because callers give `/health` about a second.
+const WORKER_PING_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long the answer to a ping is reused.
+const WORKER_PING_EVERY: Duration = Duration::from_secs(10);
+
+/// Asks the tool worker whether it is alive. A configured worker may have stopped.
+struct WorkerCheck {
+    /// Not the client that runs tools: long calls can use up all of its connections.
+    client: Option<TirWorkerClient>,
+    timeout: Duration,
+    last: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl WorkerCheck {
+    fn new(tir: &GlimmerTirRuntime) -> Self {
+        let config = tir.worker_client.as_ref().map(|c| c.config().clone());
+        Self {
+            client: config.map(TirWorkerClient::new),
+            timeout: WORKER_PING_TIMEOUT,
+            last: Default::default(),
+        }
+    }
+
+    async fn connected(&self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let mut last = self.last.lock().await;
+        if let Some((_, up)) = last.filter(|(at, _)| at.elapsed() < WORKER_PING_EVERY) {
+            return up;
+        }
+        let ping = tokio::time::timeout(self.timeout, client.ping()).await;
+        let up = matches!(ping, Ok(Ok(_)));
+        if !up && last.is_none_or(|(_, was_up)| was_up) {
+            tracing::warn!("the TIR tool worker does not answer");
+        }
+        *last = Some((Instant::now(), up));
+        up
+    }
+}
+
 #[derive(Clone)]
 struct GlimmerRouterState {
     engine: Arc<dyn GlimmerSessionEngine>,
     security_gate: Arc<TirSecurityGate>,
+    worker_check: Arc<WorkerCheck>,
     tir: GlimmerTirRuntime,
+    remote_workers: Arc<Vec<Arc<RemoteTirWorker>>>,
+    prompt_work: PromptWork,
     embeddings: Arc<crate::embeddings::EmbeddingsLane>,
+}
+
+/// Requests with less text than this are prepared right on the async thread: about 8,000 tokens,
+/// one or two milliseconds.
+const INLINE_PROMPT_BYTES: usize = 32 * 1024;
+/// Text beyond this fits no ordinary chat, so it waits in its own line.
+const HUGE_PROMPT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Runs template rendering and tokenising of large requests off the async threads, a few at a
+/// time, so that they cannot hold up everybody else.
+#[derive(Clone)]
+struct PromptWork {
+    large: Arc<Semaphore>,
+    /// Its own line, so that ordinary long chats do not wait behind bodies of many megabytes.
+    huge: Arc<Semaphore>,
+}
+
+/// Sets the flag when the waiting request goes away, because a blocking task cannot be aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl PromptWork {
+    fn new() -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Self {
+            large: Arc::new(Semaphore::new((cores / 3).clamp(2, 8))),
+            huge: Arc::new(Semaphore::new((cores / 8).clamp(1, 3))),
+        }
+    }
+
+    /// Run `work`, which should give up when its flag is set. An error means that it panicked.
+    async fn run<T: Send + 'static>(
+        &self,
+        text_bytes: usize,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> Result<T> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if text_bytes < INLINE_PROMPT_BYTES {
+            return Ok(work(&cancelled));
+        }
+        let line = if text_bytes < HUGE_PROMPT_BYTES {
+            &self.large
+        } else {
+            &self.huge
+        };
+        let permit = Arc::clone(line).acquire_owned().await?;
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        tokio::task::spawn_blocking(move || {
+            // Held until the work really ends, also when nobody waits for it any more.
+            let _permit = permit;
+            work(&cancelled)
+        })
+        .await
+        .context("prompt preparation failed")
+    }
+}
+
+/// Rough size of the text in a JSON value.
+fn value_text_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(|v| 2 + value_text_bytes(v)).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| 4 + k.len() + value_text_bytes(v))
+            .sum(),
+        _ => 4,
+    }
+}
+
+/// Rough size of the text a chat request puts into its prompt.
+fn request_text_bytes(req: &GlimmerChatRequest) -> usize {
+    let tools = req.tools.iter().flatten();
+    req.messages.iter().chain(tools).map(value_text_bytes).sum()
+}
+
+fn prompt_work_failed(e: &anyhow::Error) -> (StatusCode, Json<Value>) {
+    tracing::error!(error = ?e, "glimmer prompt preparation failed");
+    openai_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "internal_error",
+        "preparing the prompt failed",
+    )
 }
 
 /// Router with TIR interception disabled (GPU-free tests / plain OpenAI proxy).
@@ -2609,10 +3234,39 @@ pub fn build_glimmer_router_with_gate(
     security_gate: Arc<TirSecurityGate>,
     tir: GlimmerTirRuntime,
 ) -> Router {
-    let state = GlimmerRouterState {
+    build_glimmer_router_with_workers(engine, security_gate, tir, Vec::new())
+}
+
+/// Router that also knows the named remote tool workers a request may select.
+pub fn build_glimmer_router_with_workers(
+    engine: Arc<dyn GlimmerSessionEngine>,
+    security_gate: Arc<TirSecurityGate>,
+    tir: GlimmerTirRuntime,
+    remote_workers: Vec<Arc<RemoteTirWorker>>,
+) -> Router {
+    glimmer_router(
         engine,
         security_gate,
         tir,
+        remote_workers,
+        PromptWork::new(),
+    )
+}
+
+fn glimmer_router(
+    engine: Arc<dyn GlimmerSessionEngine>,
+    security_gate: Arc<TirSecurityGate>,
+    tir: GlimmerTirRuntime,
+    remote_workers: Vec<Arc<RemoteTirWorker>>,
+    prompt_work: PromptWork,
+) -> Router {
+    let state = GlimmerRouterState {
+        engine,
+        security_gate,
+        worker_check: Arc::new(WorkerCheck::new(&tir)),
+        tir,
+        remote_workers: Arc::new(remote_workers),
+        prompt_work,
         embeddings: Arc::new(crate::embeddings::EmbeddingsLane::from_env()),
     };
     let mut router = Router::new()
@@ -2621,6 +3275,19 @@ pub fn build_glimmer_router_with_gate(
         .route("/v1/models", get(handle_models))
         .route("/v1/telemetry", get(handle_telemetry))
         .route("/v1/hidden", post(handle_hidden_probe))
+        .route("/v1/rsi/overlays", get(handle_list_overlays))
+        .route("/v1/rsi/overlays/load", post(handle_load_overlay))
+        .route("/v1/rsi/overlays/rollback", post(handle_rollback_overlay))
+        .route("/v1/rsi/overlays/:id/promote", post(handle_promote_overlay))
+        .route(
+            "/v1/rsi/overlays/:id/rollback",
+            post(handle_rollback_overlay_id),
+        )
+        .route(
+            "/v1/rsi/overlays/:id/pin",
+            post(handle_pin_overlay).delete(handle_unpin_overlay),
+        )
+        .route("/v1/rsi/overlays/:id", delete(handle_unload_overlay))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/embeddings", post(handle_embeddings_glimmer))
         .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
@@ -2636,29 +3303,37 @@ fn health_payload(
     worker_connected: bool,
     jepa_probe_loaded: bool,
 ) -> Value {
-    health_ok_json(
-        t.ok,
-        "muse_glimmer",
-        &t.model,
-        json!({
-            "build_git_sha": t.build_git_sha,
-            "ablation_rank": t.ablation_rank,
-            "ablation_recipe": t.ablation_recipe,
-            "ablation_enabled": t.ablation_enabled,
-            "max_slots": t.max_slots,
-            "max_ctx": t.max_ctx,
-            "active_turns": t.sessions.active_turns,
-            "decoding_turns": t.sessions.decoding_turns,
-            "prefilling_turns": t.sessions.prefilling_turns,
-            "kv_format": t.kv_format,
-            "dflash2_loaded": t.dflash2_loaded,
-            "graphs_enabled": t.graphs_enabled,
-            "tir_mode": t.tir_mode,
-            "tir_worker_connected": worker_connected,
-            "jepa_probe_loaded": jepa_probe_loaded,
-            "vision_enabled": t.vision_enabled,
-        }),
-    )
+    let tok_s_history: Vec<f64> = t.tok_s_history.iter().map(|v| round4(*v)).collect();
+    let mut extra = json!({
+        "build_git_sha": t.build_git_sha,
+        "ablation_rank": t.ablation_rank,
+        "ablation_recipe": t.ablation_recipe,
+        "ablation_enabled": t.ablation_enabled,
+        "max_slots": t.max_slots,
+        "max_ctx": t.max_ctx,
+        "active_turns": t.sessions.active_turns,
+        "decoding_turns": t.sessions.decoding_turns,
+        "prefilling_turns": t.sessions.prefilling_turns,
+        "waiting_turns": t.sessions.waiting_turns,
+        "kv_format": t.kv_format,
+        "dflash2_loaded": t.dflash2_loaded,
+        "graphs_enabled": t.graphs_enabled,
+        "tir_mode": t.tir_mode,
+        "tir_worker_connected": worker_connected,
+        "jepa_probe_loaded": jepa_probe_loaded,
+        "vision_enabled": t.vision_enabled,
+        "tok_s": round4(t.tok_s),
+        "tok_s_history": tok_s_history,
+    });
+    if t.kv_paged {
+        extra["kv_mapped_mib"] = json!(t.kv_mapped_mib);
+        extra["kv_reclaimed_chats"] = json!(t.kv_reclaimed_chats);
+    }
+    // Left out until a turn has produced text.
+    if let Some(ms) = t.ttft_ms {
+        extra["ttft_ms"] = json!(round4(ms));
+    }
+    health_ok_json(t.ok, "muse_glimmer", &t.model, extra)
 }
 
 async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
@@ -2666,11 +3341,25 @@ async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
     t.vision_enabled = vision_url_from_env().is_some();
-    Json(health_payload(
+    let mut payload = health_payload(
         &t,
-        state.tir.worker_client.is_some(),
+        state.worker_check.connected().await,
         load_glimmer_probe_weights().is_some(),
-    ))
+    );
+    payload["tir_vision"] = json!(state.tir.view_image_enabled());
+    Json(payload)
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075), shared logic with the
+/// generic router: see crate::embeddings::handle_embeddings.
+async fn handle_embeddings_glimmer(
+    State(state): State<GlimmerRouterState>,
+    Json(req): Json<crate::embeddings::EmbeddingsRequest>,
+) -> std::result::Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
+    crate::embeddings::handle_embeddings(Arc::clone(&state.embeddings), req)
+        .await
+        .map(Json)
+        .map_err(|(s, v)| (s, Json(v)))
 }
 
 async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
@@ -2706,18 +3395,6 @@ async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
         "object": "list",
         "data": data,
     }))
-}
-
-/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075), shared logic with the
-/// generic router: see crate::embeddings::handle_embeddings.
-async fn handle_embeddings_glimmer(
-    State(state): State<GlimmerRouterState>,
-    Json(req): Json<crate::embeddings::EmbeddingsRequest>,
-) -> std::result::Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
-    crate::embeddings::handle_embeddings(Arc::clone(&state.embeddings), req)
-        .await
-        .map(Json)
-        .map_err(|(s, v)| (s, Json(v)))
 }
 
 /// Local loopback `/v1/telemetry` reads are allowed when no kernel token is configured
@@ -2764,27 +3441,32 @@ async fn handle_telemetry(
         require_control_auth(&state.security_gate, peer_addr, &headers)?;
     }
     let mut t = state.engine.telemetry().finalize();
+    (
+        t.prompt_ckpt_saved,
+        t.prompt_ckpt_restored,
+        t.prompt_ckpt_tokens_saved,
+    ) = barbatos_core::glimmer::executor::prompt_checkpoint_counts();
     t.tir_enabled = state.tir.enabled;
     t.tir_mode = state.tir.mode_str().to_string();
-    t.tir_worker_connected = state.tir.worker_client.is_some();
+    t.tir_worker_connected = state.worker_check.connected().await;
     t.jepa_probe_loaded = load_glimmer_probe_weights().is_some();
     t.vision_enabled = vision_url_from_env().is_some();
     Ok(Json(t))
 }
 
-/// Diagnostic JEPA `/v1/hidden` endpoint: one forward pass over the prompt on a
-/// temporary slot, returning the next-token top-k and the final pre-LM-head
-/// hidden state at the last token. Control-plane auth required.
-async fn handle_hidden_probe(
-    State(state): State<GlimmerRouterState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    Json(req): Json<HiddenProbeReq>,
-) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let peer_addr = peer.map(|c| c.0);
-    require_control_auth(&state.security_gate, peer_addr, &headers)?;
-    let tokens: Vec<u32> = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
-        state.engine.tokenizer().encode(p, true)
+/// Tokens of a `/v1/hidden` request, refused when there are more than `limit`.
+fn hidden_probe_tokens(
+    req: &HiddenProbeReq,
+    tokenizer: &GlimmerTokenizer,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> std::result::Result<Vec<u32>, (StatusCode, Json<Value>)> {
+    let encode_limit = EncodeLimit {
+        max_tokens: limit + 1,
+        cancelled,
+    };
+    let encoded = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        tokenizer.encode_prompt_limited(p, &encode_limit)
     } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
         validate_messages(msgs).map_err(|e| {
             openai_error(
@@ -2816,21 +3498,18 @@ async fn handle_hidden_probe(
                 preserve_thinking: false,
             },
         );
-        state.engine.tokenizer().encode_prompt(
-            &state
-                .engine
-                .tokenizer()
-                .render_chat_prompt_ext(&glimmer_msgs, &opts)
-                .map_err(|e| {
-                    openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        "render_failed",
-                        format!("failed to render chat messages: {e}"),
-                    )
-                })?
-                .replace(GLIMMER_IMAGE_SENTINEL, "[image]"),
-        )
+        let rendered = tokenizer
+            .render_chat_prompt_ext(&glimmer_msgs, &opts)
+            .map_err(|e| {
+                openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "render_failed",
+                    format!("failed to render chat messages: {e}"),
+                )
+            })?
+            .replace(GLIMMER_IMAGE_SENTINEL, "[image]");
+        tokenizer.encode_prompt_limited(&rendered, &encode_limit)
     } else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -2839,6 +3518,20 @@ async fn handle_hidden_probe(
             "provide either `prompt` (raw text) or `messages` (chat turns)",
         ));
     };
+    let tokens = encoded.map_err(|stop| {
+        let message = match stop {
+            EncodeStop::TooLong { at_least } => {
+                format!("prompt is at least {at_least} tokens; the probe limit is {limit} tokens")
+            }
+            EncodeStop::Cancelled => stop.to_string(),
+        };
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_too_long",
+            message,
+        )
+    })?;
     if tokens.is_empty() {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -2847,21 +3540,38 @@ async fn handle_hidden_probe(
             "prompt tokenized to zero tokens",
         ));
     }
-    let limit = state.engine.max_ctx().saturating_sub(64);
-    if tokens.len() > limit {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "prompt_too_long",
-            format!(
-                "prompt is {} tokens; the probe limit is {} tokens",
-                tokens.len(),
-                limit
-            ),
-        ));
-    }
+    Ok(tokens)
+}
+
+/// Diagnostic JEPA `/v1/hidden` endpoint: one forward pass over the prompt on a
+/// temporary slot, returning the next-token top-k and the final pre-LM-head
+/// hidden state at the last token. Control-plane auth required.
+async fn handle_hidden_probe(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<HiddenProbeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
     let k = req.k.unwrap_or(8).clamp(1, 64);
     let include_hidden = req.include_hidden.unwrap_or(true);
+    let text_bytes = req.prompt.as_ref().map_or(0, String::len)
+        + req
+            .messages
+            .iter()
+            .flatten()
+            .map(value_text_bytes)
+            .sum::<usize>();
+    let engine = Arc::clone(&state.engine);
+    let tokens = state
+        .prompt_work
+        .run(text_bytes, move |cancelled| {
+            let limit = engine.max_ctx().saturating_sub(64);
+            hidden_probe_tokens(&req, engine.tokenizer(), limit, cancelled)
+        })
+        .await
+        .map_err(|e| prompt_work_failed(&e))??;
     let prompt_tokens = tokens.len();
     let probe_ids: Vec<i32> = tokens.into_iter().map(|t| t as i32).collect();
     let engine = Arc::clone(&state.engine);
@@ -2914,6 +3624,356 @@ async fn handle_hidden_probe(
     Ok(Json(out))
 }
 
+// ---------------------------------------------------------------------------
+// Live Dense LoRA RSI Overlay Endpoints (/v1/rsi/overlays*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GlimmerLoadOverlayReq {
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct GlimmerOverlayPinReq {
+    holder: String,
+}
+
+/// Mirror `server/auth.rs::validate_overlay_path` for Glimmer standalone routes.
+fn validate_overlay_path(raw: &Path) -> std::result::Result<PathBuf, &'static str> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') {
+        return Err("overlay path must be non-empty");
+    }
+    if barbatos_tir::is_denied_sensitive_path(&raw_str) {
+        return Err("overlay path is denied by sensitive-path policy");
+    }
+
+    let canon = std::fs::canonicalize(raw)
+        .map_err(|_| "overlay path does not exist or cannot be resolved")?;
+    let canon_str = canon.to_string_lossy();
+    if barbatos_tir::is_denied_sensitive_path(&canon_str) {
+        return Err("overlay path resolves to a denied sensitive path");
+    }
+
+    let meta = std::fs::metadata(&canon).map_err(|_| "overlay path metadata unavailable")?;
+    if !meta.is_file() {
+        return Err("overlay path must reference a regular file");
+    }
+
+    if let Ok(root_env) = std::env::var("BARBATOS_OVERLAY_ROOT") {
+        let trimmed = root_env.trim();
+        if !trimmed.is_empty() {
+            let root_canon = std::fs::canonicalize(trimmed)
+                .map_err(|_| "configured BARBATOS_OVERLAY_ROOT cannot be resolved")?;
+            if !canon.starts_with(&root_canon) {
+                return Err("overlay path is outside BARBATOS_OVERLAY_ROOT");
+            }
+            return Ok(canon);
+        }
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        if let Ok(p) = std::fs::canonicalize(home) {
+            allowed_roots.push(p);
+        }
+    }
+    if std::env::var("BARBATOS_ALLOW_TMP_OVERLAY").as_deref() == Ok("1") {
+        if let Ok(p) = std::fs::canonicalize(std::env::temp_dir()) {
+            allowed_roots.push(p);
+        }
+        if let Ok(p) = std::fs::canonicalize("/tmp") {
+            if !allowed_roots.contains(&p) {
+                allowed_roots.push(p);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(p) = std::fs::canonicalize(cwd) {
+            if !allowed_roots.contains(&p) {
+                allowed_roots.push(p);
+            }
+        }
+    }
+
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err("overlay path is outside allowed directories");
+    }
+    Ok(canon)
+}
+
+async fn handle_list_overlays(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let overlays = tokio::task::spawn_blocking(move || eng.list_rsi_overlays())
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "failed to list Glimmer RSI overlays",
+            )
+        })?;
+    Ok(Json(json!({
+        "model": state.engine.model_id(),
+        "arch": "muse_glimmer",
+        "overlays": overlays,
+    })))
+}
+
+async fn handle_load_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<GlimmerLoadOverlayReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let raw_path = req.path;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || {
+        let canon = validate_overlay_path(&raw_path)
+            .map_err(|msg| (StatusCode::BAD_REQUEST, "invalid_overlay_path", msg.to_string()))?;
+        eng.load_rsi_overlay(&canon).map_err(|e| {
+            tracing::warn!(error = %e, path = %canon.display(), "failed to load Glimmer BARBRSI3 overlay");
+            (
+                StatusCode::BAD_REQUEST,
+                "overlay_load_failed",
+                format!("failed to load Glimmer RSI overlay: {e}"),
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "internal_error",
+            "internal error loading Glimmer RSI overlay",
+        )
+    })?;
+
+    match res {
+        Ok(info) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "arch": "muse_glimmer",
+            "overlay": info,
+        }))),
+        Err((status, code, msg)) => Err(openai_error(status, "invalid_request_error", code, msg)),
+    }
+}
+
+async fn handle_promote_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.promote_rsi_overlay(id))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error promoting Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "promoted": id,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_promote_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_rollback_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.rollback_rsi_overlay(None))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error rolling back Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(prev) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "previous_overlay_id": prev,
+            "active_overlay_id": 0,
+            "active_overlay": 0,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_rollback_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_rollback_overlay_id(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.rollback_rsi_overlay(Some(id)))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error rolling back Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(prev) => Ok(Json(json!({
+            "ok": true,
+            "model": state.engine.model_id(),
+            "rolled_back": id,
+            "previous_overlay_id": prev,
+            "active_overlay_id": 0,
+            "active_overlay": 0,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_rollback_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_pin_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(body): Json<GlimmerOverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let holder = body.holder.clone();
+    let res = tokio::task::spawn_blocking(move || eng.pin_rsi_overlay(id, &holder))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error pinning Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "pinned": id,
+            "holder": body.holder,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_pin_failed",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn handle_unpin_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(body): Json<GlimmerOverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let holder = body.holder.clone();
+    let removed = tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(id, &holder))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error unpinning Glimmer RSI overlay",
+            )
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "unpinned": id,
+        "holder": body.holder,
+        "removed": removed,
+    })))
+}
+
+async fn handle_unload_overlay(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.unload_rsi_overlay(id))
+        .await
+        .map_err(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "internal error unloading Glimmer RSI overlay",
+            )
+        })?;
+    match res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "unloaded": id,
+        }))),
+        Err(e) => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "overlay_unload_failed",
+            e.to_string(),
+        )),
+    }
+}
+
 async fn handle_chat_completions(
     State(state): State<GlimmerRouterState>,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -2927,7 +3987,56 @@ async fn handle_chat_completions(
     request_tir.enabled = auth.tir_mode != TirMode::Off;
     request_tir.tier1_authorized = auth.tier1_authorized;
     request_tir.cwd = auth.cwd.clone();
+    if let Some(worker) = auth.remote_worker.as_ref() {
+        if request_tir.enabled && worker.check.connected().await {
+            // Tool calls for this request run on the other machine, inside its root.
+            request_tir.worker_client = Some(Arc::clone(&worker.client));
+            request_tir.allowed_roots = vec![worker.root.clone()];
+            if request_tir.cwd.is_none() {
+                request_tir.cwd = Some(worker.root.to_string_lossy().into_owned());
+            }
+        } else {
+            // Unreachable worker: no in-loop tools at all, so every call goes to the client.
+            request_tir.mode = TirMode::Off;
+            request_tir.enabled = false;
+            request_tir.tier1_authorized = false;
+            request_tir.worker_client = None;
+        }
+    }
     let _ = &auth.scope;
+
+    // ---- Dense LoRA overlay routing (X-Barbatos-Overlay: <tag>) ----------------------
+    let overlay_tag = headers
+        .get("x-barbatos-overlay")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if overlay_tag.is_some()
+        && state.security_gate.is_configured()
+        && !auth.control_authorized
+        && std::env::var("BARBATOS_ALLOW_PUBLIC_OVERLAY").as_deref() != Ok("1")
+    {
+        tracing::warn!(peer = ?peer_addr, "denying unauthenticated x-barbatos-overlay");
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "overlay_auth_required",
+            "x-barbatos-overlay requires kernel control authentication",
+        )
+        .into_response();
+    }
+    let resolved_overlay_id = match state.engine.resolve_overlay_id(overlay_tag.as_deref()) {
+        Ok(id) => id,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unknown_overlay",
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
 
     // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
     // shadow  = score the prompt and log the predicted action, behavior unchanged
@@ -2935,7 +4044,7 @@ async fn handle_chat_completions(
     if let Some(mode) = decision_gate_mode(&headers) {
         let allow_public_gate =
             std::env::var("BARBATOS_ALLOW_PUBLIC_DECISION_GATE").as_deref() == Ok("1");
-        if state.security_gate.is_configured() && !auth.tier1_authorized && !allow_public_gate {
+        if state.security_gate.is_configured() && !auth.control_authorized && !allow_public_gate {
             tracing::warn!(
                 peer = ?peer_addr,
                 mode = %mode,
@@ -2951,8 +4060,15 @@ async fn handle_chat_completions(
         }
         match load_glimmer_probe_weights() {
             Some(pw) => {
-                if let Some((p_direct, enforced)) =
-                    run_glimmer_decision_probe(&state.engine, pw, &mut req, mode == "enforce").await
+                let enforce = mode == "enforce";
+                if let Some((p_direct, enforced)) = run_glimmer_decision_probe(
+                    &state.engine,
+                    &state.prompt_work,
+                    pw,
+                    &mut req,
+                    enforce,
+                )
+                .await
                 {
                     let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
                     tracing::info!(
@@ -2992,19 +4108,10 @@ async fn handle_chat_completions(
             )
             .into_response();
         };
-        let images_for_sidecar = extracted_images_b64.clone();
-        let url_for_sidecar = vision_url.clone();
-        let sidecar = tokio::task::spawn_blocking(move || {
-            vision_encode_sidecar(
-                &url_for_sidecar,
-                &images_for_sidecar,
-                GLIMMER_VISION_MAX_IMAGE_TOKENS,
-            )
-        })
-        .await;
-        let (counts, floats) = match sidecar {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
+        let images = extracted_images_b64.into_iter().map(Arc::from).collect();
+        let (counts, emb) = match ImageRowCache::shared().rows(&vision_url, images).await {
+            Ok(v) => v,
+            Err(e) => {
                 tracing::warn!(error = %e, url = %vision_url, "glimmer vision sidecar failed");
                 return openai_error(
                     StatusCode::BAD_GATEWAY,
@@ -3014,40 +4121,34 @@ async fn handle_chat_completions(
                 )
                 .into_response();
             }
-            Err(e) => {
-                tracing::error!(error = %e, "glimmer vision sidecar task failed");
-                return openai_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "vision_sidecar_unavailable",
-                    "vision sidecar task failed",
-                )
-                .into_response();
-            }
-        };
-        let emb = match GlimmerVisionEmbeddings::new(floats, GLIMMER_VISION_HIDDEN) {
-            Ok(v) => v,
-            Err(e) => {
-                return openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "vision_sidecar_malformed",
-                    format!("vision sidecar returned malformed embeddings: {e}"),
-                )
-                .into_response();
-            }
         };
         image_counts = counts;
         vision_embeddings = Some(emb);
     }
 
-    let (mut engine_req, effort, _thinking) = match translate_chat_request_with_image_counts_and_tir(
-        &req,
-        state.engine.tokenizer(),
-        state.engine.max_ctx(),
-        &image_counts,
-        Some(&request_tir),
-    ) {
+    let engine = Arc::clone(&state.engine);
+    let prepared = state
+        .prompt_work
+        .run(request_text_bytes(&req), move |cancelled| {
+            let limit = EncodeLimit {
+                max_tokens: engine.max_ctx(),
+                cancelled,
+            };
+            let translated = translate_chat_request_with_image_counts_and_tir(
+                &req,
+                engine.tokenizer(),
+                &limit,
+                &image_counts,
+                Some(&request_tir),
+            );
+            (translated, req, request_tir)
+        })
+        .await;
+    let (translated, req, request_tir) = match prepared {
+        Ok(v) => v,
+        Err(e) => return prompt_work_failed(&e).into_response(),
+    };
+    let (mut engine_req, effort, _thinking) = match translated {
         Ok(v) => v,
         Err(e) => {
             return openai_error(
@@ -3060,6 +4161,8 @@ async fn handle_chat_completions(
         }
     };
     engine_req.vision_embeddings = vision_embeddings;
+    engine_req.overlay_id = resolved_overlay_id;
+    engine_req.overlay_tag = overlay_tag;
 
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
@@ -3080,7 +4183,7 @@ async fn handle_chat_completions(
     } else {
         None
     };
-    let stops = engine_req.stop.clone();
+    let mut stop = StopFilter::new(&engine_req.stop);
 
     let mut rx = match state.engine.submit(engine_req.clone()) {
         Ok(rx) => rx,
@@ -3099,6 +4202,8 @@ async fn handle_chat_completions(
         let mut all_reasoning = String::new();
         let mut all_content = String::new();
         let mut hops = 0usize;
+        let mut tir_images = 0usize;
+        let mut tir_calls: Vec<Value> = Vec::new();
         let mut intercepted_calls = 0u64;
         let mut prompt_tokens_max = 0usize;
         let mut cached_tokens_max = 0usize;
@@ -3113,19 +4218,26 @@ async fn handle_chat_completions(
             decode_tps,
             session_id,
         ) = loop {
+            let init_rcpt = if hops == 0 {
+                engine_req.pre_opened_recipient.clone()
+            } else {
+                None
+            };
             let mut raw = String::new();
-            let mut stop_pending = String::new();
-            let mut stopped_on_sequence = false;
+            let mut parser = GlimmerStreamParser::new_with_recipient(init_rcpt.clone());
+            let mut events = Vec::new();
             let mut done = None;
             while let Some(ev) = rx.recv().await {
                 match ev {
                     GlimmerEngineEvent::Token(piece) => {
-                        let (emit, hit) =
-                            filter_glimmer_stop_piece(&mut stop_pending, &piece, &stops);
-                        raw.push_str(&emit);
-                        if hit {
-                            stopped_on_sequence = true;
-                            break;
+                        // Parsing piece by piece is only needed to find a stop string.
+                        if stop.stops.is_empty() {
+                            raw.push_str(&piece);
+                        } else if !stop.hit {
+                            events.extend(stop.filter(parser.feed(&piece)));
+                            if stop.hit {
+                                engine_req.end_turn.store(true, Ordering::Release);
+                            }
                         }
                     }
                     GlimmerEngineEvent::Done {
@@ -3151,40 +4263,32 @@ async fn handle_chat_completions(
                     }
                 }
             }
-            let (fr, pt, cached_toks, ct, tps, sid, gen_toks) = match done {
-                Some(v) => v,
-                None if stopped_on_sequence => (
-                    "stop".to_string(),
-                    0usize,
-                    0usize,
-                    raw.chars().count(),
-                    0.0,
-                    0usize,
-                    Vec::new(),
-                ),
-                None => {
-                    return openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "stream_incomplete",
-                        "glimmer engine stream ended without a Done event",
-                    )
-                    .into_response();
-                }
+            let Some((mut fr, pt, cached_toks, ct, tps, sid, gen_toks)) = done else {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "stream_incomplete",
+                    "glimmer engine stream ended without a Done event",
+                )
+                .into_response();
             };
+            if stop.hit {
+                fr = "stop".to_string();
+            }
             prompt_tokens_max = pt.max(prompt_tokens_max);
             cached_tokens_max = cached_toks.max(cached_tokens_max);
             completion_tokens_max = completion_tokens_max.max(ct);
 
-            let init_rcpt = if hops == 0 {
-                engine_req.pre_opened_recipient.as_deref()
+            let segment = if stop.stops.is_empty() {
+                parse_glimmer_complete(&raw, init_rcpt.as_deref(), &req_id)
             } else {
-                None
+                events.extend(stop.filter(parser.finish()));
+                events.extend(stop.flush());
+                parse_glimmer_segment(events, &req_id)
             };
-            let segment = parse_glimmer_complete(&raw, init_rcpt, &req_id);
 
             // ---- Optional native TIR interception loop --------------------------------
-            if let Some(f) = fsm.as_mut() {
+            if let Some(f) = fsm.as_mut().filter(|_| !stop.hit) {
                 if !segment.tool_calls.is_empty() && hops < request_tir.max_hops {
                     let decisions: Vec<TirDispatchDecision> = segment
                         .tool_calls
@@ -3192,21 +4296,37 @@ async fn handle_chat_completions(
                         .flat_map(|c| f.decide_many(c))
                         .collect();
                     if !decisions.is_empty() && decisions.iter().all(is_intercepted) {
-                        let (outcomes, telemetry_block) =
+                        let (mut outcomes, mut telemetry_block) =
                             run_tir_batch(decisions, &request_tir, f).await;
+                        let (image_counts, image_rows) = encode_tir_images(
+                            &mut outcomes,
+                            &request_tir,
+                            &mut tir_images,
+                            &mut telemetry_block,
+                        )
+                        .await;
+                        tir_calls.extend(tir_calls_json(hops, &outcomes));
                         let injection = build_glimmer_tool_injection(&outcomes);
-                        let extra: Vec<i32> = state
-                            .engine
-                            .tokenizer()
-                            .encode(&injection, true)
-                            .into_iter()
-                            .map(|t| t as i32)
-                            .collect();
                         let mut cont_req = engine_req.clone();
                         cont_req.prompt_tokens.extend_from_slice(&gen_toks);
                         cont_req.pre_opened_recipient = None;
+                        let injected = tir_injection_tokens(
+                            state.engine.tokenizer(),
+                            &injection,
+                            &image_counts,
+                        )
+                        .and_then(|extra| {
+                            append_tir_vision(&mut cont_req, image_rows)?;
+                            Ok(extra)
+                        });
+                        let (extra, injected_err) = match injected {
+                            Ok(extra) => (extra, None),
+                            Err(e) => (Vec::new(), Some(e)),
+                        };
                         let next_len = cont_req.prompt_tokens.len() + extra.len();
-                        let cont_res = if next_len < state.engine.max_ctx() {
+                        let cont_res = if let Some(e) = injected_err {
+                            Err(e)
+                        } else if next_len < state.engine.max_ctx() {
                             cont_req.max_tokens = cont_req
                                 .max_tokens
                                 .min(state.engine.max_ctx().saturating_sub(next_len).max(1));
@@ -3274,6 +4394,9 @@ async fn handle_chat_completions(
         if !final_tool_calls.is_empty() {
             msg.insert("tool_calls".to_string(), Value::Array(final_tool_calls));
         }
+        if !tir_calls.is_empty() {
+            msg.insert(TIR_CALLS_FIELD.to_string(), Value::Array(tir_calls));
+        }
 
         return Json(json!({
             "id": req_id,
@@ -3295,6 +4418,7 @@ async fn handle_chat_completions(
                 "reasoning_effort": effort,
                 "barbatos_tir_hops": hops,
                 "barbatos_tir_intercepted_calls": intercepted_calls,
+                "barbatos_overlay_id": resolved_overlay_id,
             }
         }))
         .into_response();
@@ -3322,6 +4446,7 @@ async fn handle_chat_completions(
         let mut tir_hold: Vec<String> = Vec::new();
         let mut tir_calls: Vec<ToolCall> = Vec::new();
         let mut hops = 0usize;
+        let mut tir_images = 0usize;
         let mut intercepted_calls = 0u64;
         let mut tir = GlimmerTirDetector::new();
         tir.set_param_types(atem_types.clone());
@@ -3331,9 +4456,12 @@ async fn handle_chat_completions(
         let _ = &req_for_tir; // tools already folded into `fsm` via `build_tir_fsm`
 
         'turns: loop {
-            while let Some(ev) = rx.recv().await {
+            while let Some(ev) = next_event(&mut rx, &sse_tx).await {
                 match ev {
                     GlimmerEngineEvent::Token(piece) => {
+                        if stop.hit {
+                            continue; // The answer is complete; only `Done` still matters.
+                        }
                         if fsm.is_some() {
                             for call in tir.feed(&piece) {
                                 tir_calls.push(call);
@@ -3341,7 +4469,11 @@ async fn handle_chat_completions(
                         }
                         let mut plain: Vec<String> = Vec::new();
                         let mut tools: Vec<String> = Vec::new();
-                        for pev in parser.feed(&piece) {
+                        let events = stop.filter(parser.feed(&piece));
+                        if stop.hit {
+                            engine_req.end_turn.store(true, Ordering::Release);
+                        }
+                        for pev in events {
                             emit_glimmer_parse_event(
                                 pev,
                                 &req_id,
@@ -3380,7 +4512,9 @@ async fn handle_chat_completions(
                     } => {
                         let mut plain: Vec<String> = Vec::new();
                         let mut tools: Vec<String> = Vec::new();
-                        for pev in parser.finish() {
+                        let mut events = stop.filter(parser.finish());
+                        events.extend(stop.flush());
+                        for pev in events {
                             emit_glimmer_parse_event(
                                 pev,
                                 &req_id,
@@ -3405,7 +4539,7 @@ async fn handle_chat_completions(
                         }
 
                         // ---- Optional native TIR interception loop --------------------
-                        if let Some(f) = fsm.as_mut() {
+                        if let Some(f) = fsm.as_mut().filter(|_| !stop.hit) {
                             if hops < tir_cfg.max_hops {
                                 for call in tir.flush() {
                                     tir_calls.push(call);
@@ -3415,20 +4549,44 @@ async fn handle_chat_completions(
                                         tir_calls.iter().flat_map(|c| f.decide_many(c)).collect();
                                     if !decisions.is_empty() && decisions.iter().all(is_intercepted)
                                     {
-                                        let (outcomes, telemetry_block) =
+                                        let (mut outcomes, mut telemetry_block) =
                                             run_tir_batch(decisions, &tir_cfg, f).await;
+                                        let (image_counts, image_rows) = encode_tir_images(
+                                            &mut outcomes,
+                                            &tir_cfg,
+                                            &mut tir_images,
+                                            &mut telemetry_block,
+                                        )
+                                        .await;
+                                        let calls = tir_calls_json(hops, &outcomes);
+                                        let _ = sse_tx.send(sse_chunk_json(
+                                            &req_id,
+                                            created,
+                                            &model,
+                                            json!({ TIR_CALLS_FIELD: calls }),
+                                            None,
+                                        ));
                                         let injection = build_glimmer_tool_injection(&outcomes);
-                                        let extra: Vec<i32> = engine
-                                            .tokenizer()
-                                            .encode(&injection, true)
-                                            .into_iter()
-                                            .map(|t| t as i32)
-                                            .collect();
                                         let mut cont_req = engine_req.clone();
                                         cont_req.prompt_tokens.extend_from_slice(&generated_tokens);
                                         cont_req.pre_opened_recipient = None;
+                                        let injected = tir_injection_tokens(
+                                            engine.tokenizer(),
+                                            &injection,
+                                            &image_counts,
+                                        )
+                                        .and_then(|extra| {
+                                            append_tir_vision(&mut cont_req, image_rows)?;
+                                            Ok(extra)
+                                        });
+                                        let (extra, injected_err) = match injected {
+                                            Ok(extra) => (extra, None),
+                                            Err(e) => (Vec::new(), Some(e)),
+                                        };
                                         let next_len = cont_req.prompt_tokens.len() + extra.len();
-                                        let cont_res = if next_len < engine.max_ctx() {
+                                        let cont_res = if let Some(e) = injected_err {
+                                            Err(e)
+                                        } else if next_len < engine.max_ctx() {
                                             cont_req.max_tokens = cont_req.max_tokens.min(
                                                 engine.max_ctx().saturating_sub(next_len).max(1),
                                             );
@@ -3500,6 +4658,9 @@ async fn handle_chat_completions(
                         if tir_active && (hops > 0 || intercepted_calls > 0) {
                             engine.record_tir(hops as u64, intercepted_calls);
                         }
+                        if stop.hit {
+                            finish_reason = "stop".to_string();
+                        }
                         if saw_tool_call && finish_reason == "stop" {
                             finish_reason = "tool_calls".to_string();
                         }
@@ -3530,6 +4691,7 @@ async fn handle_chat_completions(
                                     "reasoning_effort": effort,
                                     "barbatos_tir_hops": hops,
                                     "barbatos_tir_intercepted_calls": intercepted_calls,
+                                    "barbatos_overlay_id": resolved_overlay_id,
                                 }),
                             ));
                         }
@@ -3584,11 +4746,23 @@ async fn handle_chat_completions(
 //
 // DFlash-2 drafter telemetry (`dflash2_*`) stays zero until the Lane-6 sidecar is bound.
 
+/// What `sample_rates` needs to remember between two calls.
+#[derive(Default)]
+struct RateState {
+    last_sample: Option<(Instant, u64)>,
+    last_tok_s: f64,
+    minute_start: Option<(Instant, u64)>,
+    history: VecDeque<f64>,
+}
+
+#[derive(Default)]
 struct GlimmerLiveCounters {
     active_turns: AtomicUsize,
     prefilling_turns: AtomicUsize,
     decoding_turns: AtomicUsize,
+    waiting_turns: AtomicUsize,
     completed_turns: AtomicU64,
+    cancelled_turns: AtomicU64,
     prompt_tokens: AtomicU64,
     prefill_eval_tokens: AtomicU64,
     prefix_reused_tokens: AtomicU64,
@@ -3597,19 +4771,163 @@ struct GlimmerLiveCounters {
     graph_captures: AtomicU64,
     graph_replays: AtomicU64,
     graph_eager_fallbacks: AtomicU64,
+    kv_paged: AtomicBool,
+    kv_mapped_bytes: AtomicU64,
+    kv_reclaimed_chats: AtomicU64,
     dflash2_loaded: AtomicBool,
     dflash2_steps: AtomicU64,
+    interleaved_spec_steps: AtomicU64,
+    interleaved_prefill_steps: AtomicU64,
     dflash2_accepted: AtomicU64,
     dflash2_proposed: AtomicU64,
     tir_hops: AtomicU64,
     tir_intercepted_calls: AtomicU64,
     shutdown: AtomicBool,
+    fatal_cuda_code: AtomicI32,
+    fatal_notify: Notify,
+    /// When each recent turn sent its first text, and how many ms after it was submitted.
+    ttft_samples: Mutex<VecDeque<(Instant, f64)>>,
+    rate: Mutex<RateState>,
 }
+
+/// How long a time to first text counts towards the median.
+const TTFT_WINDOW: Duration = Duration::from_secs(300);
+
+impl GlimmerLiveCounters {
+    fn record_ttft(&self, submitted_at: Instant) {
+        let now = Instant::now();
+        let ms = now.duration_since(submitted_at).as_secs_f64() * 1000.0;
+        let mut samples = self.ttft_samples.lock().unwrap();
+        samples.push_back((now, ms));
+        while samples.len() > 1024 {
+            samples.pop_front();
+        }
+    }
+
+    /// Speeds for `/health`: tokens per second now, the average of each past minute, and the
+    /// median time to the first text. Works from the time between calls, so it needs a client
+    /// that asks regularly.
+    fn sample_rates(&self, generated_total: u64, active: usize) -> (f64, Vec<f64>, Option<f64>) {
+        let now = Instant::now();
+        let ttft_ms = {
+            let mut samples = self.ttft_samples.lock().unwrap();
+            while samples
+                .front()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > TTFT_WINDOW)
+            {
+                samples.pop_front();
+            }
+            let mut ms: Vec<f64> = samples.iter().map(|(_, ms)| *ms).collect();
+            ms.sort_by(f64::total_cmp);
+            let mid = ms.len() / 2;
+            match ms.len() {
+                0 => None,
+                n if n % 2 == 0 => Some((ms[mid - 1] + ms[mid]) / 2.0),
+                _ => Some(ms[mid]),
+            }
+        };
+
+        // Tokens per second since `from`, once at least `secs` have passed.
+        let rate_since = |from: (Instant, u64), secs: f64| {
+            let elapsed = now.saturating_duration_since(from.0).as_secs_f64();
+            (elapsed >= secs).then(|| generated_total.saturating_sub(from.1) as f64 / elapsed)
+        };
+        let mut rate = self.rate.lock().unwrap();
+        let minute_start = *rate.minute_start.get_or_insert((now, generated_total));
+        if let Some(average) = rate_since(minute_start, 60.0) {
+            rate.history.push_back(average);
+            while rate.history.len() > 60 {
+                rate.history.pop_front();
+            }
+            rate.minute_start = Some((now, generated_total));
+        }
+        let last_sample = *rate.last_sample.get_or_insert((now, generated_total));
+        if let Some(tok_s) = rate_since(last_sample, 10.0) {
+            rate.last_tok_s = tok_s;
+            rate.last_sample = Some((now, generated_total));
+        }
+        let tok_s = if active == 0 { 0.0 } else { rate.last_tok_s };
+        (tok_s, rate.history.iter().copied().collect(), ttft_ms)
+    }
+}
+
+/// CUDA Runtime error codes that indicate a sticky / corrupted GPU context or lost device.
+/// Once any of these occurs, subsequent CUDA calls on the same context fail indefinitely,
+/// so the server must exit non-zero for systemd to restart or mark the unit failed.
+fn is_fatal_sticky_cuda_code(code: i32) -> bool {
+    matches!(
+        code,
+        46      // cudaErrorDevicesUnavailable
+            | 100 // cudaErrorNoDevice
+            | 214 // cudaErrorUncorrectableECCError
+            | 216 // cudaErrorNvlinkUncorrectable
+            | 700 // cudaErrorIllegalAddress
+            | 702 // cudaErrorLaunchTimeout
+            | 710 // cudaErrorAssert
+            | 714 // cudaErrorHardwareStackError
+            | 715 // cudaErrorIllegalInstruction
+            | 716 // cudaErrorMisalignedAddress
+            | 717 // cudaErrorInvalidAddressSpace
+            | 718 // cudaErrorInvalidPc
+            | 719 // cudaErrorLaunchFailure (unspecified launch failure / GPU fallen off bus)
+            | 999 // cudaErrorUnknown (often returned after Xid 79)
+    )
+}
+
+/// Extract a fatal sticky CUDA error code from an `anyhow::Error`, checking both typed
+/// `CudaError::Runtime` causes and formatted FFI messages (e.g. `CUDA error (719)` or `rc=719`).
+fn fatal_cuda_error_code(err: &anyhow::Error) -> Option<i32> {
+    for cause in err.chain() {
+        if let Some(CudaError::Runtime { code, .. }) = cause.downcast_ref::<CudaError>() {
+            if is_fatal_sticky_cuda_code(*code) {
+                return Some(*code);
+            }
+        }
+    }
+    let text = format!("{err:#}");
+    for prefix in ["CUDA error (", "rc="] {
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                if is_fatal_sticky_cuda_code(code) {
+                    return Some(code);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+fn trigger_fatal_cuda_shutdown(
+    counters: &GlimmerLiveCounters,
+    code: i32,
+    stage: &str,
+    err: &anyhow::Error,
+) {
+    let _ = counters
+        .fatal_cuda_code
+        .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    counters.shutdown.store(true, Ordering::Release);
+    counters.fatal_notify.notify_one();
+    tracing::error!(
+        cuda_code = code,
+        stage = stage,
+        error = %err,
+        "fatal sticky CUDA error in glimmer GPU worker; shutting down server to fail fast"
+    );
+}
+
+/// Turns that may wait for a slot before new ones are refused.
+const MAX_WAITING_TURNS: usize = 256;
 
 struct LiveTurnJob {
     req: GlimmerEngineRequest,
     extra_tokens: Option<Vec<i32>>,
     tx: mpsc::UnboundedSender<GlimmerEngineEvent>,
+    submitted_at: Instant,
 }
 
 struct LiveProbeJob {
@@ -3618,9 +4936,16 @@ struct LiveProbeJob {
     reply: std::sync::mpsc::SyncSender<Result<GlimmerHiddenProbeSummary>>,
 }
 
+struct LiveLoadOverlayJob {
+    path: PathBuf,
+    reply: std::sync::mpsc::SyncSender<Result<DenseOverlayInfo>>,
+}
+
+#[allow(clippy::large_enum_variant)]
 enum LiveWorkerJob {
     Turn(LiveTurnJob),
     Probe(LiveProbeJob),
+    LoadOverlay(LiveLoadOverlayJob),
 }
 
 /// Incremental UTF-8 decoder for streamed token bytes.
@@ -3688,7 +5013,189 @@ struct ActiveLiveTurn {
     cached_tokens: usize,
     generated: Vec<i32>,
     decoder: Utf8StreamDecoder,
+    submitted_at: Instant,
     first_token_at: Option<Instant>,
+    end_turn: Arc<AtomicBool>,
+}
+
+impl ActiveLiveTurn {
+    /// Note that text goes out now. Only the first call counts.
+    fn mark_first_token(&mut self, counters: &GlimmerLiveCounters) {
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(Instant::now());
+            counters.record_ttft(self.submitted_at);
+        }
+    }
+
+    /// Send the end of the turn to the client.
+    fn finish(mut self, slot: usize, finish_reason: String, counters: &GlimmerLiveCounters) {
+        let tail = self.decoder.finish();
+        if !tail.is_empty() {
+            self.mark_first_token(counters);
+            let _ = self.tx.send(GlimmerEngineEvent::Token(tail));
+        }
+        let elapsed = self
+            .first_token_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+            .max(0.001);
+        let decode_tps = self.generated.len() as f64 / elapsed;
+        counters.completed_turns.fetch_add(1, Ordering::Relaxed);
+        counters
+            .last_decode_tps_bits
+            .store(decode_tps.to_bits(), Ordering::Relaxed);
+        let _ = self.tx.send(GlimmerEngineEvent::Done {
+            finish_reason,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.generated.len(),
+            decode_tps,
+            session_id: slot,
+            generated_tokens: self.generated,
+        });
+    }
+}
+
+/// What the worker loop needs from the executor. A trait so the loop can be tested without a
+/// GPU.
+trait TurnExecutor {
+    /// Whether `admit` can find a slot: a free one, or a finished one to recycle.
+    fn has_slot(&self) -> bool;
+    /// Whether there is GPU memory to start a prompt of this length beside the running turns.
+    fn has_room(&self, _prompt_tokens: usize) -> bool {
+        true
+    }
+    /// Start a turn. Returns its slot and how many prompt tokens were already cached.
+    fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)>;
+    /// Whether the turn should stay in the queue for now, because a running turn is still
+    /// reading the start of the same prompt and will soon lend it.
+    fn should_wait(&self, _req: &GlimmerEngineRequest) -> bool {
+        false
+    }
+    fn step(&mut self) -> Result<GlimmerStepOutput>;
+    /// End a turn between two steps. What it cached stays reusable.
+    fn cancel(&mut self, slot: usize);
+    /// Free a slot and forget what it cached.
+    fn release(&mut self, slot: usize);
+    fn probe(&mut self, tokens: &[i32], top_k: usize) -> Result<GlimmerHiddenProbeSummary>;
+    fn load_overlay(&mut self, path: &Path) -> Result<DenseOverlayInfo>;
+    /// Copy pool and graph counters to where `/v1/telemetry` reads them.
+    fn publish(&self, counters: &GlimmerLiveCounters);
+    fn shutdown(&mut self);
+}
+
+impl TurnExecutor for GlimmerExecutor {
+    fn has_slot(&self) -> bool {
+        self.pool.free_slot().is_some()
+    }
+
+    fn has_room(&self, prompt_tokens: usize) -> bool {
+        GlimmerExecutor::has_room(self, prompt_tokens)
+    }
+
+    fn admit(&mut self, req: GlimmerEngineRequest) -> Result<(usize, usize)> {
+        let sampling = CoreSamplingParams {
+            temperature: req.sampling.temperature,
+            top_k: req.sampling.top_k,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            presence_penalty: req.sampling.presence_penalty,
+            frequency_penalty: req.sampling.frequency_penalty,
+            seed: req.sampling.seed,
+        };
+        let prompt = &req.prompt_tokens;
+        let max_tokens = req.max_tokens.max(1);
+        let slot = self.admit_with_vision_and_overlay(
+            prompt,
+            sampling,
+            max_tokens,
+            req.vision_embeddings,
+            req.overlay_id,
+        )?;
+        let cached = self.pool.slots[slot].prompt_cursor.min(prompt.len());
+        Ok((slot, cached))
+    }
+
+    fn should_wait(&self, req: &GlimmerEngineRequest) -> bool {
+        let Some(min_gain) = shared_prefill_min_gain() else {
+            return false;
+        };
+        req.overlay_id == 0
+            && req.vision_embeddings.is_none()
+            && self.should_wait_for_shared_prefill(&req.prompt_tokens, min_gain)
+    }
+
+    fn step(&mut self) -> Result<GlimmerStepOutput> {
+        GlimmerExecutor::step(self)
+    }
+
+    fn cancel(&mut self, slot: usize) {
+        GlimmerExecutor::cancel(self, slot);
+    }
+
+    fn release(&mut self, slot: usize) {
+        GlimmerExecutor::release(self, slot);
+    }
+
+    fn probe(&mut self, tokens: &[i32], top_k: usize) -> Result<GlimmerHiddenProbeSummary> {
+        self.probe_hidden_tokens(tokens, top_k)
+    }
+
+    fn load_overlay(&mut self, path: &Path) -> Result<DenseOverlayInfo> {
+        let g = &self.weights.geometry;
+        self.overlay_registry.load_from_path_gpu_for_dims(
+            path,
+            &self.stream,
+            g.n_layers,
+            g.n_embd,
+            g.q_dim(),
+            g.kv_dim(),
+            g.n_ff,
+            barbatos_rsi::MAX_DENSE_LORA_RANK as usize,
+        )
+    }
+
+    fn publish(&self, counters: &GlimmerLiveCounters) {
+        let st = self.pool_stats();
+        counters.active_turns.store(st.active, Ordering::Relaxed);
+        counters
+            .prefilling_turns
+            .store(st.prefill, Ordering::Relaxed);
+        counters.decoding_turns.store(st.decode, Ordering::Relaxed);
+        counters
+            .graph_captures
+            .store(self.graph_cache.captures, Ordering::Relaxed);
+        counters
+            .graph_replays
+            .store(self.graph_cache.replays, Ordering::Relaxed);
+        counters
+            .graph_eager_fallbacks
+            .store(self.graph_cache.fallbacks, Ordering::Relaxed);
+        counters
+            .dflash2_loaded
+            .store(self.dflash2_loaded(), Ordering::Relaxed);
+        let (df_steps, df_acc, df_prop) = self.dflash2_stats();
+        counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
+        counters
+            .interleaved_spec_steps
+            .store(self.interleaved_spec_steps, Ordering::Relaxed);
+        counters
+            .interleaved_prefill_steps
+            .store(self.interleaved_prefill_steps, Ordering::Relaxed);
+        counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
+        counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
+        if let Some((mapped, reclaimed)) = self.kv_page_stats() {
+            counters.kv_paged.store(true, Ordering::Relaxed);
+            counters.kv_mapped_bytes.store(mapped, Ordering::Relaxed);
+            counters
+                .kv_reclaimed_chats
+                .store(reclaimed, Ordering::Relaxed);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        GlimmerExecutor::shutdown(self);
+    }
 }
 
 /// Live single-owner continuous-batching GPU engine wrapping `GlimmerExecutor`.
@@ -3704,6 +5211,7 @@ pub struct LiveGlimmerEngine {
     ablation_rank: u32,
     ablation_recipe: String,
     tokenizer: Arc<GlimmerTokenizer>,
+    overlay_registry: Arc<DenseOverlayRegistry>,
     job_tx: std::sync::mpsc::Sender<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
     started_at: Instant,
@@ -3722,7 +5230,6 @@ impl LiveGlimmerEngine {
         }
         let geom = glimmer_geometry_from_pack(&pack)?;
         let assets = pack.tokenizer_assets()?;
-        let tokenizer = Arc::new(GlimmerTokenizer::from_assets(&assets)?);
 
         let max_ctx = cfg.resolved_ctx(&geom);
         let max_slots = cfg.resolved_slots();
@@ -3751,44 +5258,39 @@ impl LiveGlimmerEngine {
         };
 
         let counters = Arc::new(GlimmerLiveCounters {
-            active_turns: AtomicUsize::new(0),
-            prefilling_turns: AtomicUsize::new(0),
-            decoding_turns: AtomicUsize::new(0),
-            completed_turns: AtomicU64::new(0),
-            prompt_tokens: AtomicU64::new(0),
-            prefill_eval_tokens: AtomicU64::new(0),
-            prefix_reused_tokens: AtomicU64::new(0),
-            generated_tokens: AtomicU64::new(0),
-            last_decode_tps_bits: AtomicU64::new(0f64.to_bits()),
-            graph_captures: AtomicU64::new(0),
-            graph_replays: AtomicU64::new(0),
-            graph_eager_fallbacks: AtomicU64::new(0),
             dflash2_loaded: AtomicBool::new(cfg.dflash2_path.is_some()),
-            dflash2_steps: AtomicU64::new(0),
-            dflash2_accepted: AtomicU64::new(0),
-            dflash2_proposed: AtomicU64::new(0),
-            tir_hops: AtomicU64::new(0),
-            tir_intercepted_calls: AtomicU64::new(0),
-            shutdown: AtomicBool::new(false),
+            ..Default::default()
         });
 
+        let kv_paging = if exec_cfg.paged_kv { " paged" } else { "" };
+        let overlay_registry = Arc::new(DenseOverlayRegistry::new());
         let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-        let worker_tok = Arc::clone(&tokenizer);
+        let (tok_tx, tok_rx) = std::sync::mpsc::channel::<Arc<GlimmerTokenizer>>();
         let worker_counters = Arc::clone(&counters);
+        let worker_overlays = Arc::clone(&overlay_registry);
 
-        std::thread::Builder::new()
+        let gpu_thread = std::thread::Builder::new()
             .name("barbatos-glimmer-gpu".to_string())
             .spawn(move || {
                 let init_res: Result<GlimmerExecutor> = (|| {
                     let _gpu =
                         barbatos_cuda_sys::init_device(0).context("initializing CUDA device 0")?;
                     let stream = CudaStream::new()?;
-                    GlimmerExecutor::new(&pack, exec_cfg, stream)
+                    GlimmerExecutor::new_with_overlay_registry(
+                        &pack,
+                        exec_cfg,
+                        stream,
+                        worker_overlays,
+                    )
                 })();
                 match init_res {
                     Ok(executor) => {
                         let _ = ready_tx.send(Ok(()));
+                        // Closed when the tokenizer failed: there is nothing to serve.
+                        let Ok(worker_tok) = tok_rx.recv() else {
+                            return;
+                        };
                         run_live_glimmer_worker(executor, worker_tok, job_rx, worker_counters);
                     }
                     Err(e) => {
@@ -3798,9 +5300,24 @@ impl LiveGlimmerEngine {
             })
             .context("spawning barbatos-glimmer-gpu worker")?;
 
-        ready_rx
+        // The tokenizer needs only the CPU, so build it while the weights load.
+        let tokenizer = GlimmerTokenizer::from_assets(&assets).map(Arc::new);
+        let gpu_ready = ready_rx
             .recv()
-            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"))??;
+            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"));
+        let tokenizer = match tokenizer {
+            Ok(t) => t,
+            Err(e) => {
+                // Let the GPU thread free its memory before the process ends.
+                drop(tok_tx);
+                let _ = gpu_thread.join();
+                return Err(e);
+            }
+        };
+        gpu_ready??;
+        tok_tx
+            .send(Arc::clone(&tokenizer))
+            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"))?;
 
         let model_id = if cfg.model_alias.trim().is_empty() {
             geom.model_name.clone()
@@ -3809,12 +5326,13 @@ impl LiveGlimmerEngine {
         };
 
         println!(
-            "Barbatos Muse-Glimmer ready: {} ({} slots x {} ctx, prefill_chunk={}, kv={}, ablation={}, cuda_graphs={}, dflash2={})",
+            "Barbatos Muse-Glimmer ready: {} ({} slots x {} ctx, prefill_chunk={}, kv={}{}, ablation={}, cuda_graphs={}, dflash2={})",
             model_id,
             max_slots,
             max_ctx,
             prefill_chunk,
             cfg.kv_format_str(),
+            kv_paging,
             if ablation_enabled {
                 format!("on(rank={},{})", geom.ablation_rank, geom.ablation_recipe)
             } else {
@@ -3839,10 +5357,24 @@ impl LiveGlimmerEngine {
             ablation_rank: geom.ablation_rank as u32,
             ablation_recipe: geom.ablation_recipe.clone(),
             tokenizer,
+            overlay_registry,
             job_tx,
             counters,
             started_at: Instant::now(),
         })
+    }
+
+    fn load_overlay_job(&self, path: PathBuf) -> Result<DenseOverlayInfo> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.job_tx
+            .send(LiveWorkerJob::LoadOverlay(LiveLoadOverlayJob {
+                path,
+                reply: reply_tx,
+            }))
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("Muse Glimmer GPU worker dropped load_overlay reply"))?
     }
 
     fn submit_job(
@@ -3856,6 +5388,7 @@ impl LiveGlimmerEngine {
                 req,
                 extra_tokens,
                 tx,
+                submitted_at: Instant::now(),
             }))
             .map_err(|_| anyhow!("Muse Glimmer GPU worker channel closed"))?;
         Ok(rx)
@@ -3892,130 +5425,247 @@ fn glimmer_finish_reason(reason: Option<GlimmerStopReason>) -> String {
     }
 }
 
+/// Env var that lets a turn wait for a running turn that is reading the start of the same
+/// prompt, and then copy those tokens instead of computing them again. Unset, empty, `0` or
+/// `off`: no turn waits. `1`: wait when that saves [`GLIMMER_SHARED_PREFILL_MIN_GAIN`] tokens
+/// or more. Any larger number: wait when it saves that many.
+pub const GLIMMER_SHARE_PREFILL_ENV: &str = "BARBATOS_GLIMMER_SHARE_PREFILL";
+/// Default number of prompt tokens a wait must save.
+pub const GLIMMER_SHARED_PREFILL_MIN_GAIN: usize = 2048;
+
+fn parse_shared_prefill_min_gain(raw: Option<&str>) -> Option<usize> {
+    match raw.map(str::trim) {
+        None | Some("" | "0" | "off" | "false") => None,
+        Some("1" | "on" | "true") => Some(GLIMMER_SHARED_PREFILL_MIN_GAIN),
+        Some(v) => v.parse().ok().filter(|&n: &usize| n > 1),
+    }
+}
+
+fn shared_prefill_min_gain() -> Option<usize> {
+    static MIN_GAIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MIN_GAIN.get_or_init(|| {
+        parse_shared_prefill_min_gain(std::env::var(GLIMMER_SHARE_PREFILL_ENV).ok().as_deref())
+    })
+}
+
 /// Admit one queued turn as a fresh slot (reusing a `Finished` slot's KV via `reuse_prefix`
 /// when a prefix is available, including the TIR continuation splice).
-fn admit_live_job(
-    exec: &mut GlimmerExecutor,
+fn admit_live_job<E: TurnExecutor>(
+    exec: &mut E,
     active: &mut HashMap<usize, ActiveLiveTurn>,
     job: LiveTurnJob,
-    counters: &Arc<GlimmerLiveCounters>,
+    counters: &GlimmerLiveCounters,
 ) {
-    let mut prompt = job.req.prompt_tokens.clone();
-    if let Some(extra) = job.extra_tokens.as_ref() {
-        // Continuation: `job.req.prompt_tokens` already carries every accumulated prompt +
-        // generated token up through the just-finished hop, so appending `extra` stays exact
-        // across multi-hop TIR (even if a prior Finished slot was recycled) while hitting
-        // zero-copy KV prefix reuse on the still-resident Finished slot.
-        prompt.extend(extra.iter().copied());
-    }
-    let sampling = CoreSamplingParams {
-        temperature: job.req.sampling.temperature,
-        top_k: job.req.sampling.top_k,
-        top_p: job.req.sampling.top_p,
-        min_p: job.req.sampling.min_p,
-        presence_penalty: job.req.sampling.presence_penalty,
-        frequency_penalty: job.req.sampling.frequency_penalty,
-        seed: job.req.sampling.seed,
-    };
-    let prompt_len = prompt.len();
-    let vision = job.req.vision_embeddings.clone();
+    let LiveTurnJob {
+        mut req,
+        extra_tokens,
+        tx,
+        submitted_at,
+    } = job;
+    // Continuation: `req.prompt_tokens` already carries every accumulated prompt + generated
+    // token up through the just-finished hop, so appending the extra tokens stays exact across
+    // multi-hop TIR (even if a prior Finished slot was recycled) while hitting zero-copy KV
+    // prefix reuse on the still-resident Finished slot.
+    req.prompt_tokens.extend(extra_tokens.unwrap_or_default());
+    let prompt_len = req.prompt_tokens.len();
+    let end_turn = Arc::clone(&req.end_turn);
     tracing::debug!(
-        effort = %job.req.reasoning_effort,
-        thinking = job.req.thinking,
+        effort = %req.reasoning_effort,
+        thinking = req.thinking,
         prompt_tokens = prompt_len,
-        has_vision = vision.is_some(),
+        has_vision = req.vision_embeddings.is_some(),
         "admitting glimmer turn"
     );
-    match exec.admit_with_vision(&prompt, sampling, job.req.max_tokens.max(1), vision) {
-        Ok(slot) => {
-            let reused = exec
-                .pool
-                .slots
-                .get(slot)
-                .map(|s| s.prompt_cursor.min(prompt_len))
-                .unwrap_or(0);
-            let eval_toks = prompt_len.saturating_sub(reused);
+    match exec.admit(req) {
+        Ok((slot, cached)) => {
             counters
                 .prompt_tokens
                 .fetch_add(prompt_len as u64, Ordering::Relaxed);
             counters
                 .prefill_eval_tokens
-                .fetch_add(eval_toks as u64, Ordering::Relaxed);
+                .fetch_add(prompt_len.saturating_sub(cached) as u64, Ordering::Relaxed);
             counters
                 .prefix_reused_tokens
-                .fetch_add(reused as u64, Ordering::Relaxed);
+                .fetch_add(cached as u64, Ordering::Relaxed);
             active.insert(
                 slot,
                 ActiveLiveTurn {
-                    tx: job.tx,
+                    tx,
                     prompt_tokens: prompt_len,
-                    cached_tokens: reused,
+                    cached_tokens: cached,
                     generated: Vec::new(),
                     decoder: Utf8StreamDecoder::default(),
+                    submitted_at,
                     first_token_at: None,
+                    end_turn,
                 },
             );
         }
         Err(e) => {
-            let _ = job
-                .tx
-                .send(GlimmerEngineEvent::Error(format!("admit: {e}")));
+            if let Some(code) = fatal_cuda_error_code(&e) {
+                trigger_fatal_cuda_shutdown(counters, code, "admit", &e);
+            }
+            let _ = tx.send(GlimmerEngineEvent::Error(format!("admit: {e}")));
         }
     }
 }
 
-fn handle_live_worker_job(
-    exec: &mut GlimmerExecutor,
-    active: &mut HashMap<usize, ActiveLiveTurn>,
+/// Run a probe now, or line a turn up for the next free slot.
+fn take_live_worker_job<E: TurnExecutor>(
+    exec: &mut E,
+    waiting: &mut VecDeque<LiveTurnJob>,
     job: LiveWorkerJob,
-    counters: &Arc<GlimmerLiveCounters>,
+    counters: &GlimmerLiveCounters,
 ) {
     match job {
-        LiveWorkerJob::Turn(turn_job) => admit_live_job(exec, active, turn_job, counters),
+        // A turn coming back from a tool call goes before new ones. Its cached tokens sit in a
+        // finished slot, which the next new turn could take over.
+        LiveWorkerJob::Turn(turn) if turn.extra_tokens.is_some() => {
+            let at = waiting
+                .iter()
+                .take_while(|job| job.extra_tokens.is_some())
+                .count();
+            waiting.insert(at, turn);
+        }
+        LiveWorkerJob::Turn(turn) if waiting.len() >= MAX_WAITING_TURNS => {
+            let _ = turn.tx.send(GlimmerEngineEvent::Error(format!(
+                "engine is busy: {MAX_WAITING_TURNS} requests are already waiting"
+            )));
+        }
+        LiveWorkerJob::Turn(turn) => waiting.push_back(turn),
         LiveWorkerJob::Probe(probe_job) => {
-            let res = exec.probe_hidden_tokens(&probe_job.tokens, probe_job.top_k);
+            let res = exec.probe(&probe_job.tokens, probe_job.top_k);
+            if let Err(ref e) = res {
+                if let Some(code) = fatal_cuda_error_code(e) {
+                    trigger_fatal_cuda_shutdown(counters, code, "probe", e);
+                }
+            }
             let _ = probe_job.reply.send(res);
+        }
+        LiveWorkerJob::LoadOverlay(ov_job) => {
+            let _ = ov_job.reply.send(exec.load_overlay(&ov_job.path));
         }
     }
 }
 
-fn run_live_glimmer_worker(
-    mut exec: GlimmerExecutor,
+/// End the turns that need no more tokens: the client went away, or the answer reached a
+/// `stop` string.
+fn end_unneeded_turns<E: TurnExecutor>(
+    exec: &mut E,
+    active: &mut HashMap<usize, ActiveLiveTurn>,
+    waiting: &mut VecDeque<LiveTurnJob>,
+    counters: &GlimmerLiveCounters,
+) {
+    let mut cancelled = waiting.len();
+    waiting.retain(|job| !job.tx.is_closed());
+    cancelled -= waiting.len();
+
+    let unneeded: Vec<usize> = active
+        .iter()
+        .filter(|(_, turn)| turn.tx.is_closed() || turn.end_turn.load(Ordering::Acquire))
+        .map(|(&slot, _)| slot)
+        .collect();
+    for slot in unneeded {
+        exec.cancel(slot);
+        let turn = active.remove(&slot).expect("active turn");
+        if turn.tx.is_closed() {
+            cancelled += 1;
+        } else {
+            turn.finish(slot, "stop".to_string(), counters);
+        }
+    }
+    counters
+        .cancelled_turns
+        .fetch_add(cancelled as u64, Ordering::Relaxed);
+}
+
+fn run_live_glimmer_worker<E: TurnExecutor>(
+    mut exec: E,
     tokenizer: Arc<GlimmerTokenizer>,
     job_rx: std::sync::mpsc::Receiver<LiveWorkerJob>,
     counters: Arc<GlimmerLiveCounters>,
 ) {
     let mut active: HashMap<usize, ActiveLiveTurn> = HashMap::new();
+    let mut waiting: VecDeque<LiveTurnJob> = VecDeque::new();
+    // So that `/health` is right before the first request too.
+    exec.publish(&counters);
 
-    while !counters.shutdown.load(Ordering::Relaxed) {
-        // 1. Admit queued turns/probes; block while idle so the thread sleeps at zero cost.
-        if active.is_empty() {
+    while !counters.shutdown.load(Ordering::Acquire) {
+        // 1. Collect queued jobs; block while idle so the thread sleeps at zero cost.
+        if active.is_empty() && waiting.is_empty() {
             match job_rx.recv() {
-                Ok(job) => handle_live_worker_job(&mut exec, &mut active, job, &counters),
+                Ok(job) => take_live_worker_job(&mut exec, &mut waiting, job, &counters),
                 Err(_) => break,
             }
         }
         while let Ok(job) = job_rx.try_recv() {
-            handle_live_worker_job(&mut exec, &mut active, job, &counters);
+            take_live_worker_job(&mut exec, &mut waiting, job, &counters);
         }
-        if active.is_empty() {
+
+        // 2. Drop turns nobody needs, then give free slots to waiting ones. With no turn
+        // running, admit anyway: a turn that can't start then gets an error, not a hang.
+        end_unneeded_turns(&mut exec, &mut active, &mut waiting, &counters);
+        // A new turn whose prompt starts like one that is still being read stays in the
+        // queue, in its place, until that turn can lend what they share.
+        let mut held: Vec<LiveTurnJob> = Vec::new();
+        while !counters.shutdown.load(Ordering::Acquire) && (exec.has_slot() || active.is_empty()) {
+            // Beside other turns, a prompt that needs more memory than there is waits for them.
+            let fits = |job: &mut LiveTurnJob| {
+                let extra = job.extra_tokens.as_ref().map_or(0, Vec::len);
+                active.is_empty() || exec.has_room(job.req.prompt_tokens.len() + extra)
+            };
+            let Some(job) = waiting.pop_front_if(fits) else {
+                break;
+            };
+            if !active.is_empty() && job.extra_tokens.is_none() && exec.should_wait(&job.req) {
+                held.push(job);
+                continue;
+            }
+            admit_live_job(&mut exec, &mut active, job, &counters);
+        }
+        for job in held.into_iter().rev() {
+            waiting.push_front(job);
+        }
+        counters
+            .waiting_turns
+            .store(waiting.len(), Ordering::Relaxed);
+        if active.is_empty() || counters.shutdown.load(Ordering::Acquire) {
+            exec.publish(&counters);
             continue;
         }
 
-        // 2. One continuous-batching step across every admitted slot.
+        // 3. One continuous-batching step across every admitted slot.
         let out = match exec.step() {
             Ok(o) => o,
             Err(e) => {
-                for (_, turn) in active.drain() {
+                let fatal_code = fatal_cuda_error_code(&e);
+                for (slot, turn) in active.drain() {
+                    // A failed step may have half-written the slot, so forget its KV. After a
+                    // fatal error the GPU must not be called again.
+                    if fatal_code.is_none() {
+                        exec.release(slot);
+                    }
                     let _ = turn
                         .tx
                         .send(GlimmerEngineEvent::Error(format!("step: {e}")));
                 }
+                if let Some(code) = fatal_code {
+                    trigger_fatal_cuda_shutdown(&counters, code, "step", &e);
+                    break;
+                }
                 tracing::error!(error = %e, "glimmer executor step failed; active turns aborted");
+                exec.publish(&counters);
                 continue;
             }
         };
 
+        for slot in out.starved {
+            if let Some(turn) = active.remove(&slot) {
+                let _ = turn.tx.send(GlimmerEngineEvent::Error(
+                    "out of GPU memory: no room left for this chat to grow".into(),
+                ));
+            }
+        }
         for o in out.outputs {
             let Some(turn) = active.get_mut(&o.slot) else {
                 continue;
@@ -4028,76 +5678,30 @@ fn run_live_glimmer_worker(
             // keeping at most 1..=3 incomplete trailing UTF-8 bytes for the next token.
             let delta = turn.decoder.push(tokenizer.token_bytes(o.token as u32));
             if !delta.is_empty() {
-                if turn.first_token_at.is_none() {
-                    turn.first_token_at = Some(Instant::now());
-                }
+                turn.mark_first_token(&counters);
                 let _ = turn.tx.send(GlimmerEngineEvent::Token(delta));
             }
             if o.finished {
-                let mut turn = active.remove(&o.slot).expect("active turn");
-                let tail = turn.decoder.finish();
-                if !tail.is_empty() {
-                    if turn.first_token_at.is_none() {
-                        turn.first_token_at = Some(Instant::now());
-                    }
-                    let _ = turn.tx.send(GlimmerEngineEvent::Token(tail));
-                }
-                let elapsed = turn
-                    .first_token_at
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(0.0)
-                    .max(0.001);
-                let decode_tps = turn.generated.len() as f64 / elapsed;
-                counters.completed_turns.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_decode_tps_bits
-                    .store(decode_tps.to_bits(), Ordering::Relaxed);
-                let completion_tokens = turn.generated.len();
-                let _ = turn.tx.send(GlimmerEngineEvent::Done {
-                    finish_reason: glimmer_finish_reason(o.stop_reason),
-                    prompt_tokens: turn.prompt_tokens,
-                    cached_tokens: turn.cached_tokens,
-                    completion_tokens,
-                    decode_tps,
-                    session_id: o.slot,
-                    generated_tokens: turn.generated,
-                });
                 // Deliberately keep the slot `Finished`: its KV feeds TIR continuation and
                 // prefix reuse on the next turn. `free_slot()` recycles it when full.
+                let turn = active.remove(&o.slot).expect("active turn");
+                turn.finish(o.slot, glimmer_finish_reason(o.stop_reason), &counters);
             }
         }
 
-        // 3. Publish pool + graph counters for `/v1/telemetry`.
-        let st = exec.pool_stats();
-        counters.active_turns.store(st.active, Ordering::Relaxed);
-        counters
-            .prefilling_turns
-            .store(st.prefill, Ordering::Relaxed);
-        counters.decoding_turns.store(st.decode, Ordering::Relaxed);
-        counters
-            .graph_captures
-            .store(exec.graph_cache.captures, Ordering::Relaxed);
-        counters
-            .graph_replays
-            .store(exec.graph_cache.replays, Ordering::Relaxed);
-        counters
-            .graph_eager_fallbacks
-            .store(exec.graph_cache.fallbacks, Ordering::Relaxed);
-        counters
-            .dflash2_loaded
-            .store(exec.dflash2_loaded(), Ordering::Relaxed);
-        let (df_steps, df_acc, df_prop) = exec.dflash2_stats();
-        counters.dflash2_steps.store(df_steps, Ordering::Relaxed);
-        counters.dflash2_accepted.store(df_acc, Ordering::Relaxed);
-        counters.dflash2_proposed.store(df_prop, Ordering::Relaxed);
+        // 4. Publish pool + graph counters for `/v1/telemetry`.
+        exec.publish(&counters);
     }
 
-    for (_, turn) in active.drain() {
-        let _ = turn.tx.send(GlimmerEngineEvent::Error(
+    let running = active.into_values().map(|turn| turn.tx);
+    for tx in running.chain(waiting.into_iter().map(|job| job.tx)) {
+        let _ = tx.send(GlimmerEngineEvent::Error(
             "glimmer worker shutting down".into(),
         ));
     }
-    exec.shutdown();
+    if counters.fatal_cuda_code.load(Ordering::Acquire) == 0 {
+        exec.shutdown();
+    }
 }
 
 impl GlimmerSessionEngine for LiveGlimmerEngine {
@@ -4120,6 +5724,7 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
         let last_tps = f64::from_bits(self.counters.last_decode_tps_bits.load(Ordering::Relaxed));
         let completed = self.counters.completed_turns.load(Ordering::Relaxed);
+        let (tok_s, tok_s_history, ttft_ms) = self.counters.sample_rates(generated_total, active);
         let snap = GlimmerTelemetrySnapshot {
             ok: !self.counters.shutdown.load(Ordering::Relaxed),
             model: self.model_id.clone(),
@@ -4137,7 +5742,9 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
                 active_turns: active,
                 prefilling_turns: self.counters.prefilling_turns.load(Ordering::Relaxed),
                 decoding_turns: self.counters.decoding_turns.load(Ordering::Relaxed),
+                waiting_turns: self.counters.waiting_turns.load(Ordering::Relaxed),
                 completed_turns: completed,
+                cancelled_turns: self.counters.cancelled_turns.load(Ordering::Relaxed),
                 max_slots: self.max_slots,
                 max_ctx: self.max_ctx,
             },
@@ -4167,7 +5774,15 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             completed_turns: completed,
             dflash2_loaded: self.counters.dflash2_loaded.load(Ordering::Relaxed)
                 || self.dflash2_configured,
+            prompt_ckpt_saved: 0,
+            prompt_ckpt_restored: 0,
+            prompt_ckpt_tokens_saved: 0,
             dflash2_steps: self.counters.dflash2_steps.load(Ordering::Relaxed),
+            interleaved_spec_steps: self.counters.interleaved_spec_steps.load(Ordering::Relaxed),
+            interleaved_prefill_steps: self
+                .counters
+                .interleaved_prefill_steps
+                .load(Ordering::Relaxed),
             dflash2_accepted_tokens: self.counters.dflash2_accepted.load(Ordering::Relaxed),
             dflash2_drafted_tokens: self.counters.dflash2_proposed.load(Ordering::Relaxed),
             dflash2_accept_rate: 0.0,
@@ -4176,6 +5791,9 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             graph_replays: self.counters.graph_replays.load(Ordering::Relaxed),
             graph_eager_fallbacks: self.counters.graph_eager_fallbacks.load(Ordering::Relaxed),
             graph_hit_rate: 0.0,
+            kv_paged: self.counters.kv_paged.load(Ordering::Relaxed),
+            kv_mapped_mib: self.counters.kv_mapped_bytes.load(Ordering::Relaxed) >> 20,
+            kv_reclaimed_chats: self.counters.kv_reclaimed_chats.load(Ordering::Relaxed),
             tir_enabled: false,
             tir_mode: "off".to_string(),
             tir_worker_connected: false,
@@ -4183,7 +5801,19 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
             tir_hops: self.counters.tir_hops.load(Ordering::Relaxed),
             tir_intercepted_calls: self.counters.tir_intercepted_calls.load(Ordering::Relaxed),
             vision_enabled: vision_url_from_env().is_some(),
+            active_overlay_id: {
+                let h = self.overlay_registry.active_default_handle();
+                h.id()
+            },
+            active_overlay_tag: {
+                let h = self.overlay_registry.active_default_handle();
+                h.tag().to_string()
+            },
+            loaded_overlays: self.overlay_registry.list_overlays(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            tok_s,
+            tok_s_history,
+            ttft_ms,
         };
         snap.finalize()
     }
@@ -4200,6 +5830,22 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
         req: GlimmerEngineRequest,
         extra_tokens: Vec<i32>,
     ) -> Result<mpsc::UnboundedReceiver<GlimmerEngineEvent>> {
+        if req.overlay_id != 0 && self.overlay_registry.get_by_id(req.overlay_id).is_none() {
+            bail!(
+                "submit_continuation: overlay_id {} is no longer loaded",
+                req.overlay_id
+            );
+        }
+        if let Some(ref tag) = req.overlay_tag {
+            let resolved = self.overlay_registry.resolve(Some(tag))?;
+            if resolved.id() != req.overlay_id {
+                bail!(
+                    "submit_continuation: overlay tag '{tag}' resolved to {} != {}",
+                    resolved.id(),
+                    req.overlay_id
+                );
+            }
+        }
         self.submit_job(req, Some(extra_tokens))
     }
 
@@ -4217,6 +5863,41 @@ impl GlimmerSessionEngine for LiveGlimmerEngine {
     ) -> Result<GlimmerHiddenProbeSummary> {
         self.probe_job(tokens, top_k)
     }
+
+    fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+        Ok(self.overlay_registry.resolve(tag)?.id())
+    }
+
+    fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+        self.overlay_registry.list_overlays()
+    }
+
+    fn load_rsi_overlay(&self, path: &Path) -> Result<DenseOverlayInfo> {
+        self.load_overlay_job(path.to_path_buf())
+    }
+
+    fn promote_rsi_overlay(&self, id: u64) -> Result<()> {
+        self.overlay_registry.promote(id)
+    }
+
+    fn rollback_rsi_overlay(&self, id: Option<u64>) -> Result<u64> {
+        match id {
+            Some(ov_id) => self.overlay_registry.rollback_id(ov_id),
+            None => Ok(self.overlay_registry.rollback()),
+        }
+    }
+
+    fn pin_rsi_overlay(&self, id: u64, holder: &str) -> Result<()> {
+        self.overlay_registry.pin(id, holder)
+    }
+
+    fn unpin_rsi_overlay(&self, id: u64, holder: &str) -> bool {
+        self.overlay_registry.unpin(id, holder)
+    }
+
+    fn unload_rsi_overlay(&self, id: u64) -> Result<()> {
+        self.overlay_registry.unload(id)
+    }
 }
 
 /// Serve Muse Glimmer standalone on `bind` (e.g. `127.0.0.1:8012`).
@@ -4226,7 +5907,21 @@ pub async fn serve_glimmer_standalone(
     bind: &str,
     security_gate: Arc<TirSecurityGate>,
     worker_socket: Option<PathBuf>,
+    remote_worker_specs: Vec<RemoteTirWorkerSpec>,
 ) -> Result<()> {
+    let mut remote_workers: Vec<Arc<RemoteTirWorker>> = Vec::new();
+    for spec in &remote_worker_specs {
+        if remote_workers.iter().any(|w| w.name == spec.name) {
+            anyhow::bail!("remote worker '{}' is configured twice", spec.name);
+        }
+        remote_workers.push(Arc::new(RemoteTirWorker::from_spec(spec, &security_gate)?));
+        println!(
+            "Remote TIR worker '{}' at {} (root {})",
+            spec.name,
+            spec.socket.display(),
+            spec.root.display()
+        );
+    }
     let engine = Arc::new(LiveGlimmerEngine::load(model_path, &cfg)?);
     let t = engine.telemetry();
     println!(
@@ -4255,19 +5950,24 @@ pub async fn serve_glimmer_standalone(
         tir.worker_client.is_some()
     );
     let shutdown_counters = Arc::clone(&engine.counters);
-    let app = build_glimmer_router_with_gate(engine, security_gate, tir);
+    let exit_counters = Arc::clone(&engine.counters);
+    let app = build_glimmer_router_with_workers(engine, security_gate, tir, remote_workers);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding Muse Glimmer server on {bind}"))?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        shutdown_counters.shutdown.store(true, Ordering::Relaxed);
+    serve_app(listener, app, async move {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                shutdown_counters.shutdown.store(true, Ordering::Release);
+            }
+            _ = shutdown_counters.fatal_notify.notified() => {}
+        }
     })
     .await?;
+    let fatal_code = exit_counters.fatal_cuda_code.load(Ordering::Acquire);
+    if fatal_code != 0 {
+        bail!("glimmer server exiting due to fatal CUDA error ({fatal_code})");
+    }
     Ok(())
 }
 
@@ -4278,8 +5978,9 @@ pub async fn serve_glimmer_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    mod live_worker;
 
     fn sample_geometry() -> GlimmerGeometry {
         let n_layers = 52usize;
@@ -4348,12 +6049,15 @@ mod tests {
         script: std::sync::Mutex<std::collections::VecDeque<String>>,
         seen_continuations: std::sync::Mutex<Vec<String>>,
         seen_requests: std::sync::Mutex<Vec<GlimmerEngineRequest>>,
+        overlay_registry: Arc<DenseOverlayRegistry>,
         active: AtomicUsize,
         completed: AtomicU64,
         graphs: (u64, u64, u64),
         dflash2: (u64, u64, u64),
         max_ctx: usize,
         max_slots: usize,
+        /// Called whenever a handler asks for the tokenizer, which is where prompt work starts.
+        on_tokenizer: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl MockGlimmerEngine {
@@ -4363,12 +6067,14 @@ mod tests {
                 script: std::sync::Mutex::new(script.into()),
                 seen_continuations: std::sync::Mutex::new(Vec::new()),
                 seen_requests: std::sync::Mutex::new(Vec::new()),
+                overlay_registry: Arc::new(DenseOverlayRegistry::new()),
                 active: AtomicUsize::new(0),
                 completed: AtomicU64::new(0),
                 graphs: (12, 340, 4),
                 dflash2: (40, 90, 120),
                 max_ctx: 32_768,
                 max_slots: 64,
+                on_tokenizer: None,
             }
         }
 
@@ -4391,6 +6097,9 @@ mod tests {
         }
 
         fn tokenizer(&self) -> &GlimmerTokenizer {
+            if let Some(hook) = &self.on_tokenizer {
+                hook();
+            }
             &self.tokenizer
         }
 
@@ -4412,7 +6121,9 @@ mod tests {
                     active_turns: self.active.load(Ordering::Relaxed),
                     prefilling_turns: 0,
                     decoding_turns: self.active.load(Ordering::Relaxed),
+                    waiting_turns: 0,
                     completed_turns: self.completed.load(Ordering::Relaxed),
+                    cancelled_turns: 0,
                     max_slots: self.max_slots,
                     max_ctx: self.max_ctx,
                 },
@@ -4431,7 +6142,12 @@ mod tests {
                 max_ctx_per_lane: self.max_ctx,
                 completed_turns: self.completed.load(Ordering::Relaxed),
                 dflash2_loaded: true,
+                prompt_ckpt_saved: 0,
+                prompt_ckpt_restored: 0,
+                prompt_ckpt_tokens_saved: 0,
                 dflash2_steps: self.dflash2.0,
+                interleaved_spec_steps: 0,
+                interleaved_prefill_steps: 0,
                 dflash2_accepted_tokens: self.dflash2.1,
                 dflash2_drafted_tokens: self.dflash2.2,
                 dflash2_accept_rate: 0.0,
@@ -4440,6 +6156,9 @@ mod tests {
                 graph_replays: self.graphs.1,
                 graph_eager_fallbacks: self.graphs.2,
                 graph_hit_rate: 0.0,
+                kv_paged: false,
+                kv_mapped_mib: 0,
+                kv_reclaimed_chats: 0,
                 tir_enabled: false,
                 tir_mode: "off".to_string(),
                 tir_worker_connected: false,
@@ -4447,7 +6166,17 @@ mod tests {
                 tir_hops: 0,
                 tir_intercepted_calls: 0,
                 vision_enabled: false,
+                active_overlay_id: self.overlay_registry.active_default_handle().id(),
+                active_overlay_tag: self
+                    .overlay_registry
+                    .active_default_handle()
+                    .tag()
+                    .to_string(),
+                loaded_overlays: self.overlay_registry.list_overlays(),
                 uptime_secs: 7,
+                tok_s: 0.0,
+                tok_s_history: Vec::new(),
+                ttft_ms: None,
             };
             snap.finalize()
         }
@@ -4491,6 +6220,42 @@ mod tests {
                 entropy: 0.6109,
                 margin: 0.4,
             })
+        }
+
+        fn resolve_overlay_id(&self, tag: Option<&str>) -> Result<u64> {
+            Ok(self.overlay_registry.resolve(tag)?.id())
+        }
+
+        fn list_rsi_overlays(&self) -> Vec<DenseOverlayInfo> {
+            self.overlay_registry.list_overlays()
+        }
+
+        fn load_rsi_overlay(&self, path: &Path) -> Result<DenseOverlayInfo> {
+            let bundle = DenseLoraBundle::load_binary(path)?;
+            self.overlay_registry.load_bundle_mock(bundle)
+        }
+
+        fn promote_rsi_overlay(&self, id: u64) -> Result<()> {
+            self.overlay_registry.promote(id)
+        }
+
+        fn rollback_rsi_overlay(&self, id: Option<u64>) -> Result<u64> {
+            match id {
+                Some(ov_id) => self.overlay_registry.rollback_id(ov_id),
+                None => Ok(self.overlay_registry.rollback()),
+            }
+        }
+
+        fn pin_rsi_overlay(&self, id: u64, holder: &str) -> Result<()> {
+            self.overlay_registry.pin(id, holder)
+        }
+
+        fn unpin_rsi_overlay(&self, id: u64, holder: &str) -> bool {
+            self.overlay_registry.unpin(id, holder)
+        }
+
+        fn unload_rsi_overlay(&self, id: u64) -> Result<()> {
+            self.overlay_registry.unload(id)
         }
     }
 
@@ -5359,6 +7124,10 @@ mod tests {
         assert_eq!(h["ablation_rank"], 1);
         assert_eq!(h["ablation_recipe"], "openuncensored_rmean28_s1.0");
         assert!(h["build_git_sha"].is_string());
+        // Speeds for the widget. No time to first text before the first turn.
+        assert_eq!(h["tok_s"], 0.0);
+        assert_eq!(h["tok_s_history"], json!([]));
+        assert!(h.get("ttft_ms").is_none());
 
         // /v1/models
         let raw = http_get_raw(addr, "/v1/models").await;
@@ -5496,6 +7265,8 @@ mod tests {
             tier0: Arc::new(Tier0Engine::new("tir test context".to_string())),
             worker_client: None,
             max_hops: MAX_TIR_HOPS_PER_TURN,
+            vision_url: None,
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -5674,17 +7445,29 @@ mod tests {
         let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
         let (status, payload) = strip_http_headers_and_unchunk(&raw);
         assert_eq!(status, 200, "{payload}");
+        // The same calls as data, which the model can't imitate.
+        let is_calc = |calls: &Value| {
+            let calls = calls.as_array().expect("tool calls as data");
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let c = &calls[0];
+            assert_eq!((&c["name"], &c["ok"]), (&json!("calc"), &json!(true)));
+            assert!(c["output"].as_str().unwrap().contains("42"), "{c}");
+            assert!(c["latency_ms"].is_number(), "{c}");
+        };
         let mut reasoning = String::new();
+        let mut calls = Vec::new();
         for c in parse_sse_payloads(&payload) {
             if let Some(choices) = c["choices"].as_array() {
-                if let Some(s) = choices
-                    .first()
-                    .and_then(|ch| ch["delta"]["reasoning_content"].as_str())
-                {
+                let delta = choices.first().map(|ch| &ch["delta"]);
+                if let Some(s) = delta.and_then(|d| d["reasoning_content"].as_str()) {
                     reasoning.push_str(s);
                 }
+                calls.extend(delta.map(|d| d[TIR_CALLS_FIELD].clone()));
             }
         }
+        calls.retain(|c| !c.is_null());
+        assert_eq!(calls.len(), 1, "one hop");
+        is_calc(&calls[0]);
         assert!(
             reasoning.contains("=>") && reasoning.contains("42") && reasoning.contains("ms)"),
             "expected TIR telemetry line in SSE reasoning_content, got: {reasoning:?}"
@@ -5714,7 +7497,48 @@ mod tests {
             rc2.contains("=>") && rc2.contains("42") && rc2.contains("ms)"),
             "expected TIR telemetry line in non-stream reasoning_content, got: {rc2:?}"
         );
+        is_calc(&v2["choices"][0]["message"][TIR_CALLS_FIELD]);
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn health_reports_whether_the_tool_worker_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("glimmer-ping-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listen = |name: &str| {
+            let sock = dir.join(name);
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        };
+        let answering = listen("answering");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = answering.accept().await {
+                let mut r = BufReader::new(stream);
+                let _ = r.read_line(&mut String::new()).await;
+                let pong = b"{\"ok\":true,\"output\":\"pong\",\"ms\":0.1}\n";
+                let _ = r.get_mut().write_all(pong).await;
+            }
+        });
+        let _silent = listen("silent");
+        for (name, want) in [("answering", true), ("silent", false), ("missing", false)] {
+            let mut tir = tir_runtime(TirMode::Both, true);
+            let config = TirWorkerConfig::new(dir.join(name));
+            tir.worker_client = Some(Arc::new(TirWorkerClient::new(config)));
+            let check = WorkerCheck::new(&tir);
+            let start = Instant::now();
+            assert_eq!(check.connected().await, want, "{name}");
+            assert!(start.elapsed() < Duration::from_millis(600), "{name}");
+        }
+        assert!(
+            !WorkerCheck::new(&tir_runtime(TirMode::Both, true))
+                .connected()
+                .await
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5831,6 +7655,339 @@ mod tests {
         );
     }
 
+    // ---- remote tool workers (`--tir-remote-worker`, `X-Barbatos-Tir-Worker`) ----
+
+    const HOST_TOKEN: &str = "host-kernel-token-for-tests";
+    const LAPTOP_TOKEN: &str = "laptop-worker-token-for-tests";
+    const LAPTOP_ROOT: &str = "/home/remote-user-that-does-not-exist-here";
+
+    /// Mock tool worker: answers every RPC with `output` and records the lines it received.
+    fn mock_text_worker(tag: &str, output: &str) -> (PathBuf, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = std::env::temp_dir().join(format!("grw-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen_w, output) = (Arc::clone(&seen), output.to_string());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen_w, output) = (Arc::clone(&seen_w), output.clone());
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(stream);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let is_ping = line.contains("\"ping\"");
+                        seen_w.lock().unwrap().push(line.clone());
+                        line.clear();
+                        let out = if is_ping { "pong" } else { output.as_str() };
+                        let resp = json!({ "ok": true, "output": out, "ms": 1.0 });
+                        let _ = r.get_mut().write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (sock, seen)
+    }
+
+    fn tool_rpcs(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| !l.contains("\"ping\""))
+            .cloned()
+            .collect()
+    }
+
+    struct RemoteWorkerRig {
+        addr: SocketAddr,
+        srv: tokio::task::JoinHandle<()>,
+        host_seen: Arc<std::sync::Mutex<Vec<String>>>,
+        laptop_seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Engine with a host worker and one remote worker named `laptop`. The model first asks
+    /// to read `path`, then (if the read ran in-loop) answers.
+    fn remote_worker_rig(tag: &str, path: &str, laptop_up: bool) -> Option<RemoteWorkerRig> {
+        let tok = test_tokenizer()?;
+        let first = atem_tool_turn(
+            "read_file",
+            &format!("<atem:parameter name=\"path\">{path}</atem:parameter>\n"),
+        );
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![first, atem_final_turn("done")],
+            tok,
+        ));
+        let (host_sock, host_seen) = mock_text_worker(&format!("{tag}-host"), "HOST FILE BODY");
+        let (laptop_sock, laptop_seen) =
+            mock_text_worker(&format!("{tag}-laptop"), "LAPTOP FILE BODY");
+        let laptop_sock = if laptop_up {
+            laptop_sock
+        } else {
+            std::env::temp_dir().join(format!("grw-{tag}-absent-{}.sock", std::process::id()))
+        };
+        let mut tir = tir_runtime(TirMode::Both, true);
+        tir.worker_client = Some(Arc::new(TirWorkerClient::new(TirWorkerConfig::new(
+            host_sock,
+        ))));
+        let laptop = RemoteTirWorker::new(
+            "laptop",
+            &laptop_sock,
+            Path::new(LAPTOP_ROOT),
+            TirSecurityGate::from_token(LAPTOP_TOKEN),
+        );
+        let app = build_glimmer_router_with_workers(
+            engine as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::from_token(HOST_TOKEN)),
+            tir,
+            vec![Arc::new(laptop)],
+        );
+        let (addr, srv) = spawn_server(app);
+        Some(RemoteWorkerRig {
+            addr,
+            srv,
+            host_seen,
+            laptop_seen,
+        })
+    }
+
+    async fn remote_worker_chat(rig: &RemoteWorkerRig, headers: &[(&str, &str)]) -> Value {
+        let body = json!({
+            "messages": [{ "role": "user", "content": "read it" }],
+            "tools": [{ "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } }]
+        })
+        .to_string();
+        let raw =
+            http_post_raw_with_headers(rig.addr, "/v1/chat/completions", &body, headers).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200, "{payload}");
+        serde_json::from_str(&payload).unwrap()
+    }
+
+    fn assert_went_to_outer(v: &Value, rig: &RemoteWorkerRig) {
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 0);
+        assert!(
+            tool_rpcs(&rig.host_seen).is_empty(),
+            "host worker must not run the call"
+        );
+        assert!(
+            tool_rpcs(&rig.laptop_seen).is_empty(),
+            "remote worker must not run the call"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_worker_runs_the_read_on_the_named_worker_only() {
+        let path = format!("{LAPTOP_ROOT}/notes/a.txt");
+        let Some(rig) = remote_worker_rig("ok", &path, true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+                ("X-Basalt-Cwd", LAPTOP_ROOT),
+            ],
+        )
+        .await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "done");
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 1);
+        let laptop = tool_rpcs(&rig.laptop_seen);
+        assert_eq!(laptop.len(), 1, "{laptop:?}");
+        assert!(laptop[0].contains(&path), "{laptop:?}");
+        assert!(
+            tool_rpcs(&rig.host_seen).is_empty(),
+            "host worker must stay untouched"
+        );
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_defaults_cwd_to_its_root() {
+        let Some(rig) = remote_worker_rig("cwd", "notes/a.txt", true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_eq!(v["usage"]["barbatos_tir_hops"], 1, "{v}");
+        let laptop = tool_rpcs(&rig.laptop_seen);
+        assert!(laptop[0].contains(LAPTOP_ROOT), "{laptop:?}");
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn host_token_cannot_use_a_remote_worker() {
+        let path = format!("{LAPTOP_ROOT}/a.txt");
+        let Some(rig) = remote_worker_rig("hosttok", &path, true) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", HOST_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_went_to_outer(&v, &rig);
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_token_cannot_use_the_host_worker_or_control_headers() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let Some(rig) = remote_worker_rig("laptoptok", &format!("{home}/a.txt"), true) else {
+            return;
+        };
+        // No worker header: the request is judged by the host gate, which rejects this token.
+        let v = remote_worker_chat(&rig, &[("X-Basalt-Kernel-Token", LAPTOP_TOKEN)]).await;
+        assert_went_to_outer(&v, &rig);
+        // With the worker header the token is valid, but it does not grant kernel control.
+        let body = json!({ "messages": [{ "role": "user", "content": "hi" }] }).to_string();
+        let raw = http_post_raw_with_headers(
+            rig.addr,
+            "/v1/chat/completions",
+            &body,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+                ("X-Barbatos-Overlay", "some-overlay"),
+            ],
+        )
+        .await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 403, "{payload}");
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_remote_worker_name_never_falls_back_to_the_host_worker() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        for (i, token) in [HOST_TOKEN, LAPTOP_TOKEN].iter().enumerate() {
+            let tag = format!("unknown{i}");
+            let Some(rig) = remote_worker_rig(&tag, &format!("{home}/a.txt"), true) else {
+                return;
+            };
+            let v = remote_worker_chat(
+                &rig,
+                &[
+                    ("X-Basalt-Kernel-Token", token),
+                    ("X-Barbatos-Tir-Worker", "desktop"),
+                ],
+            )
+            .await;
+            assert_went_to_outer(&v, &rig);
+            rig.srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_remote_worker_turns_tir_off_for_the_request() {
+        let path = format!("{LAPTOP_ROOT}/a.txt");
+        let Some(rig) = remote_worker_rig("down", &path, false) else {
+            return;
+        };
+        let v = remote_worker_chat(
+            &rig,
+            &[
+                ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                ("X-Barbatos-Tir-Worker", "laptop"),
+            ],
+        )
+        .await;
+        assert_went_to_outer(&v, &rig);
+        rig.srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_worker_read_outside_its_root_goes_to_outer() {
+        // The engine host's own home is outside the remote root, so it must not be intercepted.
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        for (i, path) in [
+            format!("{home}/a.txt"),
+            format!("{LAPTOP_ROOT}/../other/a.txt"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let Some(rig) = remote_worker_rig(&format!("outside{i}"), path, true) else {
+                return;
+            };
+            let v = remote_worker_chat(
+                &rig,
+                &[
+                    ("X-Basalt-Kernel-Token", LAPTOP_TOKEN),
+                    ("X-Barbatos-Tir-Worker", "laptop"),
+                ],
+            )
+            .await;
+            assert_went_to_outer(&v, &rig);
+            rig.srv.abort();
+        }
+    }
+
+    #[test]
+    fn remote_worker_spec_parses_and_rejects_bad_input() {
+        let spec = RemoteTirWorkerSpec::parse(
+            "Laptop=/run/user/1000/barbatos/remote/laptop.sock, root=/home/u, token-file=/etc/t",
+        )
+        .unwrap();
+        assert_eq!(spec.name, "laptop");
+        assert_eq!(
+            spec.socket,
+            PathBuf::from("/run/user/1000/barbatos/remote/laptop.sock")
+        );
+        assert_eq!(spec.root, PathBuf::from("/home/u"));
+        assert_eq!(spec.token_file, PathBuf::from("/etc/t"));
+        for bad in [
+            "laptop",
+            "=/s.sock,root=/home/u,token-file=/t",
+            "lap top=/s.sock,root=/home/u,token-file=/t",
+            "laptop=s.sock,root=/home/u,token-file=/t",
+            "laptop=/s.sock,token-file=/t",
+            "laptop=/s.sock,root=/home/u",
+            "laptop=/s.sock,root=/,token-file=/t",
+            "laptop=/s.sock,root=home/u,token-file=/t",
+            "laptop=/s.sock,root=/home/u/../v,token-file=/t",
+            "laptop=/s.sock,root=/home/u,token-file=/t,extra=1",
+            "laptop=/s.sock,root=/home/u,root=/home/v,token-file=/t",
+        ] {
+            assert!(
+                RemoteTirWorkerSpec::parse(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_worker_must_not_reuse_the_host_token() {
+        let dir = std::env::temp_dir().join(format!("grw-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("token");
+        std::fs::write(&token_file, format!("{HOST_TOKEN}\n")).unwrap();
+        let spec = RemoteTirWorkerSpec {
+            name: "laptop".to_string(),
+            socket: dir.join("w.sock"),
+            root: PathBuf::from("/home/u"),
+            token_file: token_file.clone(),
+        };
+        let host = TirSecurityGate::from_token(HOST_TOKEN);
+        assert!(RemoteTirWorker::from_spec(&spec, &host).is_err());
+        std::fs::write(&token_file, format!("{LAPTOP_TOKEN}\n")).unwrap();
+        assert!(RemoteTirWorker::from_spec(&spec, &host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn unauthenticated_x_basalt_tir_header_cannot_bypass_security_gate() {
         let turn = atem_tool_turn(
@@ -5901,6 +8058,563 @@ mod tests {
         srv.abort();
     }
 
+    /// Mock TIR worker: answers every `view_image` RPC with fixed base64 "pixels".
+    fn mock_image_worker(tag: &str) -> Arc<TirWorkerClient> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = std::env::temp_dir().join(format!("gvi-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(stream);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        assert!(line.contains("\"view_image\""), "unexpected RPC {line}");
+                        line.clear();
+                        // Larger than the 256 KiB text limit: proves the per-method allowance.
+                        let resp = json!({ "ok": true, "output": "Image /x/a.png (png):", "image_b64": "QUJD".repeat(100_000), "ms": 1.0 });
+                        let _ = r.get_mut().write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        Arc::new(TirWorkerClient::new(TirWorkerConfig::new(sock)))
+    }
+
+    /// Mock vision sidecar: every encode returns `rows` rows of 0.5.
+    fn mock_vision_sidecar(rows: usize) -> String {
+        counting_vision_sidecar(rows).0
+    }
+
+    /// The same, with the number of encode calls so far.
+    fn counting_vision_sidecar(rows: usize) -> (String, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                counted.fetch_add(1, Ordering::Relaxed);
+                let (mut buf, mut tmp) = (Vec::new(), [0u8; 65536]);
+                loop {
+                    let n = s.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..h]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|x| x.strip_prefix("Content-Length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if n == 0 || buf.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+                let body: Vec<u8> = std::iter::repeat(0.5f32.to_le_bytes())
+                    .take(rows * GLIMMER_VISION_HIDDEN)
+                    .flatten()
+                    .collect();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nX-Vision-Counts: {rows}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        (url, calls)
+    }
+
+    fn view_image_turn() -> String {
+        atem_tool_turn(
+            "view_image",
+            "<atem:parameter name=\"path\">/x/a.png</atem:parameter>\n",
+        )
+    }
+
+    // ---- Preparing large prompts ---------------------------------------------------------
+
+    fn user_chat(text: &str) -> String {
+        json!({ "messages": [{ "role": "user", "content": text }] }).to_string()
+    }
+
+    fn random_letters(n: usize) -> String {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x >> 32) as u8 % 26) as char
+            })
+            .collect()
+    }
+
+    fn prompt_work(large: usize) -> PromptWork {
+        PromptWork {
+            large: Arc::new(Semaphore::new(large)),
+            huge: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    fn spawn_with_prompt_work(
+        engine: &Arc<MockGlimmerEngine>,
+        work: &PromptWork,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        spawn_server(glimmer_router(
+            Arc::clone(engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            GlimmerTirRuntime::disabled(),
+            Vec::new(),
+            work.clone(),
+        ))
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..2_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// Holds prompt work open until the test lets go, but only off the async thread: a hold on
+    /// the async thread would stop the test itself.
+    #[derive(Clone, Default)]
+    struct Hold {
+        entered: Arc<AtomicUsize>,
+        released: Arc<AtomicBool>,
+    }
+
+    impl Hold {
+        fn hook(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+            let (hold, async_thread) = (self.clone(), std::thread::current().id());
+            Some(Box::new(move || {
+                if std::thread::current().id() != async_thread {
+                    hold.entered.fetch_add(1, Ordering::SeqCst);
+                    while !hold.released.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn small_request_is_answered_while_large_prompts_are_being_prepared() {
+        let Some(tok) = test_tokenizer() else { return };
+        let hold = Hold::default();
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        engine.on_tokenizer = hold.hook();
+        let (addr, srv) = spawn_with_prompt_work(&Arc::new(engine), &prompt_work(2));
+        let large = user_chat(&"many words ".repeat(5_000));
+        let posts: Vec<_> = (0..6)
+            .map(|_| {
+                let body = large.clone();
+                tokio::spawn(
+                    async move { http_post_raw(addr, "/v1/chat/completions", &body).await },
+                )
+            })
+            .collect();
+        wait_until("two large prompts are held", || {
+            hold.entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+
+        let small = http_post_raw(addr, "/v1/chat/completions", &user_chat("hi")).await;
+        assert_eq!(strip_http_headers_and_unchunk(&small).0, 200, "{small}");
+        assert_eq!(
+            hold.entered.load(Ordering::SeqCst),
+            2,
+            "no more than two at a time"
+        );
+
+        hold.released.store(true, Ordering::SeqCst);
+        for post in posts {
+            let raw = post.await.unwrap();
+            assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn long_chat_does_not_wait_behind_huge_bodies() {
+        let Some(tok) = test_tokenizer() else { return };
+        let engine = Arc::new(MockGlimmerEngine::new(Vec::new(), tok));
+        let work = prompt_work(1);
+        let _busy = Arc::clone(&work.huge).acquire_owned().await.unwrap();
+        let (addr, srv) = spawn_with_prompt_work(&engine, &work);
+        let body = user_chat(&"many words ".repeat(5_000));
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        srv.abort();
+        assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn client_that_leaves_frees_its_place_and_reaches_no_engine() {
+        let Some(tok) = test_tokenizer() else { return };
+        let hold = Hold::default();
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        engine.on_tokenizer = hold.hook();
+        let engine = Arc::new(engine);
+        let work = prompt_work(1);
+        let (addr, srv) = spawn_with_prompt_work(&engine, &work);
+        let body = user_chat(&"many words ".repeat(5_000));
+        let post =
+            tokio::spawn(async move { http_post_raw(addr, "/v1/chat/completions", &body).await });
+        wait_until("the prompt is held", || {
+            hold.entered.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        post.abort();
+        let _ = post.await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hold.released.store(true, Ordering::SeqCst);
+        wait_until("the place is free", || work.large.available_permits() == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        srv.abort();
+        assert!(engine.seen_requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_work_is_told_when_nobody_waits_for_it() {
+        let work = prompt_work(1);
+        let (started, gave_up) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (s, g) = (Arc::clone(&started), Arc::clone(&gave_up));
+        let runner = work.clone();
+        let waiting = tokio::spawn(async move {
+            runner
+                .run(INLINE_PROMPT_BYTES, move |cancelled| {
+                    s.store(true, Ordering::SeqCst);
+                    let t0 = Instant::now();
+                    while !cancelled.load(Ordering::Relaxed) && t0.elapsed().as_secs() < 10 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    g.store(cancelled.load(Ordering::Relaxed), Ordering::SeqCst);
+                })
+                .await
+        });
+        wait_until("the work runs", || started.load(Ordering::SeqCst)).await;
+        assert_eq!(work.large.available_permits(), 0);
+        waiting.abort();
+        wait_until("the place is free", || work.large.available_permits() == 1).await;
+        assert!(gave_up.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn panic_while_preparing_a_large_prompt_is_an_error_reply() {
+        let Some(tok) = test_tokenizer() else { return };
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        let first = AtomicBool::new(true);
+        engine.on_tokenizer = Some(Box::new(move || {
+            assert!(!first.swap(false, Ordering::SeqCst), "test panic");
+        }));
+        let (addr, srv) = spawn_with_prompt_work(&Arc::new(engine), &prompt_work(1));
+        let body = user_chat(&"many words ".repeat(5_000));
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 500, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"]["type"], "server_error");
+        // The place was given back, so the next one is served.
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        srv.abort();
+        assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn too_long_prompt_is_refused_without_counting_all_of_it() {
+        let Some(tok) = test_tokenizer() else { return };
+        let engine = Arc::new(MockGlimmerEngine::new(Vec::new(), tok));
+        let (addr, srv) = spawn_with_prompt_work(&engine, &prompt_work(1));
+        for text in [random_letters(1_000_000), "many words ".repeat(100_000)] {
+            let raw = http_post_raw(addr, "/v1/chat/completions", &user_chat(&text)).await;
+            let (status, payload) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(status, 400, "{payload}");
+            let v: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+            assert_eq!(v["error"]["code"], "invalid_request_error");
+            let message = v["error"]["message"].as_str().unwrap();
+            let counted: usize = message
+                .strip_prefix("prompt length of at least ")
+                .and_then(|m| m.strip_suffix(" exceeds max_ctx 32768"))
+                .unwrap_or_else(|| panic!("{message}"))
+                .parse()
+                .unwrap();
+            assert!((32_768..32_900).contains(&counted), "{message}");
+        }
+        srv.abort();
+        assert!(engine.seen_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompt_is_refused_exactly_from_the_context_size_on() {
+        let Some(tok) = test_tokenizer() else { return };
+        let req: GlimmerChatRequest =
+            serde_json::from_str(&user_chat(&random_letters(200_000))).unwrap();
+        let full = translate_chat_request(&req, &tok, usize::MAX)
+            .unwrap()
+            .0
+            .prompt_tokens;
+        let fits = translate_chat_request(&req, &tok, full.len() + 1)
+            .unwrap()
+            .0;
+        assert_eq!(fits.prompt_tokens, full);
+        assert!(translate_chat_request(&req, &tok, full.len()).is_err());
+    }
+
+    async fn run_view_image(
+        tag: &str,
+        vision_url: String,
+        script: Vec<String>,
+        stream: bool,
+    ) -> Option<(Arc<MockGlimmerEngine>, String)> {
+        let engine = Arc::new(MockGlimmerEngine::new(script, test_tokenizer()?));
+        let mut tir = tir_runtime(TirMode::Both, true);
+        tir.worker_client = Some(mock_image_worker(tag));
+        tir.vision_url = Some(vision_url);
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            tir,
+        );
+        let (addr, srv) = spawn_server(app);
+        let body = json!({ "messages": [{ "role": "user", "content": "look at /x/a.png" }], "stream": stream }).to_string();
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        srv.abort();
+        assert_eq!(status, 200, "{payload}");
+        Some((engine, payload))
+    }
+
+    #[tokio::test]
+    async fn tir_view_image_splices_pixels_into_the_live_turn() {
+        for (stream, tag) in [(false, "ok"), (true, "oks")] {
+            // Two looks in one turn: rows must accumulate in token order.
+            let script = vec![view_image_turn(), view_image_turn(), atem_final_turn("red")];
+            let (url, encodes) = counting_vision_sidecar(3);
+            let Some((engine, payload)) = run_view_image(tag, url, script, stream).await else {
+                return;
+            };
+            // It is the same picture, so its rows are fetched once.
+            assert_eq!(encodes.load(Ordering::Relaxed), 1);
+            let content: String = if stream {
+                parse_sse_payloads(&payload)
+                    .iter()
+                    .filter_map(|c| {
+                        c["choices"][0]["delta"]["content"]
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                    .collect()
+            } else {
+                let v: Value = serde_json::from_str(&payload).unwrap();
+                v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            assert_eq!(content, "red", "{payload}");
+            assert!(payload.contains("[tir:view_image]"));
+            assert!(!payload.contains("tool_calls\":"), "leaked: {payload}");
+            assert!(
+                !payload.contains("QUJDQUJD"),
+                "pixels leaked into telemetry"
+            );
+            let reqs = engine.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert!(reqs[0].vision_embeddings.is_none());
+            assert_eq!(reqs[1].vision_embeddings.as_ref().unwrap().row_count(), 3);
+            assert_eq!(reqs[2].vision_embeddings.as_ref().unwrap().row_count(), 6);
+            // Image slots already folded into the prompt match the rows supplied before it.
+            let slots =
+                |r: &GlimmerEngineRequest| r.prompt_tokens.iter().filter(|&&t| t == 200092).count();
+            assert_eq!((slots(&reqs[1]), slots(&reqs[2])), (0, 3));
+            let conts = engine.seen_continuations.lock().unwrap();
+            for c in conts.iter() {
+                assert_eq!(c.matches("<|patch|>").count(), 3, "{c}");
+                assert!(
+                    c.contains("<|image_start|>") && c.contains("<|image_end|>"),
+                    "{c}"
+                );
+                assert!(c.ends_with("<|start|>assistant"));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_image_text_is_cleaned_and_refused_as_before() {
+        // The rule before the quick path for clean text.
+        let old = |payload: &str| {
+            let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            let known = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=';
+            (!clean.is_empty()
+                && clean.len().is_multiple_of(4)
+                && clean.bytes().all(known)
+                && clean.len() / 4 * 3
+                    > clean
+                        .bytes()
+                        .rev()
+                        .take(2)
+                        .take_while(|&b| b == b'=')
+                        .count())
+            .then_some(clean)
+        };
+        let clean = "QUJD".repeat(1000);
+        for payload in [
+            clean.as_str(),
+            "QUJD",
+            "QUI=",
+            "QQ==",
+            "QU JD\r\nQUJD\t",
+            "QUJD\u{a0}QUJD",
+            "QUJ",
+            "QUJD!UJD",
+            "QUJ\u{e9}",
+            "QUJDQUJ-",
+            "",
+            " ",
+            "\n",
+            "Q=JD",
+            "+/+/",
+            "QUJD\0QUJ",
+        ] {
+            let got = parse_inline_image_b64(&format!("data:image/png;base64,{payload}")).ok();
+            assert_eq!(got, old(payload), "{payload:?}");
+        }
+        let limit = GLIMMER_MAX_IMAGE_BYTES / 3 * 4 + 4;
+        assert!(parse_inline_image_b64(&"A".repeat(limit)).is_err());
+    }
+
+    #[tokio::test]
+    async fn known_images_still_pass_every_check() {
+        let url = mock_vision_sidecar(2);
+        let known = "QUJDREVG";
+        let (counts, _) = ImageRowCache::shared()
+            .rows(&url, vec![Arc::from(known)])
+            .await
+            .unwrap();
+        assert_eq!(counts, [2]);
+        // Known bytes under a type, scheme or padding that is refused stay refused.
+        for bad in [
+            format!("data:text/plain;base64,{known}"),
+            format!("data:image/png,{known}"),
+            format!("https://example.com/{known}"),
+            format!("{known}A"),
+        ] {
+            let m = json!([{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": bad } }] }]);
+            assert!(
+                collect_images_from_messages(m.as_array().unwrap()).is_empty(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tir_view_image_vision_failure_becomes_tool_error() {
+        let script = vec![view_image_turn(), atem_final_turn("cannot see it")];
+        let dead = "http://127.0.0.1:9".to_string();
+        let Some((engine, payload)) = run_view_image("dead", dead, script, false).await else {
+            return;
+        };
+        assert!(payload.contains("cannot see it"), "{payload}");
+        assert!(engine.seen_requests.lock().unwrap()[1]
+            .vision_embeddings
+            .is_none());
+        let conts = engine.seen_continuations.lock().unwrap();
+        assert!(
+            conts[0].contains("ERROR: image could not be shown"),
+            "{}",
+            conts[0]
+        );
+        assert!(!conts[0].contains("<|patch|>"));
+    }
+
+    #[tokio::test]
+    async fn tir_view_image_is_opt_in_limited_and_never_shadows_client_tools() {
+        let req = |tools: Value| -> GlimmerChatRequest {
+            serde_json::from_value(
+                json!({ "messages": [{ "role": "user", "content": "x" }], "tools": tools }),
+            )
+            .unwrap()
+        };
+        let count = |tir: &GlimmerTirRuntime, r: &GlimmerChatRequest| {
+            tools_for_render_with_tir(r, &GlimmerToolChoice::Auto, Some(tir))
+                .iter()
+                .filter(|t| t["function"]["name"] == VIEW_IMAGE_TOOL_NAME)
+                .count()
+        };
+        let call = ToolCall {
+            name: VIEW_IMAGE_TOOL_NAME.to_string(),
+            arguments: json!({ "path": "/x/a.png" }),
+            raw_payload: String::new(),
+        };
+        let plain = req(json!([]));
+        let owned = req(json!([{ "type": "function", "function": { "name": "view_image" } }]));
+
+        let mut tir = tir_runtime(TirMode::Both, true);
+        assert_eq!(count(&tir, &plain), 0);
+        assert!(!is_intercepted(
+            &build_tir_fsm(&tir, &plain).decide_many(&call)[0]
+        ));
+
+        tir.worker_client = Some(mock_image_worker("opt"));
+        tir.vision_url = Some(mock_vision_sidecar(1));
+        assert_eq!(count(&tir, &plain), 1);
+        assert!(is_intercepted(
+            &build_tir_fsm(&tir, &plain).decide_many(&call)[0]
+        ));
+        assert_eq!(count(&tir, &owned), 1);
+        assert!(!is_intercepted(
+            &build_tir_fsm(&tir, &owned).decide_many(&call)[0]
+        ));
+        tir.tier1_authorized = false;
+        assert_eq!(count(&tir, &plain), 0);
+        assert!(!is_intercepted(
+            &build_tir_fsm(&tir, &plain).decide_many(&call)[0]
+        ));
+
+        // Per-turn cap: the image over the limit turns into text.
+        let mut outs = vec![PassOutcome {
+            tool_name: VIEW_IMAGE_TOOL_NAME.to_string(),
+            summary: String::new(),
+            output: "Image".to_string(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: false,
+            image_b64: Some(Arc::from("QUJD")),
+        }];
+        let (mut used, mut tele) = (MAX_TIR_IMAGES_PER_TURN, String::new());
+        let (counts, rows) = encode_tir_images(&mut outs, &tir, &mut used, &mut tele).await;
+        assert!(counts.is_empty() && rows.is_none() && outs[0].image_b64.is_none());
+        assert!(outs[0].output.contains("image limit reached") && tele.contains("limit"));
+    }
+
+    #[test]
+    fn tool_injection_escapes_control_tokens_in_tool_output() {
+        let inj = build_glimmer_tool_injection(&[PassOutcome {
+            tool_name: "fs_inspect".to_string(),
+            summary: String::new(),
+            output: format!("a <|patch|> <|eot|><|start|>assistant {GLIMMER_IMAGE_SENTINEL}"),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: false,
+            image_b64: None,
+        }]);
+        assert!(!inj.contains("<|patch|>") && !inj.contains(GLIMMER_IMAGE_SENTINEL));
+        assert_eq!(inj.matches("<|eot|>").count(), 1);
+        assert_eq!(inj.matches("<|start|>assistant").count(), 1);
+    }
+
     #[test]
     fn tool_injection_format_matches_glimmer_template() {
         let outcomes = vec![
@@ -5911,6 +8625,7 @@ mod tests {
                 latency_ms: 1.0,
                 is_tier0: true,
                 is_error: false,
+                image_b64: None,
             },
             PassOutcome {
                 tool_name: "read_file".to_string(),
@@ -5919,6 +8634,7 @@ mod tests {
                 latency_ms: 2.0,
                 is_tier0: false,
                 is_error: false,
+                image_b64: None,
             },
         ];
         let inj = build_glimmer_tool_injection(&outcomes);
@@ -6293,8 +9009,13 @@ mod tests {
             }]
         }))
         .unwrap();
-        let (ereq, _, _) =
-            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3]).unwrap();
+        let (ereq, _, _) = translate_chat_request_with_image_counts(
+            &req,
+            &tok,
+            &EncodeLimit::tokens(32_768),
+            &[3],
+        )
+        .unwrap();
         let needle = [200_080i32, 200_092, 200_092, 200_092, 200_081];
         assert!(
             ereq.prompt_tokens
@@ -6304,7 +9025,13 @@ mod tests {
         );
         assert!(ereq.vision_embeddings.is_none());
         // Count mismatch with supplied counts is a hard error.
-        assert!(translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3, 3]).is_err());
+        assert!(translate_chat_request_with_image_counts(
+            &req,
+            &tok,
+            &EncodeLimit::tokens(32_768),
+            &[3, 3]
+        )
+        .is_err());
         // Non-vision/probe path downgrades the sentinel to [image].
         let (probe, _, _) = translate_chat_request(&req, &tok, 32_768).unwrap();
         let decoded = tok.decode(
@@ -6317,5 +9044,310 @@ mod tests {
         );
         assert!(decoded.contains("[image]"));
         assert!(!decoded.contains(GLIMMER_IMAGE_SENTINEL));
+    }
+
+    #[test]
+    fn fatal_cuda_error_code_detects_sticky_typed_and_formatted_errors() {
+        let typed_719: anyhow::Error = CudaError::Runtime {
+            code: 719,
+            message: "cudaStreamSynchronize: unspecified launch failure (719)".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&typed_719), Some(719));
+
+        let typed_700: anyhow::Error = CudaError::Runtime {
+            code: 700,
+            message: "illegal memory access".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&typed_700), Some(700));
+
+        let formatted_rc = anyhow!("glimmer dflash2 clear_slot_ring failed rc=719");
+        assert_eq!(fatal_cuda_error_code(&formatted_rc), Some(719));
+
+        let formatted_msg = anyhow!("step failed: CUDA error (999): unknown error");
+        assert_eq!(fatal_cuda_error_code(&formatted_msg), Some(999));
+
+        let non_fatal_oom: anyhow::Error = CudaError::Runtime {
+            code: 2,
+            message: "out of memory".to_string(),
+        }
+        .into();
+        assert_eq!(fatal_cuda_error_code(&non_fatal_oom), None);
+
+        let non_cuda = anyhow!("GlimmerSlotPool: cannot admit an empty prompt");
+        assert_eq!(fatal_cuda_error_code(&non_cuda), None);
+    }
+
+    async fn http_method_raw_with_headers(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = if body.is_empty() && !matches!(method, "POST" | "PUT" | "PATCH") {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    fn make_test_barbrsi3_file(tag: &str) -> PathBuf {
+        use barbatos_rsi::{
+            encode_f32_to_lora_bytes, DenseLoraDtype, DenseLoraEntry, DenseLoraTarget,
+        };
+
+        let rank = 2u16;
+        let in_dim = 8usize;
+        let out_dim = 8usize;
+        let a_bytes =
+            encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &vec![0.25f32; rank as usize * in_dim]);
+        let b_bytes =
+            encode_f32_to_lora_bytes(DenseLoraDtype::Bf16, &vec![0.5f32; out_dim * rank as usize]);
+        let bundle = DenseLoraBundle::new(
+            tag,
+            rank,
+            4.0,
+            DenseLoraDtype::Bf16,
+            vec![DenseLoraTarget::OProj],
+            vec![DenseLoraEntry {
+                layer: 0,
+                target: DenseLoraTarget::OProj,
+                rank,
+                in_dim,
+                out_dim,
+                dtype: DenseLoraDtype::Bf16,
+                a_bytes,
+                b_bytes,
+            }],
+        );
+        let dir = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!(
+            "test_glimmer_server_{}_{}.barbrsi3",
+            tag,
+            uuid::Uuid::new_v4().simple()
+        ));
+        bundle.save_binary(&path).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn rsi_overlay_endpoints_require_control_auth_and_validate_paths() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(vec![], tok));
+        let gate = Arc::new(TirSecurityGate::from_token("overlay-secret-token"));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            gate,
+            GlimmerTirRuntime::disabled(),
+        );
+        let (addr, srv) = spawn_server(app);
+
+        let bundle_path = make_test_barbrsi3_file("shadow-v1");
+        let auth_hdr = [("X-Basalt-Kernel-Token", "overlay-secret-token")];
+
+        // 1. Missing/invalid token rejected with 403 across all overlay routes.
+        for (method, path, body) in [
+            ("GET", "/v1/rsi/overlays", String::new()),
+            (
+                "POST",
+                "/v1/rsi/overlays/load",
+                json!({ "path": bundle_path }).to_string(),
+            ),
+            ("POST", "/v1/rsi/overlays/1/promote", "{}".to_string()),
+            ("POST", "/v1/rsi/overlays/1/rollback", "{}".to_string()),
+            ("DELETE", "/v1/rsi/overlays/1", String::new()),
+        ] {
+            let raw = http_method_raw_with_headers(addr, method, path, &body, &[]).await;
+            let (st, _) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(
+                st, 403,
+                "{method} {path} must reject unauthenticated caller"
+            );
+        }
+
+        // 2. Path validation rejects sensitive / outside-root / nonexistent paths (400).
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "/etc/shadow",
+            "/nonexistent/foo.barbrsi3",
+        ] {
+            let body = json!({ "path": bad_path }).to_string();
+            let raw =
+                http_post_raw_with_headers(addr, "/v1/rsi/overlays/load", &body, &auth_hdr).await;
+            let (st, payload) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(st, 400, "bad path {bad_path:?} must be rejected: {payload}");
+        }
+
+        // 3. Valid load -> list -> promote -> telemetry -> rollback -> unload lifecycle.
+        let load_raw = http_post_raw_with_headers(
+            addr,
+            "/v1/rsi/overlays/load",
+            &json!({ "path": bundle_path }).to_string(),
+            &auth_hdr,
+        )
+        .await;
+        let (st, load_body) = strip_http_headers_and_unchunk(&load_raw);
+        assert_eq!(st, 200, "{load_body}");
+        let load_json: Value = serde_json::from_str(&load_body).unwrap();
+        assert_eq!(load_json["ok"], true);
+        let ov_id = load_json["overlay"]["id"].as_u64().unwrap();
+        assert_eq!(ov_id, 1);
+        assert_eq!(load_json["overlay"]["tag"], "shadow-v1");
+
+        let prom_raw = http_post_raw_with_headers(
+            addr,
+            &format!("/v1/rsi/overlays/{ov_id}/promote"),
+            "{}",
+            &auth_hdr,
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&prom_raw).0, 200);
+
+        let tel_raw = http_get_raw_with_token(addr, "/v1/telemetry", Some(auth_hdr[0])).await;
+        let (tst, tel_body) = strip_http_headers_and_unchunk(&tel_raw);
+        assert_eq!(tst, 200);
+        let tel_json: Value = serde_json::from_str(&tel_body).unwrap();
+        assert_eq!(tel_json["active_overlay_id"], 1);
+        assert_eq!(tel_json["active_overlay_tag"], "shadow-v1");
+        assert_eq!(tel_json["loaded_overlays"].as_array().unwrap().len(), 2);
+
+        let rb_raw = http_post_raw_with_headers(
+            addr,
+            &format!("/v1/rsi/overlays/{ov_id}/rollback"),
+            "{}",
+            &auth_hdr,
+        )
+        .await;
+        let (rb_st, rb_body) = strip_http_headers_and_unchunk(&rb_raw);
+        assert_eq!(rb_st, 200, "{rb_body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&rb_body).unwrap()["active_overlay_id"],
+            0
+        );
+
+        let del_raw = http_method_raw_with_headers(
+            addr,
+            "DELETE",
+            &format!("/v1/rsi/overlays/{ov_id}"),
+            "",
+            &auth_hdr,
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&del_raw).0, 200);
+
+        let _ = std::fs::remove_file(&bundle_path);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn x_barbatos_overlay_header_propagates_to_engine_request_and_usage() {
+        let Some(tok) = test_tokenizer() else {
+            return;
+        };
+        let engine = Arc::new(MockGlimmerEngine::new(
+            vec![atem_final_turn("shadow ok"), atem_final_turn("stream ok")],
+            tok,
+        ));
+        let bundle_path = make_test_barbrsi3_file("ab-shadow");
+        let loaded = engine.load_rsi_overlay(&bundle_path).unwrap();
+        assert_eq!(loaded.id, 1);
+
+        let gate = Arc::new(TirSecurityGate::from_token("overlay-secret-token"));
+        let app = build_glimmer_router_with_gate(
+            Arc::clone(&engine) as Arc<dyn GlimmerSessionEngine>,
+            gate,
+            GlimmerTirRuntime::disabled(),
+        );
+        let (addr, srv) = spawn_server(app);
+
+        let req_body = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        })
+        .to_string();
+
+        // 1. Unauthenticated X-Barbatos-Overlay rejected with 403 when gate is configured.
+        let unauth = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &req_body,
+            &[("X-Barbatos-Overlay", "ab-shadow")],
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&unauth).0, 403);
+
+        let headers = [
+            ("X-Basalt-Kernel-Token", "overlay-secret-token"),
+            ("X-Barbatos-Overlay", "ab-shadow"),
+        ];
+
+        // 2. Non-stream request propagates overlay_id + emits usage.barbatos_overlay_id.
+        let resp =
+            http_post_raw_with_headers(addr, "/v1/chat/completions", &req_body, &headers).await;
+        let (st, payload) = strip_http_headers_and_unchunk(&resp);
+        assert_eq!(st, 200, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["usage"]["barbatos_overlay_id"], 1);
+
+        // 3. Stream request propagates overlay_id + emits usage.barbatos_overlay_id in SSE.
+        let stream_body = json!({
+            "messages": [{ "role": "user", "content": "hi stream" }],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })
+        .to_string();
+        let s_resp =
+            http_post_raw_with_headers(addr, "/v1/chat/completions", &stream_body, &headers).await;
+        let (s_st, s_payload) = strip_http_headers_and_unchunk(&s_resp);
+        assert_eq!(s_st, 200);
+        let events = parse_sse_payloads(&s_payload);
+        let usage_ev = events
+            .iter()
+            .find(|e| e.get("usage").is_some_and(|u| !u.is_null()))
+            .expect("SSE usage event");
+        assert_eq!(usage_ev["usage"]["barbatos_overlay_id"], 1);
+
+        // 4. Unknown overlay tag returns 400.
+        let bad_resp = http_post_raw_with_headers(
+            addr,
+            "/v1/chat/completions",
+            &req_body,
+            &[
+                ("X-Basalt-Kernel-Token", "overlay-secret-token"),
+                ("X-Barbatos-Overlay", "does-not-exist"),
+            ],
+        )
+        .await;
+        assert_eq!(strip_http_headers_and_unchunk(&bad_resp).0, 400);
+
+        let seen = engine.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].overlay_id, 1);
+        assert_eq!(seen[0].overlay_tag.as_deref(), Some("ab-shadow"));
+        assert_eq!(seen[1].overlay_id, 1);
+        assert_eq!(seen[1].overlay_tag.as_deref(), Some("ab-shadow"));
+
+        let _ = std::fs::remove_file(&bundle_path);
+        srv.abort();
     }
 }

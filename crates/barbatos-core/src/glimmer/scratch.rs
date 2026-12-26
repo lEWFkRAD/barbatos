@@ -61,6 +61,8 @@ pub const GLIMMER_GRAPH_MAX_ROWS: usize = 640;
 pub const GLIMMER_LT_MAX_K: usize = 19968;
 /// Max Split-K splits requested from the FlashDecoding GQA kernel.
 pub const GLIMMER_GQA_MAX_SPLITS: usize = 16;
+/// Maximum dense LoRA rank supported by preallocated `lora_rank_tmp` scratch.
+pub const GLIMMER_MAX_LORA_RANK: usize = 256;
 
 /// Size of one per-row GPU sampling parameter block (matches
 /// `BarbatosTopKpParams` / `GlimmerSampleParamsGpu`).
@@ -190,6 +192,10 @@ pub struct GlimmerScratchSizes {
     pub lt_down_bf16_bytes: u64,
     /// FlashDecoding Split-K GQA partials scratch.
     pub gqa_splitk_bytes: u64,
+    /// `[max_rows, GLIMMER_MAX_LORA_RANK]` FP32 intermediate `x @ A^T` scratch.
+    pub lora_rank_bytes: u64,
+    /// `[max_rows, max(gate_up_dim, qkvg_dim, n_embd)]` FP32 LoRA delta scratch.
+    pub lora_delta_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -270,6 +276,9 @@ pub fn scratch_sizes_with_samples(
     let lt_gate_up_bf16 = rows * (geom.gate_up_dim() as u64) * 2;
     let lt_down_bf16 = rows * h * 2;
     let gqa_splitk = gqa_splitk_scratch_bytes(max_rows, geom.n_head, GLIMMER_GQA_MAX_SPLITS);
+    let max_lora_out = geom.gate_up_dim().max(geom.qkvg_dim()).max(geom.n_embd) as u64;
+    let lora_rank_bytes = rows * (GLIMMER_MAX_LORA_RANK as u64) * f32b;
+    let lora_delta_bytes = rows * max_lora_out * f32b;
 
     let total_bytes = meta_bytes
         + nvfp4_scratch_bytes
@@ -295,7 +304,9 @@ pub fn scratch_sizes_with_samples(
         + lt_o_bf16
         + lt_gate_up_bf16
         + lt_down_bf16
-        + gqa_splitk;
+        + gqa_splitk
+        + lora_rank_bytes
+        + lora_delta_bytes;
 
     GlimmerScratchSizes {
         max_rows,
@@ -327,6 +338,8 @@ pub fn scratch_sizes_with_samples(
         lt_gate_up_bf16_bytes: lt_gate_up_bf16,
         lt_down_bf16_bytes: lt_down_bf16,
         gqa_splitk_bytes: gqa_splitk,
+        lora_rank_bytes,
+        lora_delta_bytes,
         total_bytes,
     }
 }
@@ -581,6 +594,12 @@ pub struct GlimmerScratch {
     /// FlashDecoding Split-K GQA partials scratch.
     pub gqa_splitk_scratch: DeviceBuf,
 
+    // ---- Dense LoRA bounded scratch ----
+    /// `[max_rows, GLIMMER_MAX_LORA_RANK]` FP32 intermediate `(x @ A^T)`.
+    pub lora_rank_tmp: DeviceBuf,
+    /// `[max_rows, max(gate_up_dim, qkvg_dim, n_embd)]` FP32 LoRA delta `(rank_tmp @ B_scaled^T)`.
+    pub lora_delta_tmp: DeviceBuf,
+
     // ---- LM head + sampling ----
     /// `[max_slots, n_vocab]` f32 logits for the sample rows.
     pub logits: DeviceBuf,
@@ -713,6 +732,8 @@ impl GlimmerScratch {
             lt_gate_up_bf16: alloc_dev(sizes.lt_gate_up_bf16_bytes, "lt_gate_up_bf16")?,
             lt_down_bf16: alloc_dev(sizes.lt_down_bf16_bytes, "lt_down_bf16")?,
             gqa_splitk_scratch: alloc_dev(sizes.gqa_splitk_bytes, "gqa_splitk_scratch")?,
+            lora_rank_tmp: alloc_dev(sizes.lora_rank_bytes, "lora_rank_tmp")?,
+            lora_delta_tmp: alloc_dev(sizes.lora_delta_bytes, "lora_delta_tmp")?,
             logits: alloc_dev(sizes.logits_bytes, "logits")?,
             logits_bf16: None,
             sampled_ids_dev: alloc_dev(sizes.sample_ids_bytes, "sampled_ids_dev")?,
@@ -861,6 +882,8 @@ mod tests {
             s.gqa_splitk_bytes,
             (2048u64 * 32 * 16 * 136 * 4 + 255) & !255
         );
+        assert_eq!(s.lora_rank_bytes, 2048 * GLIMMER_MAX_LORA_RANK as u64 * 4);
+        assert_eq!(s.lora_delta_bytes, 2048 * 39936 * 4);
         let sum = s.meta_bytes
             + 1_000_000
             + s.x_bytes
@@ -885,11 +908,13 @@ mod tests {
             + s.lt_o_bf16_bytes
             + s.lt_gate_up_bf16_bytes
             + s.lt_down_bf16_bytes
-            + s.gqa_splitk_bytes;
+            + s.gqa_splitk_bytes
+            + s.lora_rank_bytes
+            + s.lora_delta_bytes;
         assert_eq!(s.total_bytes, sum);
-        // ~1.31 GiB for the 2048-row plan including cublasLt + Split-K scratch.
+        // ~1.62 GiB for the 2048-row plan including cublasLt + Split-K + bounded LoRA scratch.
         let mib = s.total_bytes as f64 / (1024.0 * 1024.0);
-        assert!((mib - 1341.75).abs() < 15.0, "scratch {mib:.1} MiB");
+        assert!((mib - 1655.75).abs() < 15.0, "scratch {mib:.1} MiB");
         // Alignment/round-up helpers.
         assert_eq!(round_up_usize(0, 128), 0);
         assert_eq!(round_up_usize(1, 128), 128);
@@ -958,11 +983,12 @@ mod tests {
         let nv = estimated_vram_bytes(&g, 64, 4096, GlimmerKvFormat::Nvfp4);
         let bf = estimated_vram_bytes(&g, 64, 4096, GlimmerKvFormat::Bf16);
         assert!(bf > nv);
-        // NVFP4 global KV advantage at 4K x 64 slots: 3.49 - 0.98 GB
-        assert_eq!(bf - nv, (64 * 4096 * (512u64 - 144) * 13 * 2) as u64);
+        // NVFP4 against BF16 at 4K x 64 slots: 13 global layers of 4096 rows and 39 SWA layers
+        // of 2560 ring rows, K and V.
+        assert_eq!(bf - nv, 64 * (512u64 - 144) * 2 * (13 * 4096 + 39 * 2560));
         let gib = nv as f64 / GIB;
-        // 14.56 GiB weights + compact 2560-ring SWA KV (~6.0 GiB effective) + scratch
-        assert!(gib > 20.0 && gib < 25.5, "estimated {gib:.2} GiB");
+        // 14.56 GiB weights + compact 2560-ring SWA KV (~1.7 GiB) + global KV + scratch
+        assert!(gib > 17.0 && gib < 21.0, "estimated {gib:.2} GiB");
         // More context / more slots => strictly more VRAM
         let bigger = estimated_vram_bytes(&g, 64, 8192, GlimmerKvFormat::Nvfp4);
         assert!(bigger > nv);

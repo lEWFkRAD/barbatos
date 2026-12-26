@@ -111,6 +111,9 @@ pub struct GlimmerGraphKey {
     /// (`0` = disabled/scalar fallback, `1` = pure decode, `K+1` = speculative
     /// verify where every slot has `K+1` consecutive positions).
     pub fa2_run_len: usize,
+    /// Dense LoRA overlay ID (`0` = base model; `!= 0` isolates graph keys and
+    /// forces eager bypass in `graph_key_for_batch_with_overlay`).
+    pub overlay_id: u64,
 }
 
 impl GlimmerGraphKey {
@@ -122,6 +125,7 @@ impl GlimmerGraphKey {
             flags,
             n_layers,
             fa2_run_len: 0,
+            overlay_id: 0,
         }
     }
 
@@ -139,6 +143,32 @@ impl GlimmerGraphKey {
             flags,
             n_layers,
             fa2_run_len,
+            overlay_id: 0,
+        }
+    }
+
+    #[inline]
+    pub fn with_overlay(mut self, overlay_id: u64) -> Self {
+        self.overlay_id = overlay_id;
+        self
+    }
+
+    #[inline]
+    pub fn with_fa2_run_len_and_overlay(
+        rows: usize,
+        n_sample: usize,
+        flags: GlimmerGraphFlags,
+        n_layers: usize,
+        fa2_run_len: usize,
+        overlay_id: u64,
+    ) -> Self {
+        Self {
+            rows,
+            n_sample,
+            flags,
+            n_layers,
+            fa2_run_len,
+            overlay_id,
         }
     }
 }
@@ -205,6 +235,21 @@ pub fn graph_key_for_batch(
     flags: GlimmerGraphFlags,
     n_layers: usize,
 ) -> Option<GlimmerGraphKey> {
+    graph_key_for_batch_with_overlay(batch, flags, n_layers, 0)
+}
+
+/// Overlay-aware variant of [`graph_key_for_batch`]: forces eager bypass
+/// (`None`) whenever `overlay_id != 0` so base CUDA graphs never replay on
+/// dense LoRA slots or vice versa.
+pub fn graph_key_for_batch_with_overlay(
+    batch: &ForwardBatch<'_>,
+    flags: GlimmerGraphFlags,
+    n_layers: usize,
+    overlay_id: u64,
+) -> Option<GlimmerGraphKey> {
+    if overlay_id != 0 {
+        return None;
+    }
     let rows = batch.tokens.len();
     if rows == 0 || rows > GLIMMER_GRAPH_MAX_ROWS {
         return None;
@@ -227,12 +272,13 @@ pub fn graph_key_for_batch(
     } else {
         0
     };
-    Some(GlimmerGraphKey::with_fa2_run_len(
+    Some(GlimmerGraphKey::with_fa2_run_len_and_overlay(
         rows,
         rows,
         flags,
         n_layers,
         fa2_run_len,
+        overlay_id,
     ))
 }
 
@@ -255,7 +301,46 @@ pub struct GlimmerGraphCache<V = CudaGraphExec> {
     pub replays: u64,
     /// Fallbacks to eager execution after a capture failure.
     pub fallbacks: u64,
-    capture_disabled: bool,
+    backoff: CaptureBackoff,
+}
+
+/// Pause between capture attempts after a failure. A capture can fail for a passing reason, such
+/// as no free GPU memory, so it is tried again later: after 30 s, then twice as long each time up
+/// to 10 minutes, until one works.
+#[derive(Debug, Default)]
+pub struct CaptureBackoff {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl CaptureBackoff {
+    const FIRST_WAIT_SECS: u64 = 30;
+    const MAX_WAIT_SECS: u64 = 600;
+
+    pub fn paused(&self) -> bool {
+        self.paused_at(std::time::Instant::now())
+    }
+
+    pub fn paused_at(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|t| now < t)
+    }
+
+    /// Returns `true` for the first failure in a row.
+    pub fn fail(&mut self) -> bool {
+        self.fail_at(std::time::Instant::now())
+    }
+
+    pub fn fail_at(&mut self, now: std::time::Instant) -> bool {
+        let first = self.failures == 0;
+        let wait = (Self::FIRST_WAIT_SECS << self.failures.min(8)).min(Self::MAX_WAIT_SECS);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + std::time::Duration::from_secs(wait));
+        first
+    }
+
+    pub fn succeed(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl<V> GlimmerGraphCache<V> {
@@ -267,7 +352,7 @@ impl<V> GlimmerGraphCache<V> {
             captures: 0,
             replays: 0,
             fallbacks: 0,
-            capture_disabled: false,
+            backoff: CaptureBackoff::default(),
         }
     }
 
@@ -298,18 +383,17 @@ impl<V> GlimmerGraphCache<V> {
         n
     }
 
+    /// Whether new captures are paused after a failure. Graphs already cached still replay.
     #[inline]
     pub fn capture_disabled(&self) -> bool {
-        self.capture_disabled
+        self.backoff.paused()
     }
 
-    /// Mark capture as failed, count the fallback, and return `true` only the
-    /// first time so the caller logs a single warning.
+    /// Pause capture after a failure and count the fallback. Returns `true` for the first
+    /// failure in a row, so the caller logs one warning.
     pub fn disable_after_failure(&mut self) -> bool {
-        let first = !self.capture_disabled;
-        self.capture_disabled = true;
         self.fallbacks = self.fallbacks.saturating_add(1);
-        first
+        self.backoff.fail()
     }
 
     /// Look up `key`, touching its LRU recency.
@@ -359,6 +443,7 @@ impl<V> GlimmerGraphCache<V> {
     }
 
     pub fn record_captures(&mut self, count: u64) {
+        self.backoff.succeed();
         self.captures = self.captures.saturating_add(count);
     }
 
@@ -648,6 +733,75 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_capture_is_tried_again_later() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut b = CaptureBackoff::default();
+        assert!(!b.paused_at(t0));
+        assert!(b.fail_at(t0));
+        assert!(b.paused_at(t0 + Duration::from_secs(29)));
+        assert!(!b.paused_at(t0 + Duration::from_secs(30)));
+        // Failing again doubles the wait, and only the first failure in a row asks for a warning.
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!b.fail_at(t1));
+        assert!(b.paused_at(t1 + Duration::from_secs(59)));
+        assert!(!b.paused_at(t1 + Duration::from_secs(60)));
+        for _ in 0..20 {
+            b.fail_at(t1);
+        }
+        assert!(b.paused_at(t1 + Duration::from_secs(599)));
+        assert!(!b.paused_at(t1 + Duration::from_secs(600)));
+        b.succeed();
+        assert!(!b.paused_at(t1));
+        assert!(b.fail_at(t1));
+    }
+
+    /// On the GPU, what the engine does when a capture fails: the capture is dropped unfinished,
+    /// the stream goes on working, capture pauses, and the next capture after the pause works.
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn a_capture_dropped_on_the_gpu_is_followed_by_one_that_works() -> anyhow::Result<()> {
+        use barbatos_cuda_sys::{CudaStream, DeviceBuf, StreamCaptureGuard};
+        use std::time::{Duration, Instant};
+        let stream = CudaStream::new()?;
+        let mut buf = DeviceBuf::alloc(4096)?;
+        let read = |buf: &DeviceBuf| -> anyhow::Result<Vec<u8>> {
+            let mut out = vec![1u8; 4096];
+            buf.copy_to_host_async(&mut out, &stream)?;
+            stream.sync()?;
+            Ok(out)
+        };
+        let sevens = vec![7u8; 4096];
+        let mut backoff = CaptureBackoff::default();
+        let t0 = Instant::now();
+
+        // A capture that fails part way, as when the body returns an error.
+        {
+            let _guard = StreamCaptureGuard::begin(&stream)?;
+            buf.zero_async(&stream)?;
+        }
+        assert!(backoff.fail_at(t0));
+        assert!(backoff.paused_at(t0 + Duration::from_secs(29)));
+
+        // The stream is out of capture: work launched now really runs.
+        buf.copy_from_host_async(&sevens, &stream)?;
+        stream.sync()?;
+        assert_eq!(read(&buf)?, sevens, "the dropped capture ran nothing");
+
+        // After the pause the next capture works, and its graph replays.
+        assert!(!backoff.paused_at(t0 + Duration::from_secs(30)));
+        let guard = StreamCaptureGuard::begin(&stream)?;
+        buf.zero_async(&stream)?;
+        let exec = guard.finish()?;
+        backoff.succeed();
+        assert!(!backoff.paused_at(t0));
+        assert_eq!(read(&buf)?, sevens, "capturing only records the work");
+        exec.launch(&stream)?;
+        assert_eq!(read(&buf)?, vec![0u8; 4096]);
+        Ok(())
+    }
+
+    #[test]
     fn capture_failure_disables_once_and_counts_fallbacks() {
         let mut cache: GlimmerGraphCache<u32> = GlimmerGraphCache::new(4);
         assert!(!cache.capture_disabled());
@@ -656,8 +810,30 @@ mod tests {
         assert!(cache.capture_disabled());
         assert_eq!(cache.fallbacks, 2);
         cache.record_captures(1);
+        assert!(
+            !cache.capture_disabled(),
+            "a working capture ends the pause"
+        );
         cache.record_replays(5);
         assert_eq!(cache.captures, 1);
         assert_eq!(cache.replays, 5);
+    }
+
+    #[test]
+    fn graph_key_isolates_overlay_id_and_forces_eager_bypass_for_lora() {
+        let f = flags();
+        let k_base = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(0);
+        let k_ov1 = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(1);
+        let k_ov2 = GlimmerGraphKey::new(4, 4, f, 52).with_overlay(2);
+        assert_ne!(k_base, k_ov1);
+        assert_ne!(k_ov1, k_ov2);
+
+        let toks = vec![1i32; 4];
+        let slots = vec![0i32, 1, 2, 3];
+        let pos = vec![10i32; 4];
+        let b = batch_of(&slots, &pos, &toks, None);
+        assert_eq!(graph_key_for_batch_with_overlay(&b, f, 52, 0), Some(k_base));
+        assert_eq!(graph_key_for_batch_with_overlay(&b, f, 52, 1), None);
+        assert_eq!(graph_key_for_batch_with_overlay(&b, f, 52, 42), None);
     }
 }

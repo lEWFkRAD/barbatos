@@ -59,6 +59,11 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "sandbox_shell",
 ];
 
+/// Read-only Tier-1 syscall that returns image pixels instead of text. Kept out of
+/// [`TIER1_KERNEL_NAMES`] because only backends that can splice vision rows into a live
+/// turn may intercept it (see [`TirSessionConfig::view_image_enabled`]).
+pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
+
 /// Subset of Tier-1 kernel syscalls that mutate state or execute arbitrary code;
 /// refused when `TirSessionConfig::readonly_only` is set (`X-Barbatos-Tir-Policy: readonly`).
 pub const TIER1_MUTATING_NAMES: &[&str] = &["sandbox_patch", "sandbox_test", "sandbox_shell"];
@@ -190,6 +195,10 @@ pub struct PassOutcome {
     pub latency_ms: f64,
     pub is_tier0: bool,
     pub is_error: bool,
+    /// Base64 image bytes returned by `view_image`. Never part of `output`, so pixels cannot
+    /// leak into telemetry markers, hop history, or logs.
+    #[serde(skip)]
+    pub image_b64: Option<std::sync::Arc<str>>,
 }
 
 impl PassOutcome {
@@ -257,6 +266,8 @@ pub struct TirSessionConfig {
     pub max_batch_size: usize,
     /// Individual per-call timeout applied inside a parallel TIR batch (default 2.5s).
     pub per_call_timeout: Duration,
+    /// Intercept `view_image` (default false: backend cannot continue a turn with new images).
+    pub view_image_enabled: bool,
 }
 
 impl Default for TirSessionConfig {
@@ -285,6 +296,7 @@ impl Default for TirSessionConfig {
             readonly_only: false,
             max_batch_size: default_max_batch_size(),
             per_call_timeout: DEFAULT_WORKER_TIMEOUT,
+            view_image_enabled: false,
         }
     }
 }
@@ -975,7 +987,8 @@ impl TirSessionFsm {
         }
 
         // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, cua_inspect, fork_think, sandbox_*)
-        if TIER1_KERNEL_NAMES.contains(&name) && !client_owned {
+        let is_view_image = name == VIEW_IMAGE_TOOL_NAME && self.config.view_image_enabled;
+        if (TIER1_KERNEL_NAMES.contains(&name) || is_view_image) && !client_owned {
             if !self.config.kernel_enabled() {
                 return TirDispatchDecision::RefusedTier1 {
                     tool_name: call.name.clone(),
@@ -1170,9 +1183,26 @@ impl TirSessionFsm {
                     .or(self.config.cwd.as_deref());
                 if let Some(c) = effective_cwd {
                     if is_denied_sensitive_path(c) {
+                        let reason = if is_kernel_virtual_fs_path(c, None) {
+                            format!(
+                                "fs_inspect refused: sensitive cwd is denied. {SYS_PROC_NON_RETRY_HINT}"
+                            )
+                        } else {
+                            "fs_inspect refused: sensitive cwd is denied".to_string()
+                        };
                         return TirDispatchDecision::RefusedTier1 {
                             tool_name: call.name.clone(),
-                            reason: "fs_inspect refused: sensitive cwd is denied".to_string(),
+                            reason,
+                        };
+                    }
+                    if is_kernel_virtual_fs_path(c, None)
+                        && !path_within_allowed_roots(c, None, &self.effective_allowed_roots())
+                    {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: format!(
+                                "fs_inspect refused: kernel/device cwd '{c}' is outside workspace roots. {SYS_PROC_NON_RETRY_HINT}"
+                            ),
                         };
                     }
                 }
@@ -1183,9 +1213,48 @@ impl TirSessionFsm {
                     .and_then(Value::as_str)
                 {
                     if is_denied_sensitive_path_in_cwd(p, effective_cwd) {
+                        let reason = if is_kernel_virtual_fs_path(p, effective_cwd) {
+                            format!(
+                                "fs_inspect refused: sensitive path '{p}' is denied. {SYS_PROC_NON_RETRY_HINT}"
+                            )
+                        } else {
+                            format!("fs_inspect refused: sensitive path '{p}' is denied")
+                        };
                         return TirDispatchDecision::RefusedTier1 {
                             tool_name: call.name.clone(),
-                            reason: format!("fs_inspect refused: sensitive path '{p}' is denied"),
+                            reason,
+                        };
+                    }
+                    if is_kernel_virtual_fs_path(p, effective_cwd)
+                        && !path_within_allowed_roots(
+                            p,
+                            effective_cwd,
+                            &self.effective_allowed_roots(),
+                        )
+                    {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: format!(
+                                "fs_inspect refused: kernel/device path '{p}' is outside workspace roots. {SYS_PROC_NON_RETRY_HINT}"
+                            ),
+                        };
+                    }
+                }
+                // A model-supplied `paths` list gets the same sensitive-path refusal as `path`.
+                if let Some(paths) = params.get("paths") {
+                    let all_ok = paths.as_array().is_some_and(|list| {
+                        list.iter().all(|item| {
+                            item.as_str().is_some_and(|p| {
+                                !p.trim().is_empty()
+                                    && !is_denied_sensitive_path_in_cwd(p, effective_cwd)
+                            })
+                        })
+                    });
+                    if !all_ok {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: "fs_inspect refused: a path in 'paths' is denied or malformed"
+                                .to_string(),
                         };
                     }
                 }
@@ -1337,10 +1406,17 @@ impl TirSessionFsm {
                 .iter()
                 .map(|o| {
                     let err_preview: String = o.output.replace('\n', " ").chars().take(220).collect();
+                    let extra_hint = if o.tool_name == "fs_inspect"
+                        && (has_sys_or_proc_segment(&o.summary) || has_sys_or_proc_segment(&o.output))
+                    {
+                        format!(" {SYS_PROC_NON_RETRY_HINT}")
+                    } else {
+                        String::new()
+                    };
                     format_inkling2_tool_result(
                         &o.tool_name,
                         &format!(
-                            "[KV-ROLLBACK] Previous attempt ({}) failed: {}. Rewound {} failed tokens; try a different approach.",
+                            "[KV-ROLLBACK] Previous attempt ({}) failed: {}. Rewound {} failed tokens; try a different approach.{extra_hint}",
                             o.summary, err_preview, tokens_burned
                         ),
                     )
@@ -1484,6 +1560,35 @@ impl TirSessionFsm {
 
         KvAction::None
     }
+}
+
+const SYS_PROC_NON_RETRY_HINT: &str =
+    "Do not retry fs_inspect on /sys/ or /proc/ paths; use `terminal` (e.g., `cat`/`head`) or `sys_probe` instead.";
+
+fn has_sys_or_proc_segment(text: &str) -> bool {
+    let t = text.trim();
+    t == "/sys"
+        || t == "/proc"
+        || t.starts_with("/sys/")
+        || t.starts_with("/proc/")
+        || t.contains(" /sys/")
+        || t.contains(" /proc/")
+        || t.contains("(/sys/")
+        || t.contains("(/proc/")
+}
+
+fn is_kernel_virtual_fs_path(raw: &str, cwd: Option<&str>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "/sys"
+        || trimmed == "/proc"
+        || trimmed.starts_with("/sys/")
+        || trimmed.starts_with("/proc/")
+    {
+        return true;
+    }
+    let resolved = resolve_path_best_effort(Path::new(trimmed), cwd);
+    let s = resolved.to_string_lossy();
+    s == "/sys" || s == "/proc" || s.starts_with("/sys/") || s.starts_with("/proc/")
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -1633,11 +1738,59 @@ fn build_sight_read_region_params(arguments: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// The folder a leading `~` stands for in a model-supplied path or working folder.
+///
+/// The worker expands `~` to its own home. That is `$HOME` whenever the worker runs on this
+/// machine, which is the case if `$HOME` and the allowed roots overlap. When they do not, the
+/// roots describe another machine (a remote worker), and its first root is taken as its home;
+/// if that guess is wrong the worker's own path jail still refuses the call.
+fn tilde_home(allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    let env_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| resolve_path_best_effort(Path::new(&h), None));
+    if let Some(home) = &env_home {
+        if allowed_roots
+            .iter()
+            .any(|root| home.starts_with(root) || root.starts_with(home))
+        {
+            return env_home;
+        }
+    }
+    allowed_roots.first().cloned().or(env_home)
+}
+
+/// Expand a leading `~` or `~/`. `None` for `~name` (another user's home), which is never
+/// inside the allowed roots, and for `~` when no home is known.
+fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if !raw.starts_with('~') {
+        return Some(PathBuf::from(raw));
+    }
+    let home = home?;
+    if raw == "~" {
+        return Some(home.to_path_buf());
+    }
+    let rest = raw.strip_prefix("~/")?;
+    Some(home.join(rest.trim_start_matches('/')))
+}
+
 fn path_within_allowed_roots(raw: &str, cwd: Option<&str>, allowed_roots: &[PathBuf]) -> bool {
     if allowed_roots.is_empty() {
         return false;
     }
-    let candidate = resolve_path_best_effort(Path::new(raw), cwd);
+    // Without this a `~/dir` working folder (`cd ~/dir && ls`) was resolved as a relative
+    // path named "~", fell outside every root, and sent the whole call to the outer harness.
+    let home = tilde_home(allowed_roots);
+    let Some(path) = expand_tilde(raw.trim(), home.as_deref()) else {
+        return false;
+    };
+    let cwd_expanded = match cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => match expand_tilde(c, home.as_deref()) {
+            Some(p) => Some(p.to_string_lossy().into_owned()),
+            None => return false,
+        },
+        None => None,
+    };
+    let candidate = resolve_path_best_effort(&path, cwd_expanded.as_deref());
     allowed_roots
         .iter()
         .any(|root| candidate == *root || candidate.starts_with(root))
@@ -1671,6 +1824,22 @@ fn worker_params_within_allowed_roots(
                 continue;
             }
             if !path_within_allowed_roots(trimmed, cwd, allowed_roots) {
+                return false;
+            }
+        }
+    }
+    // Multi-path `grep`: every named path must sit inside the roots, and a malformed
+    // `paths` value is never intercepted.
+    if let Some(paths) = params.get("paths") {
+        let Some(list) = paths.as_array() else {
+            return false;
+        };
+        for item in list {
+            let Some(raw) = item.as_str() else {
+                return false;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !path_within_allowed_roots(trimmed, cwd, allowed_roots) {
                 return false;
             }
         }
@@ -2990,5 +3159,175 @@ mod readonly_policy_tests {
             callee_fsm.decide(&d),
             TirDispatchDecision::RefusedTier1 { .. }
         ));
+    }
+
+    #[test]
+    fn fs_inspect_on_sys_or_proc_surfaces_non_retry_terminal_or_sys_probe_hint() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/modesty-owner".to_string());
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            cwd: Some(home.clone()),
+            allowed_roots: vec![PathBuf::from(&home)],
+            ..Default::default()
+        });
+
+        for path in [
+            "/sys/class/input/event6/device/inhibited",
+            "/proc/cpuinfo",
+            "/proc/self/environ",
+        ] {
+            let dec = fsm.decide(&ToolCall {
+                name: "fs_inspect".into(),
+                arguments: json!({"op": "read_lines", "path": path}),
+                raw_payload: String::new(),
+            });
+            match dec {
+                TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+                    assert_eq!(tool_name, "fs_inspect");
+                    assert!(
+                        reason.contains("Do not retry fs_inspect")
+                            && reason.contains("terminal")
+                            && reason.contains("sys_probe"),
+                        "expected non-retry hint for {path}, got: {reason}"
+                    );
+                }
+                other => panic!("expected RefusedTier1 for {path}, got {other:?}"),
+            }
+        }
+
+        // Rollback on an fs_inspect error referencing /sys/ also surfaces the non-retry hint.
+        let act = fsm.record_pass(
+            &[PassOutcome {
+                tool_name: "fs_inspect".into(),
+                summary: "fs_inspect(read_lines /sys/class/input/event6/device/inhibited)".into(),
+                output: "POLICY_DENIED: path outside allowed roots".into(),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: true,
+                image_b64: None,
+            }],
+            48,
+        );
+        match act {
+            KvAction::Rollback {
+                tombstone_block, ..
+            } => {
+                assert!(tombstone_block.contains("Do not retry fs_inspect"));
+                assert!(tombstone_block.contains("terminal"));
+                assert!(tombstone_block.contains("sys_probe"));
+            }
+            other => panic!("expected KvAction::Rollback, got {other:?}"),
+        }
+    }
+
+    fn tilde_test_fsm(root: PathBuf, cwd: Option<&str>) -> TirSessionFsm {
+        TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            cwd: cwd.map(String::from),
+            allowed_roots: vec![root],
+            ..TirSessionConfig::default()
+        })
+    }
+
+    fn tilde_decide(fsm: &TirSessionFsm, name: &str, arguments: Value) -> TirDispatchDecision {
+        fsm.decide(&ToolCall {
+            name: name.into(),
+            arguments,
+            raw_payload: String::new(),
+        })
+    }
+
+    #[test]
+    fn tilde_working_folder_is_inside_the_home_root() {
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME is set for tests"));
+        for cwd in [None, Some(home.to_str().unwrap())] {
+            let fsm = tilde_test_fsm(home.clone(), cwd);
+            for command in [
+                "cd ~/some-project && ls",
+                "cd ~/some-project && git status --short",
+                "cd ~ && ls",
+                "cd ~/some-project && sed -n '1,5p' README.md",
+                "ls ~/some-project",
+            ] {
+                let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+                assert!(
+                    matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                    "{command:?} with cwd {cwd:?} must be taken in-loop, got {dec:?}"
+                );
+            }
+            let dec = tilde_decide(&fsm, "read_file", json!({ "path": "~/some-project/a.txt" }));
+            assert!(
+                matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                "{dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_cannot_be_used_to_leave_the_roots() {
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME is set for tests"));
+        let fsm = tilde_test_fsm(home.clone(), Some(home.to_str().unwrap()));
+        for command in [
+            "cd ~/.. && ls",
+            "cd ~/../.. && cat etc/hostname",
+            "cat ~/../../etc/hostname",
+            "cat ~root/notes.txt",
+            "cd ~/project && cat ../../../etc/hostname",
+        ] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+                "{command:?} must go to the outer harness, got {dec:?}"
+            );
+        }
+        let dec = tilde_decide(&fsm, "read_file", json!({ "path": "~root/notes.txt" }));
+        assert!(
+            matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+            "{dec:?}"
+        );
+        // A sub-folder root: `~` itself is above it.
+        let fsm = tilde_test_fsm(home.join("only-this"), None);
+        let dec = tilde_decide(&fsm, "terminal", json!({ "command": "cd ~/other && ls" }));
+        assert!(
+            matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+            "{dec:?}"
+        );
+        let dec = tilde_decide(
+            &fsm,
+            "terminal",
+            json!({ "command": "cd ~/only-this/a && ls" }),
+        );
+        assert!(
+            matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+            "{dec:?}"
+        );
+    }
+
+    #[test]
+    fn tilde_means_the_first_root_when_the_roots_are_another_machine() {
+        // A root that does not overlap this machine's $HOME: the worker lives elsewhere.
+        let root = PathBuf::from("/srv/tir-tilde-test/remote-home");
+        let fsm = tilde_test_fsm(root.clone(), Some("/srv/tir-tilde-test/remote-home"));
+        for command in ["cd ~/proj && ls", "ls ~/proj", "cd ~ && git status"] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::InterceptTier1 { .. }),
+                "{command:?} must be taken in-loop, got {dec:?}"
+            );
+        }
+        let home = std::env::var("HOME").expect("HOME is set for tests");
+        for command in [
+            format!("cd {home} && ls"),
+            "cd ~/../other-home && ls".to_string(),
+            "cat ~/../../../etc/hostname".to_string(),
+        ] {
+            let dec = tilde_decide(&fsm, "terminal", json!({ "command": command }));
+            assert!(
+                matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+                "{command:?} must go to the outer harness, got {dec:?}"
+            );
+        }
     }
 }

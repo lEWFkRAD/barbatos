@@ -96,6 +96,27 @@ int32_t barbatos_glimmer_lt_prewarm(
     int32_t in_dim,
     int32_t out_bf16);
 
+// Prewarms a BF16xBF16->F32 cublasLt Tensor Core GEMM bucket (for DFlash-2 conv
+// kernel projections and rank-256 selector). Call before CUDA Graph capture.
+int32_t barbatos_glimmer_lt_bf16_prewarm(
+    BarbatosGlimmerLtCtx* ctx,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim);
+
+// Converts x_f32 [rows, in_dim] -> x_bf16_scratch [rows, in_dim] BF16, then computes
+// out_f32[rows, out_dim] = x_bf16 @ w_bf16[out_dim, in_dim]^T via BF16 Tensor Cores.
+int32_t barbatos_glimmer_lt_bf16_gemm_f32(
+    BarbatosGlimmerLtCtx* ctx,
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    uint16_t* x_bf16_scratch,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream);
+
 // ---- 2. Weight conversion (load time) ---------------------------------------------------------
 
 // Linear E2M1 code bytes needed for a converted [out_dim, in_dim] weight: out_dim * (in_dim / 2).

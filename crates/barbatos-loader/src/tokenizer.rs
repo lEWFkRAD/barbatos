@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bpe_common::{
-    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
+    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, pretokenizer_regex,
+    MAX_VOCAB_ID,
 };
 use crate::traits::TokenizerAssets;
 
@@ -164,7 +165,7 @@ impl InklingTokenizer {
         }
 
         // Standard GPT-4o pre-tokenizer compatible with Rust `regex` (without lookahead)
-        let pre_regex = Regex::new(
+        let pre_regex = pretokenizer_regex(
             r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+",
         )?;
 
@@ -1065,5 +1066,12 @@ mod tests {
             &tok.special_token_id("<|content_model_end_sampling|>")
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn text_in_every_script_fits_the_pretokenizer_cache() {
+        crate::bpe_common::test_support::assert_keeps_every_state(
+            &make_synthetic_inkling_tokenizer().pre_regex,
+        );
     }
 }

@@ -6,6 +6,7 @@
 //! the inference server.
 
 pub mod bundle;
+pub mod dense_lora;
 pub mod quant;
 pub mod qwen4;
 pub mod registry;
@@ -13,6 +14,14 @@ pub mod registry;
 pub use bundle::{
     DeltaBundle, DeltaManifest, ExpertFormat, ExpertPatch, ManifestPatchEntry, BARBATOS_RSI_MAGIC,
     BARBATOS_RSI_VERSION, MAX_BUNDLE_TOTAL_BYTES,
+};
+pub use dense_lora::{
+    apply_dense_lora_delta_cpu, bf16_bits_to_f32, decode_lora_matrix_to_f32,
+    encode_f32_to_lora_bytes, f32_to_bf16_bits, is_barbrsi3_file, DenseLoraBundle, DenseLoraDtype,
+    DenseLoraEntry, DenseLoraManifest, DenseLoraManifestEntry, DenseLoraTarget, DenseOverlayHandle,
+    DenseOverlayInfo, DenseOverlayRegistry, DenseOverlayTargetSlot, UploadedDenseLoraPair,
+    BARBATOS_RSI3_MAGIC, BARBATOS_RSI3_VERSION, BASE_DENSE_OVERLAY_ID, GLIMMER_ARCH,
+    MAX_ACTIVE_DENSE_OVERLAYS, MAX_DENSE_LORA_RANK,
 };
 pub use quant::{
     dequantize_nvfp4_matrix, dequantize_q8_0, f16_bits_to_f32, f32_to_f16_bits, f32_to_ue4m3,

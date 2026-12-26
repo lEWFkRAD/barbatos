@@ -2,6 +2,9 @@
 
 pub mod basalt_mf;
 mod bpe_common;
+mod bpe_ids;
+pub mod bulk_read;
+mod encode_limit;
 pub mod chat_types {
     pub use crate::tokenizer::{
         vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions,
@@ -28,6 +31,7 @@ pub use qwen3_embed::{
     layer_tensor, Qwen3EmbedConfig, Qwen3EmbedTokenizer, SafetensorsSet, StDtype, StTensorInfo,
     EMBED_TOKENS, FINAL_NORM, QWEN3_EOS_ID, QWEN3_PAD_ID,
 };
+
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
 pub use rowcache::{AlignedIoBuf, DirectRowFile, NvmeRowCache, RowWindow, DEFAULT_SECTOR_BYTES};
 pub use tokenizer::{

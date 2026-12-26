@@ -915,6 +915,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 1.0,
             is_tier0: false,
             is_error: true,
+            image_b64: None,
         }],
         20,
     );
@@ -931,6 +932,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 45.0,
             is_tier0: false,
             is_error: true,
+            image_b64: None,
         }],
         120,
     );
@@ -947,6 +949,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
             latency_ms: 2.3,
             is_tier0: true,
             is_error: true,
+            image_b64: None,
         }],
         64,
     );
@@ -981,6 +984,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: true,
+                image_b64: None,
             },
             PassOutcome {
                 tool_name: "fs_inspect".into(),
@@ -989,6 +993,7 @@ fn fsm_kv_rollback_triggers_on_all_failed_and_excludes_sandbox_test() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: false,
+                image_b64: None,
             },
         ],
         80,
@@ -1013,6 +1018,7 @@ fn fsm_deep_turn_kv_fold_triggers_at_4_hops_and_1200_older_tokens() {
             latency_ms: 3.2,
             is_tier0: false,
             is_error: false,
+            image_b64: None,
         }]
     };
 
@@ -1064,6 +1070,7 @@ fn fsm_deep_turn_kv_fold_does_not_trigger_below_1200_older_tokens() {
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: false,
+                image_b64: None,
             }],
             200, // older 2 hops = 400 < 1200
         );
@@ -1643,6 +1650,7 @@ fn fsm_motor_delegate_accepts_task_and_enforces_budget_and_sensitive_fs_inspect(
                 latency_ms: 1.0,
                 is_tier0: true,
                 is_error: false,
+                image_b64: None,
             },
             PassOutcome {
                 tool_name: "python_calc".into(),
@@ -1651,6 +1659,7 @@ fn fsm_motor_delegate_accepts_task_and_enforces_budget_and_sensitive_fs_inspect(
                 latency_ms: 1.0,
                 is_tier0: true,
                 is_error: false,
+                image_b64: None,
             },
         ],
         20,
@@ -1676,6 +1685,7 @@ fn fsm_pass_outcome_and_kv_fold_decoupling_and_reindexing() {
         latency_ms: 1.0,
         is_tier0: false,
         is_error: false,
+        image_b64: None,
     };
     assert!(!non_err.failed());
 
@@ -1695,6 +1705,7 @@ fn fsm_pass_outcome_and_kv_fold_decoupling_and_reindexing() {
             latency_ms: 1.0,
             is_tier0: false,
             is_error: false,
+            image_b64: None,
         }]
     };
     assert_eq!(fsm.record_pass(&mk(1), 700), KvAction::None);
@@ -2074,4 +2085,144 @@ fn wave2_security_regressions_triple_quote_proc_symlink_and_redaction() {
         !scrubbed.contains("MIIEpAIBAAKCAQEA"),
         "truncated PEM leaked: {scrubbed}"
     );
+}
+
+// --- read-only grep forms: several paths, -l, -c, -o, -A/-B/-C ---
+
+fn grep_rpc(cmd: &str) -> Option<ReadOnlyRpc> {
+    classify_readonly_terminal(cmd, Some("/home/u/proj"))
+}
+
+#[test]
+fn grep_plain_form_params_are_unchanged() {
+    let rpc = grep_rpc("grep -rn foo src").expect("plain grep");
+    assert_eq!(
+        rpc.params,
+        json!({
+            "op": "rg", "path": "src", "pattern": "foo", "ignore_case": false,
+            "fixed_strings": false, "glob": null, "cwd": "/home/u/proj"
+        })
+    );
+}
+
+#[test]
+fn grep_multiple_paths_are_all_forwarded() {
+    let rpc = grep_rpc("grep -n foo a.rs b.rs src/c.rs | head -20").expect("multi-path grep");
+    assert_eq!(rpc.params["path"], "a.rs");
+    assert_eq!(rpc.params["paths"], json!(["a.rs", "b.rs", "src/c.rs"]));
+    assert_eq!(rpc.params["pipe_filter"]["op"], "head");
+    let rpc = grep_rpc("rg -e foo a.rs b.rs").expect("-e with two paths");
+    assert_eq!(rpc.params["paths"], json!(["a.rs", "b.rs"]));
+}
+
+#[test]
+fn grep_multiple_paths_refused_when_any_is_sensitive_or_too_many() {
+    assert!(grep_rpc("grep -n foo a.rs ~/.ssh/id_rsa").is_none());
+    assert!(grep_rpc("grep -n foo a.rs .env").is_none());
+    assert!(grep_rpc("grep -n foo 1 2 3 4 5 6 7 8").is_some());
+    assert!(grep_rpc("grep -n foo 1 2 3 4 5 6 7 8 9").is_none());
+}
+
+#[test]
+fn grep_files_only_count_and_only_matching() {
+    let rpc = grep_rpc("grep -rl foo src").expect("-rl");
+    assert_eq!(rpc.params["files_only"], true);
+    assert!(rpc.params.get("count").is_none());
+    let rpc = grep_rpc("rg --files-with-matches foo").expect("long -l");
+    assert_eq!(rpc.params["files_only"], true);
+    let rpc = grep_rpc("grep -c foo a.rs").expect("-c");
+    assert_eq!(rpc.params["count"], true);
+    let rpc = grep_rpc("grep -oE \"v[0-9]+\" a.rs").expect("-o");
+    assert_eq!(rpc.params["only_matching"], true);
+}
+
+#[test]
+fn grep_context_flags() {
+    let rpc = grep_rpc("grep -n -A 3 foo a.rs").expect("-A 3");
+    assert_eq!(rpc.params["context_after"], 3);
+    assert_eq!(rpc.params["context_before"], 0);
+    assert_eq!(rpc.params["pattern"], "foo");
+    let rpc = grep_rpc("grep -B2 foo a.rs").expect("-B2");
+    assert_eq!(rpc.params["context_before"], 2);
+    assert_eq!(rpc.params["context_after"], 0);
+    let rpc = grep_rpc("rg -C 1 foo").expect("-C 1");
+    assert_eq!(rpc.params["context_before"], 1);
+    assert_eq!(rpc.params["context_after"], 1);
+    let rpc = grep_rpc("grep --context=4 foo a.rs").expect("--context=4");
+    assert_eq!(rpc.params["context_after"], 4);
+    // Oversized or malformed context is passed to the outer harness, never clamped.
+    let rpc = grep_rpc("grep -n -A 40 foo a.rs").expect("-A 40 is the limit");
+    assert_eq!(rpc.params["context_after"], 40);
+    assert!(grep_rpc("grep -A 41 foo a.rs").is_none());
+    assert!(grep_rpc("grep -A x foo a.rs").is_none());
+    assert!(grep_rpc("grep -A").is_none());
+}
+
+#[test]
+fn grep_combined_output_forms_go_outer() {
+    assert!(grep_rpc("grep -lc foo src").is_none());
+    assert!(grep_rpc("grep -o -A 2 foo a.rs").is_none());
+    assert!(grep_rpc("grep -l -C1 foo src").is_none());
+}
+
+#[test]
+fn grep_forbidden_and_unknown_flags_still_refused() {
+    assert!(grep_rpc("grep -l -f pats.txt src").is_none());
+    assert!(grep_rpc("rg --pre=sh -l foo src").is_none());
+    assert!(grep_rpc("grep -lz foo src").is_none());
+    assert!(grep_rpc("grep -q foo a.rs").is_none());
+}
+
+#[test]
+fn multi_path_grep_outside_roots_is_not_intercepted() {
+    let mut cfg = TirSessionConfig {
+        mode: TirMode::KernelMerge,
+        tier1_authorized: true,
+        cwd: Some("/home/u/proj".to_string()),
+        ..Default::default()
+    };
+    cfg.allowed_roots = vec![std::path::PathBuf::from("/home/u")];
+    let fsm = TirSessionFsm::new(cfg);
+    let call = |cmd: &str| ToolCall {
+        name: "terminal".to_string(),
+        arguments: json!({ "command": cmd }),
+        raw_payload: String::new(),
+    };
+    let inside = fsm.decide_many(&call("grep -n foo a.rs /home/u/other/b.rs"));
+    assert!(matches!(
+        inside[0],
+        TirDispatchDecision::InterceptTier1 { .. }
+    ));
+    let outside = fsm.decide_many(&call("grep -n foo a.rs /etc/hosts"));
+    assert!(matches!(
+        outside[0],
+        TirDispatchDecision::PassThroughToOuter { .. }
+    ));
+}
+
+#[test]
+fn direct_fs_inspect_with_sensitive_paths_entry_is_refused() {
+    let fsm = TirSessionFsm::new(TirSessionConfig {
+        mode: TirMode::KernelMerge,
+        tier1_authorized: true,
+        cwd: Some("/home/u/proj".to_string()),
+        ..Default::default()
+    });
+    let call = |paths: Value| ToolCall {
+        name: "fs_inspect".to_string(),
+        arguments: json!({ "op": "rg", "pattern": "x", "path": "a.rs", "paths": paths }),
+        raw_payload: String::new(),
+    };
+    assert!(matches!(
+        fsm.decide(&call(json!(["a.rs", "~/.ssh/id_rsa"]))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
+    assert!(matches!(
+        fsm.decide(&call(json!("a.rs"))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
+    assert!(!matches!(
+        fsm.decide(&call(json!(["a.rs", "b.rs"]))),
+        TirDispatchDecision::RefusedTier1 { .. }
+    ));
 }

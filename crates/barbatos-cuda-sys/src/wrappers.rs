@@ -238,6 +238,15 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
         name: [0; 128],
     };
     check(unsafe { ffi::barbatos_cuda_init(device_id, &mut raw) })?;
+    // Load the Rust kernels before any graph capture, and fail at startup if the cubin is bad.
+    #[cfg(feature = "rust-kernels")]
+    if crate::rk::switch::enabled() {
+        let n = crate::rk::preload().map_err(|(name, code)| CudaError::Runtime {
+            code,
+            message: format!("loading Rust kernel {name}"),
+        })?;
+        eprintln!("[rust-kernels] {n} Rust GPU kernels active");
+    }
     let name_bytes: [u8; 128] = raw.name.map(|c| c as u8);
     let name = match CStr::from_bytes_until_nul(&name_bytes) {
         Ok(cstr) => cstr.to_string_lossy().into_owned(),
@@ -284,7 +293,10 @@ impl CudaStream {
         let mut raw: *mut c_void = std::ptr::null_mut();
         check(unsafe { ffi::barbatos_cuda_stream_create(&mut raw) })?;
         Ok(Self {
-            raw: NonNull::new(raw).expect("non-null cudaStream_t"),
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_stream_create returned null".into(),
+            })?,
         })
     }
 
@@ -338,25 +350,43 @@ unsafe impl Sync for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn begin_capture(stream: &CudaStream) -> Result<()> {
+        if crate::graph_rust::enabled() {
+            return unsafe { crate::graph_rust::begin_capture(stream.raw()) };
+        }
         check(unsafe { ffi::barbatos_graph_begin_capture(stream.raw()) })
     }
 
     pub fn end_capture(stream: &CudaStream) -> Result<Self> {
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
+        let raw = if crate::graph_rust::enabled() {
+            unsafe { crate::graph_rust::end_capture(stream.raw()) }?
+        } else {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
+            raw
+        };
         Ok(Self {
-            raw: NonNull::new(raw).expect("non-null cudaGraphExec_t"),
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_graph_end_capture returned null".into(),
+            })?,
         })
     }
 
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        if crate::graph_rust::enabled() {
+            return unsafe { crate::graph_rust::launch(self.raw.as_ptr(), stream.raw()) };
+        }
         check(unsafe { ffi::barbatos_graph_launch(self.raw.as_ptr(), stream.raw()) })
     }
 }
 
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
-        let _ = unsafe { ffi::barbatos_graph_destroy(self.raw.as_ptr()) };
+        if crate::graph_rust::enabled() {
+            let _ = unsafe { crate::graph_rust::destroy(self.raw.as_ptr()) };
+        } else {
+            let _ = unsafe { ffi::barbatos_graph_destroy(self.raw.as_ptr()) };
+        }
     }
 }
 
@@ -443,10 +473,16 @@ impl Drop for StreamCaptureGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let mut raw: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { ffi::barbatos_graph_end_capture(self.stream.raw(), &mut raw) };
-            if rc == 0 && !raw.is_null() {
-                let _ = unsafe { ffi::barbatos_graph_destroy(raw) };
+            if crate::graph_rust::enabled() {
+                if let Ok(raw) = unsafe { crate::graph_rust::end_capture(self.stream.raw()) } {
+                    let _ = unsafe { crate::graph_rust::destroy(raw) };
+                }
+            } else {
+                let mut raw: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { ffi::barbatos_graph_end_capture(self.stream.raw(), &mut raw) };
+                if rc == 0 && !raw.is_null() {
+                    let _ = unsafe { ffi::barbatos_graph_destroy(raw) };
+                }
             }
         }
     }
@@ -1403,8 +1439,15 @@ impl VmmBuf {
 
     /// Unmap and release physical chunks `start_chunk..num_chunks`, reclaiming physical VRAM.
     pub fn unmap_from_chunk(&mut self, start_chunk: usize) -> usize {
+        self.unmap_chunks(start_chunk, self.mapped.len())
+    }
+
+    /// Unmap and release physical chunks `start_chunk..end_chunk`. Returns the bytes freed.
+    ///
+    /// Caller MUST ensure no in-flight GPU work uses them (`stream.sync()`) before calling.
+    pub fn unmap_chunks(&mut self, start_chunk: usize, end_chunk: usize) -> usize {
         let mut freed = 0usize;
-        for ci in start_chunk..self.mapped.len() {
+        for ci in start_chunk..end_chunk.min(self.mapped.len()) {
             if self.mapped[ci].is_some() {
                 let offset = ci * self.chunk_bytes;
                 let _ = unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) };
@@ -1423,5 +1466,23 @@ impl Drop for VmmBuf {
         if self.va != 0 && self.reserved_bytes > 0 {
             let _ = unsafe { ffi::barbatos_vmm_free_va(self.va, self.reserved_bytes) };
         }
+    }
+}
+
+#[cfg(all(test, feature = "cpu-stub"))]
+mod cpu_stub_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_stub_reports_no_devices_and_returns_errors_without_panicking() {
+        assert_eq!(device_count().unwrap(), 0);
+        assert!(init_device(0).is_err());
+        assert!(mem_info(0).is_err());
+        assert!(CudaStream::new().is_err());
+        assert!(CudaEvent::new().is_err());
+        assert!(CudaEvent::new_notiming().is_err());
+        assert!(DeviceBuf::alloc(64).is_err());
+        assert!(PinnedBuf::alloc(64).is_err());
+        assert!(VmmBuf::granularity(0).is_err());
     }
 }

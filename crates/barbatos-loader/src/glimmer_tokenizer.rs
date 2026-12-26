@@ -8,15 +8,22 @@
 //! Streaming parsing ports vLLM's `muse_glimmer_reasoning_parser.py` and
 //! `muse_glimmer_tool_parser.py` channel scoping + structural-marker holdback.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::bpe_common::{
-    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
+    gpt2_bytes_to_unicode, pretokenizer_regex, try_for_each_pretokenized_chunk, MAX_VOCAB_ID,
 };
+use crate::bpe_ids::{FoldMap, IdPairBpe};
+pub use crate::encode_limit::{EncodeLimit, EncodeStop};
+use crate::encode_limit::{MinTokens, LONG_PIECE_BYTES};
 use crate::tokenizer::{ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
 
@@ -340,16 +347,15 @@ fn python_scalar_str(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct GlimmerTokenizer {
-    /// gpt2-encoded piece string -> token id (base 200,000 vocab)
-    vocab: HashMap<String, u32>,
+    /// Base 200,000 vocab and its merge rules.
+    bpe: IdPairBpe,
     /// token id -> raw bytes (for decoding)
     id_to_bytes: Vec<Vec<u8>>,
     is_special: Vec<bool>,
-    /// `"{left}\0{right}"` -> merge rank
-    merges: HashMap<String, usize>,
-    byte_encoder: [char; 256],
-    /// Special tokens sorted longest-first for greedy matching.
-    special_tokens: Vec<(String, u32)>,
+    /// Text of a special token -> id. The first entry counts when a text is listed twice.
+    special_tokens: FoldMap<Box<[u8]>, u32>,
+    /// The lengths that occur in `special_tokens`, longest first, for greedy matching.
+    special_lens: Vec<usize>,
     special_by_name: HashMap<String, u32>,
     pre_regex: Regex,
     pub bos_token_id: u32,
@@ -359,6 +365,8 @@ pub struct GlimmerTokenizer {
     pub pad_token_id: u32,
     pub start_token_id: u32,
     pub message_token_id: u32,
+    /// Built the first time a very long piece may not fit.
+    min_tokens: OnceLock<MinTokens>,
 }
 
 impl GlimmerTokenizer {
@@ -393,11 +401,10 @@ impl GlimmerTokenizer {
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow!("tokenizer.json model.vocab is missing"))?;
 
-        let (byte_encoder, byte_decoder) = gpt2_bytes_to_unicode();
+        let (_, byte_decoder) = gpt2_bytes_to_unicode();
 
-        let mut vocab: HashMap<String, u32> = HashMap::with_capacity(vocab_obj.len() + 2048);
         let mut max_id = 0usize;
-        let mut base_entries: Vec<(String, u32)> = Vec::with_capacity(vocab_obj.len());
+        let mut base_entries: Vec<(&str, u32)> = Vec::with_capacity(vocab_obj.len());
         for (piece, val) in vocab_obj {
             let id = val
                 .as_u64()
@@ -407,8 +414,7 @@ impl GlimmerTokenizer {
                 bail!("tokenizer vocab token ID {id} exceeds max allowed {MAX_VOCAB_ID}");
             }
             max_id = max_id.max(id as usize);
-            base_entries.push((piece.clone(), id));
-            vocab.insert(piece.clone(), id);
+            base_entries.push((piece, id));
         }
 
         // Added tokens (2048 reserved/special slots 200000..202047).
@@ -438,65 +444,88 @@ impl GlimmerTokenizer {
         let mut id_to_bytes: Vec<Vec<u8>> = vec![Vec::new(); n];
         let mut is_special = vec![false; n];
 
+        // A piece with a character outside the byte alphabet decodes as its own text and can never
+        // be produced by encoding.
+        let mut byte_of = [None; 512];
+        for (c, b) in byte_decoder {
+            byte_of[c as usize] = Some(b);
+        }
+        let push_raw = |raw: &mut Vec<u8>, piece: &str| {
+            piece.chars().all(|c| {
+                let byte = byte_of.get(c as usize).copied().flatten();
+                raw.extend(byte);
+                byte.is_some()
+            })
+        };
+        let mut pieces: FoldMap<Box<[u8]>, u32> =
+            FoldMap::with_capacity_and_hasher(base_entries.len(), Default::default());
+        let mut id_taken = vec![false; n];
         for (piece, id) in base_entries {
-            let mut raw = Vec::with_capacity(piece.len());
-            let mut ok = true;
-            for ch in piece.chars() {
-                if let Some(&b) = byte_decoder.get(&ch) {
-                    raw.push(b);
-                } else {
-                    ok = false;
-                    break;
-                }
+            // Merge rules are stored by id, so an id must name one piece.
+            if std::mem::replace(&mut id_taken[id as usize], true) {
+                bail!("tokenizer.json model.vocab gives id {id} to more than one piece");
             }
-            id_to_bytes[id as usize] = if ok { raw } else { piece.as_bytes().to_vec() };
+            let mut raw = Vec::with_capacity(piece.len());
+            if push_raw(&mut raw, piece) {
+                pieces.insert(raw.as_slice().into(), id);
+            } else {
+                raw = piece.as_bytes().to_vec();
+            }
+            id_to_bytes[id as usize] = raw;
         }
 
-        let mut special_tokens: Vec<(String, u32)> = Vec::with_capacity(added.len());
+        let mut special_tokens: FoldMap<Box<[u8]>, u32> = FoldMap::default();
         let mut special_by_name: HashMap<String, u32> = HashMap::with_capacity(added.len());
         for (id, content, special) in added {
             id_to_bytes[id as usize] = content.as_bytes().to_vec();
             is_special[id as usize] = special;
             if special {
                 special_by_name.insert(content.clone(), id);
-                special_tokens.push((content, id));
+                special_tokens
+                    .entry(content.into_bytes().into())
+                    .or_insert(id);
             }
         }
-        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let mut special_lens: Vec<usize> = special_tokens.keys().map(|t| t.len()).collect();
+        special_lens.sort_unstable_by(|a, b| b.cmp(a));
+        special_lens.dedup();
 
         // BPE merges: array of [left, right] pairs or "left right" strings.
-        let mut merges: HashMap<String, usize> = HashMap::new();
         let merges_val = model
             .get("merges")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("tokenizer.json model.merges is missing"))?;
+        let mut bpe = IdPairBpe::new(pieces, merges_val.len());
+        let mut joined = Vec::new();
         for (rank, m) in merges_val.iter().enumerate() {
             let (a, b) = if let Some(pair) = m.as_array() {
                 if pair.len() != 2 {
                     bail!("tokenizer.json merge {rank} is not a pair");
                 }
                 (
-                    pair[0].as_str().unwrap_or("").to_string(),
-                    pair[1].as_str().unwrap_or("").to_string(),
+                    pair[0].as_str().unwrap_or(""),
+                    pair[1].as_str().unwrap_or(""),
                 )
             } else if let Some(s) = m.as_str() {
                 match s.split_once(' ') {
-                    Some((a, b)) => (a.to_string(), b.to_string()),
+                    Some((a, b)) => (a, b),
                     None => bail!("malformed tokenizer.json merge string: {s}"),
                 }
             } else {
                 bail!("malformed tokenizer.json merge at rank {rank}");
             };
-            let mut key = String::with_capacity(a.len() + b.len() + 1);
-            key.push_str(&a);
-            key.push('\0');
-            key.push_str(&b);
-            merges.insert(key, rank);
+            joined.clear();
+            if push_raw(&mut joined, a) {
+                let split = joined.len();
+                if push_raw(&mut joined, b) {
+                    bpe.add_merge(rank as u32, &joined, split);
+                }
+            }
         }
 
         // Pre-tokenizer regex from tokenizer.json (Rust `regex` has no lookahead;
         // `\s+(?!\S)` is emulated by `for_each_pretokenized_chunk`).
-        let pre_regex = Regex::new(
+        let pre_regex = pretokenizer_regex(
             r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+",
         )?;
 
@@ -512,12 +541,11 @@ impl GlimmerTokenizer {
         let message_token_id = resolve(GLIMMER_MESSAGE_NAME, GLIMMER_MESSAGE_TOKEN_ID);
 
         Ok(Self {
-            vocab,
+            bpe,
             id_to_bytes,
             is_special,
-            merges,
-            byte_encoder,
             special_tokens,
+            special_lens,
             special_by_name,
             pre_regex,
             bos_token_id,
@@ -527,6 +555,7 @@ impl GlimmerTokenizer {
             pad_token_id,
             start_token_id,
             message_token_id,
+            min_tokens: OnceLock::new(),
         })
     }
 
@@ -546,111 +575,93 @@ impl GlimmerTokenizer {
             .unwrap_or(&[])
     }
 
-    fn encode_bpe_chunk(&self, piece: &str, out: &mut Vec<u32>) {
-        if piece.is_empty() {
+    /// Adds nothing once `cancelled` is set; the caller checks that before it uses `out`.
+    fn encode_bpe_chunk(&self, piece: &str, out: &mut Vec<u32>, cancelled: &AtomicBool) {
+        if piece.is_empty() || cancelled.load(Ordering::Relaxed) {
             return;
         }
-        // Map raw UTF-8 bytes to GPT-2 printable Unicode chars.
-        let mut mapped = String::with_capacity(piece.len());
-        for &b in piece.as_bytes() {
-            mapped.push(self.byte_encoder[b as usize]);
-        }
-        let n_chars = mapped.chars().count();
-        if n_chars == 0 {
-            return;
-        }
-        if let Some(&id) = self.vocab.get(&mapped) {
-            out.push(id);
-            return;
-        }
-        let mut starts: Vec<usize> = Vec::with_capacity(n_chars);
-        let mut ends: Vec<usize> = Vec::with_capacity(n_chars);
-        for (idx, ch) in mapped.char_indices() {
-            starts.push(idx);
-            ends.push(idx + ch.len_utf8());
-        }
-        bpe_merge_spans(
-            &starts,
-            &mut ends,
-            |(ls, le), (rs, re)| {
-                let mut key = String::with_capacity((le - ls) + (re - rs) + 1);
-                key.push_str(&mapped[ls..le]);
-                key.push('\0');
-                key.push_str(&mapped[rs..re]);
-                match self.merges.get(&key) {
-                    Some(&rank) => {
-                        let mut merged = String::with_capacity(re - ls);
-                        merged.push_str(&mapped[ls..le]);
-                        merged.push_str(&mapped[rs..re]);
-                        if self.vocab.contains_key(&merged) {
-                            rank
-                        } else {
-                            usize::MAX
-                        }
-                    }
-                    None => usize::MAX,
-                }
-            },
-            |s, e| {
-                let sub = &mapped[s..e];
-                if let Some(&id) = self.vocab.get(sub) {
-                    out.push(id);
-                } else {
-                    // Fallback: emit single mapped chars (all single bytes exist).
-                    for ch in sub.chars() {
-                        let mut one = String::new();
-                        one.push(ch);
-                        if let Some(&id) = self.vocab.get(&one) {
-                            out.push(id);
-                        }
-                    }
-                }
-            },
-        );
+        self.bpe.encode_piece(piece.as_bytes(), out);
     }
 
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
-        for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
-            self.encode_bpe_chunk(piece, out);
+    fn encode_ordinary(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        limit: &EncodeLimit,
+    ) -> Result<(), EncodeStop> {
+        let flow = try_for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
+            if let Err(stop) = self.check_piece(piece, out.len(), limit) {
+                return ControlFlow::Break(stop);
+            }
+            self.encode_bpe_chunk(piece, out, limit.cancelled);
+            ControlFlow::Continue(())
         });
+        match flow {
+            ControlFlow::Break(stop) => Err(stop),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// Stop before `piece` when the answer is already known. Text without spaces is one piece
+    /// however long it is, so a long piece that could cross the limit is first checked against
+    /// the fewest tokens it can possibly become.
+    fn check_piece(&self, piece: &str, have: usize, limit: &EncodeLimit) -> Result<(), EncodeStop> {
+        limit.check(have)?;
+        if piece.len() < LONG_PIECE_BYTES || have.saturating_add(piece.len()) < limit.max_tokens {
+            return Ok(());
+        }
+        let room = limit.max_tokens - have;
+        let fewest = self
+            .min_tokens
+            .get_or_init(|| MinTokens::new(self.bpe.piece_keys()))
+            .at_least(piece.as_bytes(), room, limit.cancelled);
+        limit.check(have + fewest)
     }
 
     /// Encode text. When `allow_special` is true, special tokens are emitted by id.
     pub fn encode(&self, text: &str, allow_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
+        // Without a limit nothing can stop the encoder early.
+        let _ = self.encode_into(text, allow_special, &mut out, &EncodeLimit::NONE);
+        out
+    }
+
+    fn encode_into(
+        &self,
+        text: &str,
+        allow_special: bool,
+        out: &mut Vec<u32>,
+        limit: &EncodeLimit,
+    ) -> Result<(), EncodeStop> {
         if !allow_special || self.special_tokens.is_empty() {
-            self.encode_ordinary(text, &mut out);
-            return out;
+            self.encode_ordinary(text, out, limit)?;
+            return limit.check(out.len());
         }
         let mut pos = 0usize;
         let mut ordinary_start = 0usize;
-        while pos < text.len() {
-            let rest = &text[pos..];
-            let mut matched: Option<(usize, u32)> = None;
-            if rest.starts_with("<|") {
-                for (tok, tid) in &self.special_tokens {
-                    if rest.starts_with(tok.as_str()) {
-                        matched = Some((tok.len(), *tid));
-                        break;
-                    }
-                }
-            }
+        while let Some(found) = text[pos..].find("<|") {
+            pos += found;
+            let rest = &text.as_bytes()[pos..];
+            let matched = self.special_lens.iter().find_map(|&len| {
+                let id = self.special_tokens.get(rest.get(..len)?)?;
+                Some((len, *id))
+            });
             if let Some((len, tid)) = matched {
                 if ordinary_start < pos {
-                    self.encode_ordinary(&text[ordinary_start..pos], &mut out);
+                    self.encode_ordinary(&text[ordinary_start..pos], out, limit)?;
                 }
                 out.push(tid);
+                limit.check(out.len())?;
                 pos += len;
                 ordinary_start = pos;
             } else {
-                let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                pos += ch_len;
+                pos += 1;
             }
         }
         if ordinary_start < text.len() {
-            self.encode_ordinary(&text[ordinary_start..], &mut out);
+            self.encode_ordinary(&text[ordinary_start..], out, limit)?;
         }
-        out
+        limit.check(out.len())
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
@@ -668,6 +679,19 @@ impl GlimmerTokenizer {
         self.encode(prompt, true)
     }
 
+    /// [`Self::encode_prompt`] that gives up as soon as the prompt is certain to reach
+    /// `limit.max_tokens`, or when `limit.cancelled` is set. A prompt below the limit always
+    /// gets exactly the ids of [`Self::encode_prompt`].
+    pub fn encode_prompt_limited(
+        &self,
+        prompt: &str,
+        limit: &EncodeLimit,
+    ) -> Result<Vec<u32>, EncodeStop> {
+        let mut out = Vec::new();
+        self.encode_into(prompt, true, &mut out, limit)?;
+        Ok(out)
+    }
+
     /// Encode a rendered prompt containing [`GLIMMER_IMAGE_SENTINEL`] markers,
     /// expanding the `i`-th marker into
     /// `[<|image_start|>, <|patch|> * image_token_counts[i], <|image_end|>]`.
@@ -680,9 +704,20 @@ impl GlimmerTokenizer {
         rendered: &str,
         image_token_counts: &[usize],
     ) -> Result<Vec<u32>> {
+        self.encode_prompt_with_images_limited(rendered, image_token_counts, &EncodeLimit::NONE)
+    }
+
+    /// [`Self::encode_prompt_with_images`] with the early stop of
+    /// [`Self::encode_prompt_limited`]; the error is then an [`EncodeStop`].
+    pub fn encode_prompt_with_images_limited(
+        &self,
+        rendered: &str,
+        image_token_counts: &[usize],
+        limit: &EncodeLimit,
+    ) -> Result<Vec<u32>> {
         if !rendered.contains(GLIMMER_IMAGE_SENTINEL) {
             if image_token_counts.is_empty() {
-                return Ok(self.encode_prompt(rendered));
+                return Ok(self.encode_prompt_limited(rendered, limit)?);
             }
             bail!(
                 "encode_prompt_with_images: {} image token counts supplied but no image sentinel in prompt",
@@ -700,7 +735,7 @@ impl GlimmerTokenizer {
         let mut out = Vec::new();
         for (i, span) in spans.iter().enumerate() {
             if !span.is_empty() {
-                out.extend(self.encode_prompt(span));
+                self.encode_into(span, true, &mut out, limit)?;
             }
             if i < n_sentinels {
                 out.push(GLIMMER_IMAGE_START_TOKEN_ID);
@@ -709,6 +744,7 @@ impl GlimmerTokenizer {
                     image_token_counts[i],
                 ));
                 out.push(GLIMMER_IMAGE_END_TOKEN_ID);
+                limit.check(out.len())?;
             }
         }
         Ok(out)
@@ -1070,6 +1106,7 @@ impl GlimmerTokenizer {
         s.push_str(&sys_parts.join("\n\n"));
         s.push_str("<|eot|>");
 
+        let call_names = LazyCell::new(|| tool_call_names(messages));
         for (idx, message) in rest.iter().enumerate() {
             let role = message.role.as_str();
             let end_token = if idx + 1 < rest.len() && rest[idx + 1].role == role {
@@ -1098,7 +1135,8 @@ impl GlimmerTokenizer {
                     s.push_str("<|eot|>");
                 }
                 "tool" => {
-                    let tname = resolve_tool_message_name(message, messages)?;
+                    let tname =
+                        resolve_tool_message_name(message, |id| call_names.get(id).copied())?;
                     s.push_str("<|start|>tool ");
                     s.push_str(&glimmer_esc_header(&tname));
                     s.push_str("<|message|><tool_output name=\"");
@@ -1221,29 +1259,35 @@ impl GlimmerTokenizer {
     }
 }
 
-fn resolve_tool_message_name(
-    message: &GlimmerChatMessage,
-    all_messages: &[GlimmerChatMessage],
-) -> Result<String> {
-    if let Some(ref name) = message.name {
-        if !name.is_empty() {
-            return Ok(name.clone());
+/// Tool call id -> name, for tool results that come without a name. When an id repeats, the first
+/// call that has a name counts.
+fn tool_call_names(messages: &[GlimmerChatMessage]) -> HashMap<&str, &str> {
+    let mut names = HashMap::new();
+    for tc in messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+    {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        if let (Some(id), Some(name)) = (
+            tc.get("id").and_then(Value::as_str),
+            fn_obj.get("name").and_then(Value::as_str),
+        ) {
+            names.entry(id).or_insert(name);
         }
     }
-    if let Some(ref tcid) = message.tool_call_id {
-        for m in all_messages {
-            if let Some(ref tcs) = m.tool_calls {
-                for tc in tcs {
-                    let id = tc.get("id").and_then(Value::as_str);
-                    if id == Some(tcid.as_str()) {
-                        let fn_obj = tc.get("function").unwrap_or(tc);
-                        if let Some(name) = fn_obj.get("name").and_then(Value::as_str) {
-                            return Ok(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    names
+}
+
+fn resolve_tool_message_name<'a>(
+    message: &GlimmerChatMessage,
+    called: impl FnOnce(&str) -> Option<&'a str>,
+) -> Result<String> {
+    if let Some(name) = message.name.as_ref().filter(|n| !n.is_empty()) {
+        return Ok(name.clone());
+    }
+    if let Some(name) = message.tool_call_id.as_deref().and_then(called) {
+        return Ok(name.to_string());
     }
     bail!("tool message has no name and no matching tool_call_id")
 }
@@ -1268,6 +1312,8 @@ pub enum GlimmerParseEvent {
 struct Segment<'a> {
     rcpt: Option<String>,
     body: &'a str,
+    /// Where `body` starts in the segmented text.
+    body_start: usize,
     closed: bool,
 }
 
@@ -1331,6 +1377,83 @@ fn trim_open_body(body: &str, tail_header_re: &Regex) -> String {
     }
 }
 
+/// True when one of `markers` was completed by the text from byte `before` on. Every marker ends
+/// in `>`, so looking back from each new `>` finds it, also when it arrived in several pieces.
+fn marker_arrived(text: &str, before: usize, markers: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    (before..bytes.len())
+        .any(|at| bytes[at] == b'>' && markers.iter().any(|m| bytes[..=at].ends_with(m.as_bytes())))
+}
+
+/// `trim_open_body(body).len()`, or `sent` when that is not more than `sent`. Reads only the
+/// text that was not sent yet.
+///
+/// `body[..sent]` is an earlier result of the same trimming, so it does not end in ` to=...`.
+/// A ` to=...` tail of the longer body can therefore start no earlier than at the last sent
+/// character.
+fn sendable_len(body: &str, sent: usize) -> usize {
+    let last_sent = body[..sent].chars().next_back().map_or(0, char::len_utf8);
+    let mut len = body.len();
+    loop {
+        let mut cut = len - trailing_partial_marker_len(&body[..len]);
+        if cut <= sent {
+            return sent;
+        }
+        let from = sent - last_sent;
+        let space = body[from..cut]
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace());
+        if let Some((at, c)) = space {
+            let word = &body[from + at + c.len_utf8()..cut];
+            if word == "t" || word == "to" || (word.starts_with("to=") && !word.contains('<')) {
+                cut = from + at;
+            }
+        }
+        cut = body[..cut].trim_end_matches([' ', '\t']).len();
+        if cut <= sent {
+            return sent;
+        }
+        if cut == len {
+            return len;
+        }
+        len = cut;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Reasoning,
+    Content,
+    Commentary,
+    Tool,
+}
+
+/// What new text without a marker can still change. Decided by the last read of the whole turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    /// Not known: read the whole turn again.
+    Unknown,
+    /// Nothing: the text belongs to no channel until the next marker.
+    Settled,
+    /// It adds to the end of this channel's body and changes nothing else.
+    Open {
+        channel: Channel,
+        /// Where the body starts in the turn.
+        body_start: usize,
+        /// Bytes of the body already sent as deltas. Not used for a tool channel.
+        sent: usize,
+    },
+}
+
+/// Result of reading the whole turn.
+struct Classified {
+    reasoning: String,
+    content: String,
+    commentary: String,
+    calls: Vec<ParsedToolCall>,
+    tail: Tail,
+}
+
 pub struct GlimmerStreamParser {
     text: String,
     emitted_reasoning: String,
@@ -1341,6 +1464,10 @@ pub struct GlimmerStreamParser {
     /// so raw tokens at the head of the stream belong to `<rcpt>` (`final`/`user`
     /// or a forced tool name).
     initial_recipient: Option<String>,
+    tail: Tail,
+    /// Bytes of answer text looked at so far; the work must not grow with the square of the turn.
+    #[cfg(test)]
+    bytes_read: usize,
     header_re: Regex,
     end_re: Regex,
     tail_header_re: Regex,
@@ -1375,6 +1502,9 @@ impl GlimmerStreamParser {
             emitted_commentary: String::new(),
             emitted_tool_calls: 0,
             initial_recipient,
+            tail: Tail::Unknown,
+            #[cfg(test)]
+            bytes_read: 0,
             header_re: Regex::new(
                 r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>",
             )
@@ -1444,6 +1574,7 @@ impl GlimmerStreamParser {
                     .captures(&text[header.start()..header.end()])
                     .and_then(|c| c.name("rcpt").map(|m| m.as_str().to_string())),
                 body,
+                body_start,
                 closed,
             });
             if next_pos <= pos {
@@ -1454,9 +1585,16 @@ impl GlimmerStreamParser {
         out
     }
 
-    fn parse_invokes(&self, body: &str) -> Vec<ParsedToolCall> {
+    fn parse_invokes_with_truncation(
+        &self,
+        body: &str,
+        tool_rcpt: &str,
+        allow_truncated: bool,
+    ) -> Vec<ParsedToolCall> {
         let mut calls = Vec::new();
+        let mut last_end = 0usize;
         for m in self.invoke_re.find_iter(body) {
+            last_end = m.end();
             let invoke = m.as_str();
             let Some(name_cap) = self.name_re.captures(invoke) else {
                 continue;
@@ -1494,18 +1632,39 @@ impl GlimmerStreamParser {
                 raw: invoke.to_string(),
             });
         }
+        if allow_truncated {
+            let tail = &body[last_end..];
+            let has_open_invoke = tail.contains(ATEM_INVOKE_OPEN);
+            let has_open_block = calls.is_empty() && tail.contains(ATEM_FUNCTION_CALLS_OPEN);
+            if has_open_invoke || has_open_block {
+                let name = self
+                    .name_re
+                    .captures(tail)
+                    .and_then(|c| c.get(1).map(|x| x.as_str().trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tool_rcpt.trim().to_string());
+                if !name.is_empty() {
+                    calls.push(ParsedToolCall {
+                        name,
+                        // Intentionally unclosed JSON so OpenAI tool harnesses
+                        // trigger their malformed/truncated-arguments recovery
+                        // instead of silently stopping after a commentary line.
+                        arguments_json: "{\"__barbatos_truncated_tool_call\":true".to_string(),
+                        raw: tail.trim().to_string(),
+                    });
+                }
+            }
+        }
         calls
     }
 
-    fn classify(
-        &self,
-        text: &str,
-        allow_untrimmed_open: bool,
-    ) -> (String, String, String, Vec<ParsedToolCall>) {
+    fn classify(&self, text: &str, allow_untrimmed_open: bool) -> Classified {
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut commentary = String::new();
         let mut calls = Vec::new();
+        let mut tail = Tail::Settled;
+        let turn_len = text.len();
         // When a channel header was pre-opened in the prompt, synthesize it so
         // leading tokens are parsed under that exact recipient.
         let prefixed;
@@ -1515,28 +1674,88 @@ impl GlimmerStreamParser {
         } else {
             text
         };
+        let prefix_len = text.len() - turn_len;
         for seg in self.segment(text) {
             let body = if !seg.closed && !allow_untrimmed_open {
                 trim_open_body(seg.body, &self.tail_header_re)
             } else {
                 seg.body.to_string()
             };
-            match seg.rcpt.as_deref() {
-                Some("self") => reasoning.push_str(&body),
-                Some("commentary") => commentary.push_str(&body),
-                None | Some("user") | Some("final") => content.push_str(&body),
-                Some(_tool) => {
-                    // Tool-call channel: only complete <atem:invoke> blocks count.
-                    calls.extend(self.parse_invokes(seg.body));
+            let channel = match seg.rcpt.as_deref() {
+                Some("self") => {
+                    reasoning.push_str(&body);
+                    Channel::Reasoning
                 }
-            }
+                Some("commentary") => {
+                    commentary.push_str(&body);
+                    Channel::Commentary
+                }
+                None | Some("user") | Some("final") => {
+                    content.push_str(&body);
+                    Channel::Content
+                }
+                Some(tool) => {
+                    // Tool-call channel: emit only complete <atem:invoke> blocks while
+                    // streaming; on finish(), surface any truncated trailing invoke so
+                    // clients do not silently stop on a preceding commentary line.
+                    calls.extend(self.parse_invokes_with_truncation(
+                        seg.body,
+                        tool,
+                        allow_untrimmed_open,
+                    ));
+                    Channel::Tool
+                }
+            };
+            // A body cut at a stray `<|start|>` is not closed, but new text does not reach it.
+            let grows = !seg.closed && seg.body_start + seg.body.len() == text.len();
+            tail = if grows {
+                Tail::Open {
+                    channel,
+                    body_start: seg.body_start - prefix_len,
+                    sent: body.len(),
+                }
+            } else {
+                Tail::Settled
+            };
         }
-        (reasoning, content, commentary, calls)
+        Classified {
+            reasoning,
+            content,
+            commentary,
+            calls,
+            tail,
+        }
     }
 
     fn emit(&mut self, allow_untrimmed_open: bool) -> Vec<GlimmerParseEvent> {
-        let (reasoning, content, commentary, calls) =
-            self.classify(&self.text, allow_untrimmed_open);
+        #[cfg(test)]
+        {
+            self.bytes_read += self.text.len();
+        }
+        let Classified {
+            reasoning,
+            content,
+            commentary,
+            calls,
+            tail,
+        } = self.classify(&self.text, allow_untrimmed_open);
+        // Text sent earlier can turn out to be framing (a no-break space before a header). The
+        // channel then sends nothing until it has caught up, which only a full read can tell.
+        let in_step = match tail {
+            Tail::Open { channel, .. } => match channel {
+                Channel::Reasoning => reason_is_prefix(&self.emitted_reasoning, &reasoning),
+                Channel::Content => reason_is_prefix(&self.emitted_content, &content),
+                Channel::Commentary => reason_is_prefix(&self.emitted_commentary, &commentary),
+                Channel::Tool => true,
+            },
+            Tail::Settled | Tail::Unknown => true,
+        };
+        // A final read sends the held-back tail too, so `sent` would not be a trimmed length.
+        self.tail = if in_step && !allow_untrimmed_open {
+            tail
+        } else {
+            Tail::Unknown
+        };
         let mut events = Vec::new();
 
         if reason_is_prefix(&self.emitted_reasoning, &reasoning)
@@ -1578,10 +1797,66 @@ impl GlimmerStreamParser {
 
     /// Feed a newly decoded text chunk; returns zero or more deltas / tool calls.
     pub fn feed(&mut self, delta: &str) -> Vec<GlimmerParseEvent> {
-        if !delta.is_empty() {
-            self.text.push_str(delta);
+        let before = self.text.len();
+        self.text.push_str(delta);
+        match self.feed_tail(before) {
+            Some(events) => events,
+            None => self.emit(false),
         }
-        self.emit(false)
+    }
+
+    /// Handle the text from byte `before` on without reading the turn again. `None` when that is
+    /// not possible: a marker arrived, or the state of the turn is not known.
+    fn feed_tail(&mut self, before: usize) -> Option<Vec<GlimmerParseEvent>> {
+        if self.tail == Tail::Unknown {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.bytes_read += self.text.len() - before;
+        }
+        if marker_arrived(&self.text, before, &GLIMMER_STRUCTURAL_MARKERS) {
+            return None;
+        }
+        let Tail::Open {
+            channel,
+            body_start,
+            sent,
+        } = &mut self.tail
+        else {
+            return Some(Vec::new());
+        };
+        if *channel == Channel::Tool {
+            // A call is sent as soon as its invoke element is complete.
+            let call_ended = marker_arrived(&self.text, before, &[ATEM_INVOKE_CLOSE]);
+            return if call_ended { None } else { Some(Vec::new()) };
+        }
+        let body = &self.text[*body_start..];
+        #[cfg(test)]
+        {
+            self.bytes_read += body.len() - *sent;
+        }
+        let len = sendable_len(body, *sent);
+        if len == *sent {
+            return Some(Vec::new());
+        }
+        let delta = body[*sent..len].to_string();
+        *sent = len;
+        let (emitted, event): (_, fn(String) -> GlimmerParseEvent) = match channel {
+            Channel::Reasoning => (
+                &mut self.emitted_reasoning,
+                GlimmerParseEvent::ReasoningDelta,
+            ),
+            Channel::Commentary => (
+                &mut self.emitted_commentary,
+                GlimmerParseEvent::CommentaryDelta,
+            ),
+            Channel::Content | Channel::Tool => {
+                (&mut self.emitted_content, GlimmerParseEvent::ContentDelta)
+            }
+        };
+        emitted.push_str(&delta);
+        Some(vec![event(delta)])
     }
 
     /// Finalize the stream, flushing any held-back tail of an open channel.
@@ -1613,6 +1888,14 @@ pub fn format_tool_response(tool_name: &str, output: &str) -> String {
         output
     )
 }
+
+#[cfg(test)]
+mod encode_tests;
+#[cfg(test)]
+#[allow(clippy::collapsible_if)] // an unchanged copy
+mod stream_reference;
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2136,5 +2419,176 @@ mod tests {
         assert!(tok.encode_prompt_with_images(&two, &[2]).is_err());
         assert!(tok.encode_prompt_with_images(&one, &[]).is_err());
         assert!(tok.encode_prompt_with_images(plain, &[1]).is_err());
+    }
+    /// A small tokenizer in the real format, so these tests run without the model files.
+    fn small_tok() -> GlimmerTokenizer {
+        let (enc, _) = gpt2_bytes_to_unicode();
+        let mut vocab: Map<String, Value> = Map::new();
+        for (b, ch) in enc.iter().enumerate() {
+            vocab.insert(ch.to_string(), Value::from(b));
+        }
+        let merges = ["a b", "ab c", "c a", "ab ab", "b c", "Ġ a", "abab abab"];
+        for (i, m) in merges.iter().enumerate() {
+            vocab.insert(m.replace(' ', ""), Value::from(256 + i));
+        }
+        let json = serde_json::json!({
+            "model": { "type": "BPE", "vocab": vocab, "merges": merges },
+            "added_tokens": [{ "id": 300, "content": "<|eot|>", "special": true }],
+        });
+        GlimmerTokenizer::from_tokenizer_json(&json.to_string()).unwrap()
+    }
+
+    fn limit_texts() -> Vec<String> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut letters = |n: usize| -> String {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (b'a' + (x >> 32) as u8 % 5) as char
+                })
+                .collect()
+        };
+        vec![
+            letters(150_000),
+            "ab".repeat(75_000),
+            " ".repeat(150_000),
+            "é世".repeat(30_000),
+            format!(
+                "hi <|eot|>{} abc\n<|eot|>{}",
+                letters(90_000),
+                letters(70_000)
+            ),
+            "ab abc, ca\n".repeat(5_000),
+            "<|eot|>".repeat(3_000),
+        ]
+    }
+
+    #[test]
+    fn limited_encode_never_refuses_a_text_that_fits() {
+        for tok in [Some(small_tok()), real_tok()].into_iter().flatten() {
+            for text in limit_texts() {
+                let ids = tok.encode_prompt(&text);
+                let fits = tok.encode_prompt_limited(&text, &EncodeLimit::tokens(ids.len() + 1));
+                assert_eq!(fits.as_ref(), Ok(&ids));
+                let refused = tok.encode_prompt_limited(&text, &EncodeLimit::tokens(ids.len()));
+                assert_eq!(
+                    refused,
+                    Err(EncodeStop::TooLong {
+                        at_least: ids.len()
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn limited_encode_stops_soon_after_the_limit() {
+        for tok in [Some(small_tok()), real_tok()].into_iter().flatten() {
+            for text in limit_texts() {
+                let all = tok.encode_prompt(&text).len();
+                let max_tokens = all / 10;
+                match tok.encode_prompt_limited(&text, &EncodeLimit::tokens(max_tokens)) {
+                    Err(EncodeStop::TooLong { at_least }) => {
+                        assert!(
+                            (max_tokens..max_tokens + 100).contains(&at_least),
+                            "{at_least}"
+                        );
+                    }
+                    other => panic!("{all} tokens passed a limit of {max_tokens}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limited_encode_stops_when_cancelled() {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let limit = EncodeLimit {
+            max_tokens: usize::MAX,
+            cancelled: &cancelled,
+        };
+        for text in limit_texts() {
+            let mut out = Vec::new();
+            let stopped = small_tok().encode_into(&text, true, &mut out, &limit);
+            assert_eq!(stopped, Err(EncodeStop::Cancelled));
+            assert!(out.len() <= 1, "{} tokens after the cancel", out.len());
+        }
+    }
+
+    #[test]
+    fn limited_encode_counts_image_tokens() {
+        let tok = small_tok();
+        let text = format!("a{GLIMMER_IMAGE_SENTINEL}b");
+        let ids = tok.encode_prompt_with_images(&text, &[50]).unwrap();
+        let run =
+            |max| tok.encode_prompt_with_images_limited(&text, &[50], &EncodeLimit::tokens(max));
+        assert_eq!(run(ids.len() + 1).unwrap(), ids);
+        let stop = run(ids.len()).unwrap_err();
+        assert!(
+            matches!(stop.downcast_ref(), Some(EncodeStop::TooLong { .. })),
+            "{stop}"
+        );
+    }
+
+    #[test]
+    fn stream_parser_surfaces_truncated_atem_invoke_on_finish() {
+        let truncated = " to=self<|message|>Write HTML file.<|eom|><|start|>assistant to=commentary<|message|>Building the dashboard page now.<|eom|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">/tmp/dash.html</atem:parameter>\n<atem:parameter name=\"content\"><html><body><h1>Long HTML";
+        let mut p = GlimmerStreamParser::new();
+        let mid = p.feed(truncated);
+        assert!(
+            !mid.iter()
+                .any(|e| matches!(e, GlimmerParseEvent::ToolCall { .. })),
+            "truncated invoke must not emit mid-stream: {mid:?}"
+        );
+        let fin = p.finish();
+        let tc = fin.iter().find_map(|e| match e {
+            GlimmerParseEvent::ToolCall {
+                name,
+                arguments_json,
+                ..
+            } => Some((name.as_str(), arguments_json.as_str())),
+            _ => None,
+        });
+        let (name, args) = tc.expect("finish() must surface truncated tool call");
+        assert_eq!(name, "write_file");
+        assert!(
+            serde_json::from_str::<Value>(args).is_err(),
+            "truncated tool call arguments must be invalid JSON so clients retry: {args}"
+        );
+    }
+
+    #[test]
+    fn stream_parser_does_not_emit_truncated_call_after_complete_invoke() {
+        let complete = " to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">/tmp/a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let events = GlimmerStreamParser::parse_complete(complete);
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, GlimmerParseEvent::ToolCall { .. }))
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected exactly 1 complete call: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn text_in_every_script_fits_the_pretokenizer_cache() {
+        let assets = TokenizerAssets {
+            tokenizer_json: json!({
+                "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+            })
+            .to_string(),
+            vocab_json: String::new(),
+            merges_txt: String::new(),
+            token_type_json: None,
+            chat_template_jinja: String::new(),
+            tiktoken_model: None,
+            tokenizer_config_json: None,
+        };
+        let tok = GlimmerTokenizer::from_assets(&assets).unwrap();
+        crate::bpe_common::test_support::assert_keeps_every_state(&tok.pre_regex);
     }
 }

@@ -22,7 +22,7 @@ pub use fsm::{
     TirSessionFsm, ToolCall, ToolCallDetector, INTERCEPT_CANDIDATE_TOOLS,
     TAG_CONTENT_INVOKE_TOOL_JSON, TAG_CONTENT_TEXT, TAG_CONTENT_THINKING, TAG_CONTENT_TOOL_BATCH,
     TAG_CONTENT_TOOL_CALL, TAG_END_MESSAGE, TAG_END_SAMPLING, TAG_MESSAGE_MODEL, TAG_MESSAGE_TOOL,
-    TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
+    TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES, VIEW_IMAGE_TOOL_NAME,
 };
 pub use security::{
     build_cua_inspect_params, classify_readonly_terminal, classify_readonly_terminal_chain,

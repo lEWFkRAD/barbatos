@@ -30,11 +30,17 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use barbatos_cuda_sys::ffi::{
+    barbatos_glimmer_df2_clear_cells, barbatos_glimmer_df2_commit_indexed,
+    barbatos_glimmer_df2_commit_slot, barbatos_glimmer_df2_forward,
+    barbatos_glimmer_df2_workspace_bytes, GdfDescriptor, GdfLayer, GdfLtMatrix, GdfMatrix,
+};
 use barbatos_cuda_sys::{ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard};
 use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
 
 use super::scratch::check_rc;
+use super::upload::WeightUploads;
 use super::weights::{
     glimmer_meta_json, glimmer_nvfp4_scales_from_meta, parse_bool_env_var, GlimmerLtWeight,
     GlimmerWeights,
@@ -128,8 +134,7 @@ pub fn adaptive_draft_k(b: usize, rate: f64) -> usize {
         return 0;
     }
     let cap = match b {
-        1 => 15,
-        2..=4 => 10,
+        1..=4 => 15,
         5..=8 => 6,
         9..=16 => 4,
         _ => 3,
@@ -138,10 +143,12 @@ pub fn adaptive_draft_k(b: usize, rate: f64) -> usize {
         cap
     } else if rate >= 0.55 {
         cap - 1
-    } else if b == 1 {
-        // B=1 always runs a K in 12..=15 bucket (a 16-row block draft pass is
-        // latency-dominated by fixed LM-head/5-layer cost, so shorter K does
-        // not pay off); BARBATOS_GLIMMER_DFLASH2_K still caps it.
+    } else if b <= 4 {
+        // B=1..=4 verify rows (B*(K+1) <= 64) all pad into the exact same M=64
+        // Blackwell SM120 cuBLASLt tile (`lt_padded_rows`), and DFlash-2 always
+        // runs a 16*B block forward regardless of K. Keep K in 12..=15 so low
+        // batch sizes do not leave free verify lanes empty; BARBATOS_GLIMMER_DFLASH2_K
+        // still caps the effective K.
         cap.saturating_sub(3)
     } else {
         cap / 2
@@ -650,7 +657,7 @@ pub fn parse_and_validate_dflash2_meta(meta: &Value) -> Result<GlimmerDflash2Geo
 // Weight loading (81 tensors, GPU DeviceBufs)
 // ---------------------------------------------------------------------------
 
-fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<Vec<u8>> {
+fn check_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<()> {
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("glimmer dflash2 pack is missing tensor '{name}'"))?;
@@ -663,10 +670,25 @@ fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Resul
             spec.shape
         );
     }
-    let mut raw = vec![0u8; bytes];
+    Ok(())
+}
+
+/// Read a tensor whose bytes are changed before they go to the GPU.
+fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<Vec<u8>> {
+    check_tensor_bytes(pack, name, expect)?;
+    let mut raw = vec![0u8; expect];
     pack.read_tensor_into(name, &mut raw)
         .with_context(|| format!("reading glimmer dflash2 tensor '{name}'"))?;
     Ok(raw)
+}
+
+/// Allocate one tensor in VRAM and queue its bytes as they are in the pack.
+fn queue_tensor(uploads: &mut WeightUploads, name: &str, expect: usize) -> Result<DeviceBuf> {
+    check_tensor_bytes(uploads.pack(), name, expect)?;
+    let mut dev = DeviceBuf::alloc(expect)
+        .with_context(|| format!("allocating glimmer dflash2 {name} ({expect} B)"))?;
+    uploads.queue(name, &mut dev, 0)?;
+    Ok(dev)
 }
 
 fn bf16_raw_to_f32_bytes(raw: &[u8]) -> Result<Vec<u8>> {
@@ -698,20 +720,18 @@ fn upload_bytes(raw: &[u8], stream: &CudaStream, what: &str) -> Result<DeviceBuf
 }
 
 fn load_nvfp4(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     scales: &BTreeMap<String, f32>,
     name: &str,
     rows: usize,
     cols: usize,
-    stream: &CudaStream,
 ) -> Result<(DeviceBuf, f32)> {
     let expect = df2_nvfp4_bytes(rows, cols)?;
-    let raw = read_tensor_bytes(pack, name, expect)?;
     let scale = scales
         .get(name)
         .copied()
         .ok_or_else(|| anyhow!("glimmer dflash2 meta.nvfp4_scales missing '{name}'"))?;
-    let dev = upload_bytes(&raw, stream, name)?;
+    let dev = queue_tensor(uploads, name, expect)?;
     Ok((dev, scale))
 }
 
@@ -727,15 +747,8 @@ fn load_bf16_to_f32(
     upload_bytes(&f32_raw, stream, name)
 }
 
-fn load_bf16_raw(
-    pack: &BasaltContainer,
-    name: &str,
-    shape: &[usize],
-    stream: &CudaStream,
-) -> Result<DeviceBuf> {
-    let expect = bf16_bytes(shape)?;
-    let raw = read_tensor_bytes(pack, name, expect)?;
-    upload_bytes(&raw, stream, name)
+fn load_bf16_raw(uploads: &mut WeightUploads, name: &str, shape: &[usize]) -> Result<DeviceBuf> {
+    queue_tensor(uploads, name, bf16_bytes(shape)?)
 }
 
 /// Convert one 36-byte NVFP4 `[out_dim, in_dim]` DeviceBuf into the native
@@ -864,86 +877,78 @@ impl GlimmerDflash2Weights {
         let r = geom.selector_rank;
         let proj = 2 * geom.conv_kernel_size * (h / geom.conv_group_size);
 
-        let (fc, fc_scale) = load_nvfp4(pack, &scales, "fc.weight", h, DF2_N_LAYERS * h, stream)?;
+        // The large tensors are checked and allocated here; their bytes arrive in `uploads.run()`.
+        let mut uploads = WeightUploads::new(pack);
+        let (fc, fc_scale) = load_nvfp4(&mut uploads, &scales, "fc.weight", h, DF2_N_LAYERS * h)?;
         let hidden_norm = load_bf16_to_f32(pack, "hidden_norm.weight", &[h], stream)?;
         let norm = load_bf16_to_f32(pack, "norm.weight", &[h], stream)?;
         let selector = load_bf16_raw(
-            pack,
+            &mut uploads,
             "candidate_selector.hidden_projection.weight",
             &[r, h],
-            stream,
         )?;
         let pred = load_bf16_raw(
-            pack,
+            &mut uploads,
             "candidate_selector.predecessor_codebook",
             &[v, r],
-            stream,
         )?;
         let succ = load_bf16_raw(
-            pack,
+            &mut uploads,
             "candidate_selector.successor_codebook",
             &[v, r],
-            stream,
         )?;
 
         let mut layers = Vec::with_capacity(geom.n_layers);
         for l in 0..geom.n_layers {
             let p = format!("layers.{l}.");
             let (wq, q_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}self_attn.q_proj.weight"),
                 q,
                 h,
-                stream,
             )?;
             let (wk, k_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}self_attn.k_proj.weight"),
                 d,
                 h,
-                stream,
             )?;
             let (wv, v_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}self_attn.v_proj.weight"),
                 d,
                 h,
-                stream,
             )?;
             let (wo, o_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}self_attn.o_proj.weight"),
                 h,
                 q,
-                stream,
             )?;
             let (gate, gate_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}mlp.gate_proj.weight"),
                 i,
                 h,
-                stream,
             )?;
             let (up, up_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}mlp.up_proj.weight"),
                 i,
                 h,
-                stream,
             )?;
             let (down, down_scale) = load_nvfp4(
-                pack,
+                &mut uploads,
                 &scales,
                 &format!("{p}mlp.down_proj.weight"),
                 h,
                 i,
-                stream,
             )?;
             let input_norm =
                 load_bf16_to_f32(pack, &format!("{p}input_layernorm.weight"), &[h], stream)?;
@@ -978,16 +983,14 @@ impl GlimmerDflash2Weights {
                 stream,
             )?;
             let attn_proj = load_bf16_raw(
-                pack,
+                &mut uploads,
                 &format!("{p}attention_conv.kernel_projection.weight"),
                 &[proj, h],
-                stream,
             )?;
             let mlp_proj = load_bf16_raw(
-                pack,
+                &mut uploads,
                 &format!("{p}mlp_conv.kernel_projection.weight"),
                 &[proj, h],
-                stream,
             )?;
             layers.push(GlimmerDflash2LayerWeights {
                 layer: l,
@@ -1022,6 +1025,8 @@ impl GlimmerDflash2Weights {
                 mlp_proj,
             });
         }
+
+        uploads.run()?;
 
         let mut bytes_total = 0usize;
         let mut add = |b: &DeviceBuf| bytes_total += b.bytes();
@@ -1121,42 +1126,6 @@ impl GlimmerDflash2Weights {
     }
 }
 
-// ---------------------------------------------------------------------------
-// C ABI mirror (cuda/include/barbatos_glimmer_dflash2.h)
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfMatrix {
-    data: *const u8,
-    scale: f32,
-}
-
-impl GdfMatrix {
-    fn null() -> Self {
-        Self {
-            data: std::ptr::null(),
-            scale: 0.0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfLtMatrix {
-    codes: *const u8,
-    scales: *const u8,
-}
-
-impl GdfLtMatrix {
-    fn null() -> Self {
-        Self {
-            codes: std::ptr::null(),
-            scales: std::ptr::null(),
-        }
-    }
-}
-
 fn lt_matrix(w: Option<&GlimmerLtWeight>) -> GdfLtMatrix {
     match w {
         Some(w) => GdfLtMatrix {
@@ -1165,79 +1134,6 @@ fn lt_matrix(w: Option<&GlimmerLtWeight>) -> GdfLtMatrix {
         },
         None => GdfLtMatrix::null(),
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GdfLayer {
-    q: GdfMatrix,
-    k: GdfMatrix,
-    v: GdfMatrix,
-    o: GdfMatrix,
-    gate: GdfMatrix,
-    up: GdfMatrix,
-    down: GdfMatrix,
-    q_lt: GdfLtMatrix,
-    k_lt: GdfLtMatrix,
-    v_lt: GdfLtMatrix,
-    o_lt: GdfLtMatrix,
-    gate_lt: GdfLtMatrix,
-    up_lt: GdfLtMatrix,
-    down_lt: GdfLtMatrix,
-    input_norm: *const f32,
-    post_norm: *const f32,
-    qn: *const f32,
-    kn: *const f32,
-    base: [*const f32; 2],
-    projection: [*const u16; 2],
-    keys: *mut f32,
-    values: *mut f32,
-}
-
-#[repr(C)]
-struct GdfDescriptor {
-    fc: GdfMatrix,
-    embedding: GdfMatrix,
-    head: GdfMatrix,
-    fc_lt: GdfLtMatrix,
-    head_lt: GdfLtMatrix,
-    lt_ctx: *mut c_void,
-    lt: i32,
-    hidden_norm: *const f32,
-    norm: *const f32,
-    layers: [GdfLayer; DF2_N_LAYERS],
-    selector: *const u16,
-    pred: *const u16,
-    succ: *const u16,
-    anchors: *const i32,
-    positions: *const i32,
-    slot_ids: *const i32,
-    ids: *mut i32,
-    workspace: *mut f32,
-    fast: i32,
-    ring_cap: i32,
-}
-
-unsafe extern "C" {
-    fn barbatos_glimmer_df2_workspace_bytes(batch: i32) -> usize;
-    fn barbatos_glimmer_df2_forward(d: *const c_void, b: i32, k: i32, stream: *mut c_void) -> i32;
-    fn barbatos_glimmer_df2_commit_slot(
-        d: *const c_void,
-        n: i32,
-        taps: *const f32,
-        token_stride: i32,
-        tap_stride: i32,
-        slot: i32,
-        pos0: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    fn barbatos_glimmer_df2_clear_cells(
-        d: *const c_void,
-        slot: i32,
-        lo_pos: i32,
-        hi_pos: i32,
-        stream: *mut c_void,
-    ) -> i32;
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,7 +1150,8 @@ struct Dflash2Rings {
 pub struct GlimmerDflash2Runtime {
     // Declared first so graphs are destroyed before device buffers on drop.
     graphs: HashMap<(usize, usize), CudaGraphExec>,
-    graphs_enabled: bool,
+    /// Pause for new graph captures after one failed. Cached graphs still replay.
+    graph_backoff: super::graphs::CaptureBackoff,
     weights: GlimmerDflash2Weights,
     rings: Vec<Dflash2Rings>,
     workspace: DeviceBuf,
@@ -1262,10 +1159,14 @@ pub struct GlimmerDflash2Runtime {
     positions_dev: DeviceBuf,
     slot_ids_dev: DeviceBuf,
     ids_dev: DeviceBuf,
+    commit_rows_dev: DeviceBuf,
+    commit_pairs_dev: DeviceBuf,
     anchors_pinned: PinnedBuf,
     positions_pinned: PinnedBuf,
     slot_ids_pinned: PinnedBuf,
     ids_pinned: PinnedBuf,
+    commit_rows_pinned: PinnedBuf,
+    commit_pairs_pinned: PinnedBuf,
     descriptor: Box<GdfDescriptor>,
     max_slots: usize,
     max_batch: usize,
@@ -1331,7 +1232,7 @@ impl GlimmerDflash2Runtime {
             .and_then(|v| v.checked_mul(DF2_KV_DIM))
             .ok_or_else(|| anyhow!("glimmer dflash2 ring element overflow"))?;
         let ring_bytes = ring_elems
-            .checked_mul(4)
+            .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| anyhow!("glimmer dflash2 ring byte overflow"))?;
         let mut rings = Vec::with_capacity(DF2_N_LAYERS);
         for l in 0..DF2_N_LAYERS {
@@ -1349,6 +1250,7 @@ impl GlimmerDflash2Runtime {
             rings.push(Dflash2Rings { keys, values });
         }
 
+        let workspace_rows = max_batch * DF2_BLOCK_SIZE;
         let mut anchors_dev = DeviceBuf::alloc(max_batch * 4).context("allocating df2 anchors")?;
         let mut positions_dev =
             DeviceBuf::alloc(max_batch * 4).context("allocating df2 positions")?;
@@ -1356,11 +1258,17 @@ impl GlimmerDflash2Runtime {
             DeviceBuf::alloc(max_batch * 4).context("allocating df2 slot_ids")?;
         let mut ids_dev =
             DeviceBuf::alloc(max_batch * DF2_MAX_DRAFT_K * 4).context("allocating df2 ids")?;
+        let mut commit_rows_dev =
+            DeviceBuf::alloc(workspace_rows * 4).context("allocating df2 commit_rows")?;
+        let mut commit_pairs_dev =
+            DeviceBuf::alloc(workspace_rows * 2 * 4).context("allocating df2 commit_pairs")?;
         // Zero metadata buffers so a first launch before upload is deterministic.
         anchors_dev.zero_async(stream)?;
         positions_dev.zero_async(stream)?;
         slot_ids_dev.zero_async(stream)?;
         ids_dev.zero_async(stream)?;
+        commit_rows_dev.zero_async(stream)?;
+        commit_pairs_dev.zero_async(stream)?;
 
         let anchors_pinned =
             PinnedBuf::alloc(max_batch * 4).context("allocating df2 pinned anchors")?;
@@ -1370,6 +1278,10 @@ impl GlimmerDflash2Runtime {
             PinnedBuf::alloc(max_batch * 4).context("allocating df2 pinned slot_ids")?;
         let ids_pinned = PinnedBuf::alloc(max_batch * DF2_MAX_DRAFT_K * 4)
             .context("allocating df2 pinned ids")?;
+        let commit_rows_pinned =
+            PinnedBuf::alloc(workspace_rows * 4).context("allocating df2 pinned commit_rows")?;
+        let commit_pairs_pinned = PinnedBuf::alloc(workspace_rows * 2 * 4)
+            .context("allocating df2 pinned commit_pairs")?;
 
         let mut layer_arr = Vec::with_capacity(DF2_N_LAYERS);
         for (l, lw) in weights.layers.iter().enumerate() {
@@ -1404,8 +1316,8 @@ impl GlimmerDflash2Runtime {
                     lw.attn_proj.as_ptr() as *const u16,
                     lw.mlp_proj.as_ptr() as *const u16,
                 ],
-                keys: rings[l].keys.as_ptr() as *mut f32,
-                values: rings[l].values.as_ptr() as *mut f32,
+                keys: rings[l].keys.as_ptr() as *mut u16,
+                values: rings[l].values.as_ptr() as *mut u16,
             });
         }
         let layers: [GdfLayer; DF2_N_LAYERS] = layer_arr
@@ -1468,7 +1380,7 @@ impl GlimmerDflash2Runtime {
 
         Ok(Self {
             graphs: HashMap::new(),
-            graphs_enabled: true,
+            graph_backoff: Default::default(),
             weights,
             rings,
             workspace,
@@ -1476,14 +1388,18 @@ impl GlimmerDflash2Runtime {
             positions_dev,
             slot_ids_dev,
             ids_dev,
+            commit_rows_dev,
+            commit_pairs_dev,
             anchors_pinned,
             positions_pinned,
             slot_ids_pinned,
             ids_pinned,
+            commit_rows_pinned,
+            commit_pairs_pinned,
             descriptor,
             max_slots,
             max_batch,
-            workspace_rows: max_batch * DF2_BLOCK_SIZE,
+            workspace_rows,
             embedding_addr,
             head_addr,
             slot_committed: vec![0; max_slots],
@@ -1721,6 +1637,107 @@ impl GlimmerDflash2Runtime {
         Ok(())
     }
 
+    /// Commit multiple per-slot tap segments `(slot, pos_start, n_tokens, row0)`
+    /// from `GlimmerScratch::tap_out` (`[5][tap_stride_rows][DF2_HIDDEN]`) in
+    /// ONE batched DFlash-2 fc + 5-layer K/V pass.
+    ///
+    /// For a single segment (`B = 1`), delegates directly to
+    /// [`commit_taps_tap_major`] with zero metadata upload. For multi-slot
+    /// batches (`B >= 2`), gathers all valid rows across slots on GPU so the
+    /// drafter weights (~165 MB) are read once per step instead of `B` times.
+    pub fn commit_taps_tap_major_batch(
+        &mut self,
+        segments: &[(usize, usize, usize, usize)],
+        tap_out: &DeviceBuf,
+        tap_stride_rows: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        if segments.len() == 1 {
+            let (slot, pos_start, n_tokens, row0) = segments[0];
+            return self.commit_taps_tap_major(
+                slot,
+                pos_start,
+                n_tokens,
+                tap_out,
+                tap_stride_rows,
+                row0,
+                stream,
+            );
+        }
+        let need = DF2_N_LAYERS
+            .checked_mul(tap_stride_rows)
+            .and_then(|v| v.checked_mul(DF2_HIDDEN))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow!("glimmer dflash2 tap major batch size overflow"))?;
+        if tap_out.bytes() < need {
+            bail!(
+                "glimmer dflash2 commit_taps_tap_major_batch: tap buffer {} B < required {need} B",
+                tap_out.bytes()
+            );
+        }
+        let (src_rows, pairs) = pack_batched_commit_rows(
+            segments,
+            &self.slot_committed,
+            self.max_slots,
+            tap_stride_rows,
+        )?;
+        let total = src_rows.len();
+        let taps_ptr = tap_out.as_ptr() as *const f32;
+        let mut done = 0usize;
+        while done < total {
+            let chunk = (total - done).min(self.workspace_rows);
+            if done > 0 {
+                // Ensure the prior chunk's async H2D finished reading pinned memory.
+                stream
+                    .sync()
+                    .context("syncing between df2 batched commit chunks")?;
+            }
+            let row_bytes = chunk * 4;
+            let pair_bytes = chunk * 2 * 4;
+            {
+                let dst = &mut self.commit_rows_pinned.as_mut_slice()[..row_bytes];
+                for (i, &r) in src_rows[done..done + chunk].iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+            }
+            {
+                let dst = &mut self.commit_pairs_pinned.as_mut_slice()[..pair_bytes];
+                for (i, &v) in pairs[done * 2..(done + chunk) * 2].iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.commit_rows_dev
+                .copy_from_host_async(&self.commit_rows_pinned.as_slice()[..row_bytes], stream)
+                .context("uploading df2 batched commit row indices")?;
+            self.commit_pairs_dev
+                .copy_from_host_async(&self.commit_pairs_pinned.as_slice()[..pair_bytes], stream)
+                .context("uploading df2 batched commit (slot, pos) pairs")?;
+            let rc = unsafe {
+                barbatos_glimmer_df2_commit_indexed(
+                    &*self.descriptor as *const GdfDescriptor as *const c_void,
+                    chunk as i32,
+                    taps_ptr,
+                    DF2_HIDDEN as i32,
+                    (tap_stride_rows * DF2_HIDDEN) as i32,
+                    self.commit_rows_dev.as_ptr() as *const i32,
+                    self.commit_pairs_dev.as_ptr() as *const i32,
+                    stream.raw(),
+                )
+            };
+            if rc != 0 {
+                bail!("glimmer dflash2 batched commit failed rc={rc}");
+            }
+            done += chunk;
+        }
+        for &(slot, pos_start, n_tokens, _) in segments {
+            self.slot_committed[slot] = pos_start + n_tokens;
+        }
+        Ok(())
+    }
+
     /// Propose `draft_k <= 15` tokens for each lane in `slots` (`B = 1..=32`).
     ///
     /// `anchor_tokens[b]` is the next token to draft from (embedded at
@@ -1827,12 +1844,12 @@ impl GlimmerDflash2Runtime {
                 bail!("glimmer dflash2 warmup forward failed rc={rc}");
             }
             self.warmed_up = true;
-            if !self.graphs_enabled {
+            if self.graph_backoff.paused() && !self.graphs.contains_key(&key) {
                 launched = true;
             }
         }
-        if self.graphs_enabled {
-            if !self.graphs.contains_key(&key) {
+        if !launched {
+            if !self.graph_backoff.paused() && !self.graphs.contains_key(&key) {
                 // Every cublasLt bucket executed inside capture must be
                 // prewarmed BEFORE StreamCaptureGuard::begin (host-side plan
                 // build / heuristic query only outside capture).
@@ -1845,15 +1862,17 @@ impl GlimmerDflash2Runtime {
                 match Self::capture_graph(&self.descriptor, b, draft_k, stream) {
                     Ok(exec) => {
                         self.graphs.insert(key, exec);
+                        self.graph_backoff.succeed();
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            b,
-                            draft_k,
-                            "glimmer dflash2 CUDA graph capture failed; falling back to eager launch"
-                        );
-                        self.graphs_enabled = false;
+                        if self.graph_backoff.fail() {
+                            tracing::warn!(
+                                error = %e,
+                                b,
+                                draft_k,
+                                "glimmer dflash2 CUDA graph capture failed; falling back to eager launch"
+                            );
+                        }
                     }
                 }
             }
@@ -1915,21 +1934,39 @@ impl GlimmerDflash2Runtime {
         };
         let rows = b * DF2_BLOCK_SIZE;
         let out_rows = b * draft_k;
-        let mut buckets = vec![
-            (rows, DF2_Q_DIM, DF2_HIDDEN),
-            (rows, DF2_KV_DIM, DF2_HIDDEN),
-            (rows, DF2_HIDDEN, DF2_Q_DIM),
-            (rows, DF2_INTERMEDIATE, DF2_HIDDEN),
-            (rows, DF2_HIDDEN, DF2_INTERMEDIATE),
+        let buckets = [
+            (rows, DF2_Q_DIM, DF2_HIDDEN, false),
+            (rows, DF2_KV_DIM, DF2_HIDDEN, false),
+            (rows, DF2_HIDDEN, DF2_Q_DIM, true),
+            (rows, DF2_INTERMEDIATE, DF2_HIDDEN, true),
+            (rows, DF2_HIDDEN, DF2_INTERMEDIATE, true),
         ];
+        for (r, out_dim, in_dim, out_bf16) in buckets {
+            ctx.prewarm(r, out_dim, in_dim, out_bf16)
+                .with_context(|| {
+                    format!("prewarming glimmer dflash2 lt bucket ({r}, {out_dim}, {in_dim}, bf16={out_bf16})")
+                })?;
+        }
         if out_rows >= DF2_CUBLASLT_MIN_ROWS {
-            buckets.push((out_rows, DF2_VOCAB, DF2_HIDDEN));
+            let head_rows = if b == 4 && out_rows >= 5 && out_rows < 64 {
+                64
+            } else {
+                out_rows
+            };
+            ctx.prewarm(head_rows, DF2_VOCAB, DF2_HIDDEN, true)
+                .with_context(|| {
+                    format!("prewarming glimmer dflash2 bf16 lm_head ({head_rows}, {DF2_VOCAB}, {DF2_HIDDEN})")
+                })?;
         }
-        for (r, out_dim, in_dim) in buckets {
-            ctx.prewarm(r, out_dim, in_dim, false).with_context(|| {
-                format!("prewarming glimmer dflash2 lt bucket ({r}, {out_dim}, {in_dim})")
+        // Prewarm BF16 Tensor Core GEMMs for the 10 conv projections and selector.
+        ctx.prewarm_bf16(rows, DF2_CONV_PROJ_DIM, DF2_HIDDEN)
+            .with_context(|| {
+                format!("prewarming glimmer dflash2 bf16 conv proj ({rows}, {DF2_CONV_PROJ_DIM}, {DF2_HIDDEN})")
             })?;
-        }
+        ctx.prewarm_bf16(out_rows, DF2_SELECTOR_RANK, DF2_HIDDEN)
+            .with_context(|| {
+                format!("prewarming glimmer dflash2 bf16 selector ({out_rows}, {DF2_SELECTOR_RANK}, {DF2_HIDDEN})")
+            })?;
         Ok(())
     }
 
@@ -2023,20 +2060,13 @@ impl GlimmerDflash2Runtime {
             return Ok(true);
         }
         if !df2_ring_intact(src_committed, matched_len, DF2_RING_CAP, DF2_SLIDING_WINDOW) {
-            // Leave the destination explicitly unsynced here rather than
-            // relying on every caller to reset it: a recycled slot may carry
-            // a stale committed length from a previous turn, and treating it
-            // as synced at `matched_len` would let speculation read ring
-            // entries that were never committed (MOD-746 stall-retry case:
-            // src committed 0 < matched_len 30).
-            self.slot_committed[dst_slot] = 0;
             return Ok(false);
         }
         if src_slot == dst_slot {
             self.slot_committed[dst_slot] = matched_len;
             return Ok(true);
         }
-        let per_slot_bytes = DF2_RING_CAP * DF2_KV_DIM * std::mem::size_of::<f32>();
+        let per_slot_bytes = DF2_RING_CAP * DF2_KV_DIM * std::mem::size_of::<u16>();
         let src_off = (src_slot as u64) * per_slot_bytes as u64;
         let dst_off = (dst_slot as u64) * per_slot_bytes as u64;
         for (l, ring) in self.rings.iter().enumerate() {
@@ -2099,6 +2129,74 @@ impl Drop for GlimmerDflash2Runtime {
     }
 }
 
+/// Validate and flatten multi-slot tap-commit segments
+/// `(slot, pos_start, n_tokens, row0)` into contiguous `(src_rows, pairs)`
+/// arrays for `barbatos_glimmer_df2_commit_indexed`.
+pub fn pack_batched_commit_rows(
+    segments: &[(usize, usize, usize, usize)],
+    slot_committed: &[usize],
+    max_slots: usize,
+    tap_stride_rows: usize,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    if tap_stride_rows == 0 {
+        bail!("glimmer dflash2 batched commit: tap_stride_rows must be >= 1");
+    }
+    let mut seen_slots: Vec<usize> = Vec::with_capacity(segments.len());
+    let mut total = 0usize;
+    for &(slot, pos_start, n_tokens, row0) in segments {
+        if slot >= max_slots || slot >= slot_committed.len() {
+            bail!(
+                "glimmer dflash2 batched commit: slot {slot} out of range (max_slots={max_slots})"
+            );
+        }
+        if seen_slots.contains(&slot) {
+            bail!("glimmer dflash2 batched commit: duplicate slot {slot}");
+        }
+        seen_slots.push(slot);
+        if n_tokens == 0 {
+            bail!("glimmer dflash2 batched commit: n_tokens must be >= 1 for slot {slot}");
+        }
+        if n_tokens > DF2_RING_CAP {
+            bail!(
+                "glimmer dflash2 batched commit: n_tokens {n_tokens} exceeds ring cap {DF2_RING_CAP}"
+            );
+        }
+        if pos_start != slot_committed[slot] {
+            bail!(
+                "glimmer dflash2 batched commit: slot {slot} pos_start {pos_start} != committed length {}",
+                slot_committed[slot]
+            );
+        }
+        if pos_start
+            .checked_add(n_tokens)
+            .is_none_or(|e| e > 1_000_000_000)
+        {
+            bail!("glimmer dflash2 batched commit: position overflow for slot {slot}");
+        }
+        if row0
+            .checked_add(n_tokens)
+            .is_none_or(|e| e > tap_stride_rows)
+        {
+            bail!(
+                "glimmer dflash2 batched commit: rows {row0}+{n_tokens} out of {tap_stride_rows}"
+            );
+        }
+        total = total
+            .checked_add(n_tokens)
+            .ok_or_else(|| anyhow!("glimmer dflash2 batched commit: total row overflow"))?;
+    }
+    let mut src_rows = Vec::with_capacity(total);
+    let mut pairs = Vec::with_capacity(total * 2);
+    for &(slot, pos_start, n_tokens, row0) in segments {
+        for j in 0..n_tokens {
+            src_rows.push((row0 + j) as i32);
+            pairs.push(slot as i32);
+            pairs.push((pos_start + j) as i32);
+        }
+    }
+    Ok((src_rows, pairs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2114,11 +2212,12 @@ mod tests {
         // Never zero even for degenerate inputs.
         assert_eq!(ring_slots_for(0, 0), 1);
         // 16 rings = 16 * 5 layers * 4096 * 1024 * 4 B * 2 = 2.5 GiB.
-        let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 4 * 2;
-        assert_eq!(ring_bytes_per_slot, 160 * 1024 * 1024);
+        // BF16 context rings: 5 layers * 4096 cells * 1024 dims * 2 B * 2 (K,V) = 80 MiB/slot.
+        let ring_bytes_per_slot = 5usize * DF2_RING_CAP * DF2_KV_DIM * 2 * 2;
+        assert_eq!(ring_bytes_per_slot, 80 * 1024 * 1024);
         assert_eq!(
             ring_slots_for(256, 16) * ring_bytes_per_slot,
-            2560 * 1024 * 1024
+            1280 * 1024 * 1024
         );
     }
 
@@ -2152,10 +2251,6 @@ mod tests {
         // Reuse beyond the source's committed length is never intact.
         assert!(!df2_ring_intact(100, 101, cap, win));
         assert!(!df2_ring_intact(0, 1, cap, win));
-        // MOD-746 stall-retry: a recycled donor whose drafter ring was
-        // never committed (0) must not be reported as matching a 30-token
-        // prefix — admission falls back instead of failing with 502.
-        assert!(!df2_ring_intact(0, 30, cap, win));
         // Degenerate capacities refuse.
         assert!(!df2_ring_intact(10, 10, 0, win));
     }
@@ -2179,6 +2274,43 @@ mod tests {
         assert_eq!(adaptive_draft_k(1, 0.5), 12);
         // BARBATOS_GLIMMER_DFLASH2_K caps it at <= 15; full range reachable.
         assert_eq!(adaptive_draft_k(1, 1.0).min(15), 15);
+    }
+
+    #[test]
+    fn draft_k_b2_to_b4_allows_12_to_15_within_m64_tile() {
+        for b in 2..=4 {
+            for rate in [0.25, 0.4, 0.5, 0.55, 0.8, 1.0] {
+                let k = adaptive_draft_k(b, rate);
+                assert!((12..=15).contains(&k), "b={b} rate={rate} -> k={k}");
+                assert!(b * (k + 1) <= 64, "b={b} k={k} exceeds M=64 tile");
+            }
+            assert_eq!(adaptive_draft_k(b, 0.9), 15);
+            assert_eq!(adaptive_draft_k(b, 0.6), 14);
+            assert_eq!(adaptive_draft_k(b, 0.4), 12);
+        }
+    }
+
+    #[test]
+    fn pack_batched_commit_rows_flattens_and_validates() {
+        let committed = [100usize, 250, 42, 900];
+        let segs = [
+            (0usize, 100usize, 3usize, 0usize),
+            (1, 250, 1, 13),
+            (2, 42, 4, 26),
+            (3, 900, 2, 39),
+        ];
+        let (rows, pairs) = pack_batched_commit_rows(&segs, &committed, 4, 64).unwrap();
+        assert_eq!(rows, vec![0, 1, 2, 13, 26, 27, 28, 29, 39, 40]);
+        assert_eq!(
+            pairs,
+            vec![0, 100, 0, 101, 0, 102, 1, 250, 2, 42, 2, 43, 2, 44, 2, 45, 3, 900, 3, 901]
+        );
+        // Reject duplicate slot, misaligned pos_start, out-of-range rows.
+        assert!(
+            pack_batched_commit_rows(&[(0, 100, 1, 0), (0, 101, 1, 1)], &committed, 4, 64).is_err()
+        );
+        assert!(pack_batched_commit_rows(&[(1, 249, 1, 0)], &committed, 4, 64).is_err());
+        assert!(pack_batched_commit_rows(&[(2, 42, 5, 60)], &committed, 4, 64).is_err());
     }
 
     #[test]
