@@ -271,7 +271,8 @@ impl Chat {
             window_from: s.window_from,
             last_used_seq: s.last_used_seq,
             checkpoints: s.checkpoints.iter().map(|c| c.pos).collect(),
-            turn_at: s.turn_at,
+            // Past the end if the turn was cancelled while its prompt was still being read.
+            turn_at: s.turn_at.min(tokens.len()),
             drafted: None,
             drafter_synced: true,
             sums: Vec::new(),
@@ -655,7 +656,14 @@ impl GlimmerExecutor {
         let mut left = byte_limit(available_memory()?, keeper.free_bytes()?);
         let mut chosen = Vec::new();
         for c in chats {
-            let bytes = size(&memory.regions(&c)?);
+            // One chat that can't be saved must not cost the others.
+            let bytes = match memory.regions(&c) {
+                Ok(regions) => size(&regions),
+                Err(e) => {
+                    tracing::warn!(slot = c.slot, "idle chat not saved: {e:#}");
+                    continue;
+                }
+            };
             if bytes <= left {
                 left -= bytes;
                 chosen.push(c);

@@ -305,6 +305,25 @@ fn chats_that_must_not_be_kept_are_left_out() {
 }
 
 #[test]
+fn a_chat_cancelled_while_its_prompt_was_read_is_kept() {
+    let mut p = GlimmerSlotPool::new(SLOTS, CTX);
+    let prompt: Vec<i32> = (0..200).collect();
+    p.admit_at(1, &prompt, GlimmerSamplingParams::greedy(), 64, 0)
+        .unwrap();
+    p.slots[1].prompt_cursor = 100;
+    p.slots[1].pos = 100;
+    p.slots[1].turn_at = 190;
+    p.finish(1, GlimmerStopReason::Cancelled);
+    let gpu = FakeGpu::new(1);
+    let dir = Dir::new("cancelled");
+    assert_eq!(chats(&p)[0].tokens.len(), 100);
+    assert_eq!(save(&dir, &p, &gpu), 1);
+    let file = dir.open().unwrap().left.take().unwrap();
+    let (after, _) = restore(&file, &FakeGpu::new(2)).unwrap();
+    assert_eq!(after.slots[1].kv_tokens(), prompt[..100]);
+}
+
+#[test]
 fn a_damaged_file_is_not_used() {
     let dir = Dir::new("damaged");
     let (p, gpu) = (pool(), FakeGpu::new(1));
