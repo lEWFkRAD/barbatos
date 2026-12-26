@@ -91,21 +91,22 @@ impl Drafter {
                     self.committed[slot] = m.matched_len;
                     synced = true;
                     self.saw("took over a ring");
-                } else if let Some(back) = df2_tail_recovery_start(
-                    prompt.len(),
-                    m.matched_len,
-                    donor_ring_start,
-                    WINDOW,
-                    WINDOW,
-                ) {
-                    start = back;
+                } else {
+                    let back = df2_tail_recovery_start(
+                        prompt.len(),
+                        m.matched_len,
+                        donor_ring_start,
+                        WINDOW,
+                        WINDOW,
+                    );
+                    start = back.unwrap_or(start);
                     self.rings[slot] = [0; RING];
                     self.committed[slot] = start;
                     synced = true;
-                    self.saw("moved back for the drafter");
-                } else {
-                    self.committed[slot] = 0;
-                    self.saw("could not move back");
+                    self.saw(match back {
+                        Some(_) => "moved back for the drafter",
+                        None => "started with an empty ring",
+                    });
                 }
             }
             window_from = self.pool.window_from(m.slot, slot, start, WINDOW, SWA_CAP);
@@ -212,6 +213,16 @@ impl Drafter {
                 let slots = &self.pool.slots;
                 can_speculate_batch(true, slots, &lens, MAX_CTX, rows, MAX_B, 15, 1.0, RINGS)
             });
+        let active = self.pool.slots.iter().filter(|s| s.is_active());
+        let must_draft = plan.is_none()
+            && (1..=MAX_B).contains(&self.pool.stats().active)
+            && active.into_iter().all(|s| {
+                s.state == GlimmerSlotState::Decode
+                    && s.overlay_id == 0
+                    && s.slot_id < RINGS
+                    && s.max_new_tokens - s.generated.len() >= 2
+            });
+        assert!(!must_draft, "chats that could draft do not");
         if let Some(plan) = plan {
             for (&slot, &pos) in plan.slots.iter().zip(&plan.positions) {
                 self.check(slot);
@@ -348,6 +359,27 @@ fn a_chat_without_a_ring_never_drafts() {
     for _ in 0..5 {
         assert!(!e.step(false), "only the chat without a ring is left");
     }
+}
+
+#[test]
+fn a_turn_that_drops_the_end_of_the_old_chat_still_drafts() {
+    // The drafter ring needs the last 64 rows before the shared part, the target 64 of its 192.
+    // Dropping 80 tokens is too much for the first and not for the second.
+    let mut e = Drafter::new(4);
+    let old = e.tokens(2300);
+    let slot = e.admit(&old, 1, 0);
+    while e.pool.stats().active > 0 {
+        e.step(false);
+    }
+    let prompt = [&old[..2220], &e.tokens(10)[..]].concat();
+    assert_eq!(e.admit(&prompt, 100, 0), slot);
+    assert_eq!(
+        e.pool.slots[slot].pos, 2220,
+        "the shared part is not read again"
+    );
+    assert_eq!(e.seen["started with an empty ring"], 1);
+    assert!(!e.step(false), "reads the prompt");
+    assert!(e.step(false), "and then drafts");
 }
 
 #[test]
