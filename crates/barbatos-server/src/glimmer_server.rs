@@ -5174,7 +5174,6 @@ impl LiveGlimmerEngine {
         }
         let geom = glimmer_geometry_from_pack(&pack)?;
         let assets = pack.tokenizer_assets()?;
-        let tokenizer = Arc::new(GlimmerTokenizer::from_assets(&assets)?);
 
         let max_ctx = cfg.resolved_ctx(&geom);
         let max_slots = cfg.resolved_slots();
@@ -5211,11 +5210,11 @@ impl LiveGlimmerEngine {
         let overlay_registry = Arc::new(DenseOverlayRegistry::new());
         let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveWorkerJob>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-        let worker_tok = Arc::clone(&tokenizer);
+        let (tok_tx, tok_rx) = std::sync::mpsc::channel::<Arc<GlimmerTokenizer>>();
         let worker_counters = Arc::clone(&counters);
         let worker_overlays = Arc::clone(&overlay_registry);
 
-        std::thread::Builder::new()
+        let gpu_thread = std::thread::Builder::new()
             .name("barbatos-glimmer-gpu".to_string())
             .spawn(move || {
                 let init_res: Result<GlimmerExecutor> = (|| {
@@ -5232,6 +5231,10 @@ impl LiveGlimmerEngine {
                 match init_res {
                     Ok(executor) => {
                         let _ = ready_tx.send(Ok(()));
+                        // Closed when the tokenizer failed: there is nothing to serve.
+                        let Ok(worker_tok) = tok_rx.recv() else {
+                            return;
+                        };
                         run_live_glimmer_worker(executor, worker_tok, job_rx, worker_counters);
                     }
                     Err(e) => {
@@ -5241,9 +5244,24 @@ impl LiveGlimmerEngine {
             })
             .context("spawning barbatos-glimmer-gpu worker")?;
 
-        ready_rx
+        // The tokenizer needs only the CPU, so build it while the weights load.
+        let tokenizer = GlimmerTokenizer::from_assets(&assets).map(Arc::new);
+        let gpu_ready = ready_rx
             .recv()
-            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"))??;
+            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"));
+        let tokenizer = match tokenizer {
+            Ok(t) => t,
+            Err(e) => {
+                // Let the GPU thread free its memory before the process ends.
+                drop(tok_tx);
+                let _ = gpu_thread.join();
+                return Err(e);
+            }
+        };
+        gpu_ready??;
+        tok_tx
+            .send(Arc::clone(&tokenizer))
+            .map_err(|_| anyhow!("barbatos-glimmer-gpu worker exited during startup"))?;
 
         let model_id = if cfg.model_alias.trim().is_empty() {
             geom.model_name.clone()
