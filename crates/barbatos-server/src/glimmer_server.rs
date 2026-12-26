@@ -34,8 +34,9 @@ use barbatos_core::glimmer::{
 };
 use barbatos_cuda_sys::{CudaError, CudaStream};
 use barbatos_loader::glimmer_tokenizer::{
-    format_tool_response, glimmer_esc, GlimmerChatMessage, GlimmerParseEvent, GlimmerReasoningEffort,
-    GlimmerStreamParser, GlimmerTemplateOptions, GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
+    format_tool_response, glimmer_esc, EncodeLimit, EncodeStop, GlimmerChatMessage,
+    GlimmerParseEvent, GlimmerReasoningEffort, GlimmerStreamParser, GlimmerTemplateOptions,
+    GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
 };
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
 use barbatos_rsi::{DenseLoraBundle, DenseOverlayInfo, DenseOverlayRegistry};
@@ -47,7 +48,7 @@ use barbatos_tir::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 use crate::server::{
     configured_cors_layer, health_ok_json, openai_error, require_control_auth, shutdown_signal,
@@ -2181,14 +2182,14 @@ pub fn build_template_options(req: &GlimmerChatRequest) -> (GlimmerTemplateOptio
 /// Validate and translate an OpenAI chat request into a `GlimmerEngineRequest`.
 ///
 /// Returns `(engine_request, effort, thinking)`. Any inline images in the
-/// request are downgraded to `[image]` placeholders (this path is used by the
-/// JEPA decision probe and non-vision callers).
+/// request are downgraded to `[image]` placeholders.
+#[cfg(test)]
 pub fn translate_chat_request(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
     max_ctx: usize,
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
-    translate_chat_request_with_image_counts(req, tokenizer, max_ctx, &[])
+    translate_chat_request_with_image_counts(req, tokenizer, &EncodeLimit::tokens(max_ctx), &[])
 }
 
 /// Validate and translate an OpenAI chat request, expanding each inline image
@@ -2197,19 +2198,22 @@ pub fn translate_chat_request(
 pub fn translate_chat_request_with_image_counts(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
-    max_ctx: usize,
+    limit: &EncodeLimit,
     image_counts: &[usize],
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
-    translate_chat_request_with_image_counts_and_tir(req, tokenizer, max_ctx, image_counts, None)
+    translate_chat_request_with_image_counts_and_tir(req, tokenizer, limit, image_counts, None)
 }
 
+/// `limit.max_tokens` is the context size: a prompt that reaches it is refused, and encoding
+/// stops as soon as that is certain.
 pub fn translate_chat_request_with_image_counts_and_tir(
     req: &GlimmerChatRequest,
     tokenizer: &GlimmerTokenizer,
-    max_ctx: usize,
+    limit: &EncodeLimit,
     image_counts: &[usize],
     tir: Option<&GlimmerTirRuntime>,
 ) -> Result<(GlimmerEngineRequest, String, bool)> {
+    let max_ctx = limit.max_tokens;
     validate_messages(&req.messages)?;
     let tool_choice = normalize_tool_choice(req.tool_choice.as_ref())?;
     let (mut opts, effort, thinking) = build_template_options(req);
@@ -2281,22 +2285,25 @@ pub fn translate_chat_request_with_image_counts_and_tir(
         );
     }
     let rendered = tokenizer.render_chat_prompt_ext(&glimmer_messages, &opts)?;
-    let prompt_u32 = if image_counts.is_empty() {
+    let encoded = if image_counts.is_empty() {
         // Downgrade any sentinel cleanly for non-vision/probe callers.
         let downgraded = rendered.replace(GLIMMER_IMAGE_SENTINEL, "[image]");
-        tokenizer.encode_prompt(&downgraded)
+        tokenizer
+            .encode_prompt_limited(&downgraded, limit)
+            .map_err(anyhow::Error::from)
     } else {
-        tokenizer.encode_prompt_with_images(&rendered, image_counts)?
+        tokenizer.encode_prompt_with_images_limited(&rendered, image_counts, limit)
     };
+    let prompt_u32 = encoded.map_err(|e| match e.downcast_ref::<EncodeStop>() {
+        // The full length is unknown: encoding stopped here. Clients look for the words
+        // "prompt length" and "max_ctx" to recognise a prompt that is too long.
+        Some(EncodeStop::TooLong { at_least }) => {
+            anyhow!("prompt length of at least {at_least} exceeds max_ctx {max_ctx}")
+        }
+        _ => e,
+    })?;
     if prompt_u32.is_empty() {
         anyhow::bail!("rendered prompt tokenized to 0 tokens");
-    }
-    if prompt_u32.len() >= max_ctx {
-        anyhow::bail!(
-            "prompt length {} exceeds max_ctx {}",
-            prompt_u32.len(),
-            max_ctx
-        );
     }
     let prompt_tokens: Vec<i32> = prompt_u32.into_iter().map(|t| t as i32).collect();
 
@@ -2995,6 +3002,7 @@ fn resolve_glimmer_request_auth(
 /// Score the prompt with the Glimmer decision probe. Returns `(p_direct, enforced)`.
 async fn run_glimmer_decision_probe(
     engine: &Arc<dyn GlimmerSessionEngine>,
+    prompt_work: &PromptWork,
     pw: &'static ProbeWeights,
     req: &mut GlimmerChatRequest,
     enforce: bool,
@@ -3006,8 +3014,19 @@ async fn run_glimmer_decision_probe(
     probe_req.thinking = None;
     probe_req.enable_thinking = None;
     probe_req.chat_template_kwargs = None;
-    let engine_req =
-        translate_chat_request(&probe_req, engine.tokenizer(), engine.max_ctx()).ok()?.0;
+    let eng = Arc::clone(engine);
+    let engine_req = prompt_work
+        .run(request_text_bytes(&probe_req), move |cancelled| {
+            let limit = EncodeLimit {
+                max_tokens: eng.max_ctx(),
+                cancelled,
+            };
+            translate_chat_request_with_image_counts(&probe_req, eng.tokenizer(), &limit, &[])
+        })
+        .await
+        .ok()?
+        .ok()?
+        .0;
     let max_probe_toks = decision_probe_max_tokens(engine.max_ctx());
     if engine_req.prompt_tokens.is_empty() || engine_req.prompt_tokens.len() > max_probe_toks {
         return None;
@@ -3095,6 +3114,96 @@ struct GlimmerRouterState {
     worker_check: Arc<WorkerCheck>,
     tir: GlimmerTirRuntime,
     remote_workers: Arc<Vec<Arc<RemoteTirWorker>>>,
+    prompt_work: PromptWork,
+}
+
+/// Requests with less text than this are prepared right on the async thread: about 8,000 tokens,
+/// one or two milliseconds.
+const INLINE_PROMPT_BYTES: usize = 32 * 1024;
+/// Text beyond this fits no ordinary chat, so it waits in its own line.
+const HUGE_PROMPT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Runs template rendering and tokenising of large requests off the async threads, a few at a
+/// time, so that they cannot hold up everybody else.
+#[derive(Clone)]
+struct PromptWork {
+    large: Arc<Semaphore>,
+    /// Its own line, so that ordinary long chats do not wait behind bodies of many megabytes.
+    huge: Arc<Semaphore>,
+}
+
+/// Sets the flag when the waiting request goes away, because a blocking task cannot be aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl PromptWork {
+    fn new() -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Self {
+            large: Arc::new(Semaphore::new((cores / 3).clamp(2, 8))),
+            huge: Arc::new(Semaphore::new((cores / 8).clamp(1, 3))),
+        }
+    }
+
+    /// Run `work`, which should give up when its flag is set. An error means that it panicked.
+    async fn run<T: Send + 'static>(
+        &self,
+        text_bytes: usize,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> Result<T> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if text_bytes < INLINE_PROMPT_BYTES {
+            return Ok(work(&cancelled));
+        }
+        let line = if text_bytes < HUGE_PROMPT_BYTES {
+            &self.large
+        } else {
+            &self.huge
+        };
+        let permit = Arc::clone(line).acquire_owned().await?;
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        tokio::task::spawn_blocking(move || {
+            // Held until the work really ends, also when nobody waits for it any more.
+            let _permit = permit;
+            work(&cancelled)
+        })
+        .await
+        .context("prompt preparation failed")
+    }
+}
+
+/// Rough size of the text in a JSON value.
+fn value_text_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(|v| 2 + value_text_bytes(v)).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| 4 + k.len() + value_text_bytes(v))
+            .sum(),
+        _ => 4,
+    }
+}
+
+/// Rough size of the text a chat request puts into its prompt.
+fn request_text_bytes(req: &GlimmerChatRequest) -> usize {
+    let tools = req.tools.iter().flatten();
+    req.messages.iter().chain(tools).map(value_text_bytes).sum()
+}
+
+fn prompt_work_failed(e: &anyhow::Error) -> (StatusCode, Json<Value>) {
+    tracing::error!(error = ?e, "glimmer prompt preparation failed");
+    openai_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "internal_error",
+        "preparing the prompt failed",
+    )
 }
 
 /// Router with TIR interception disabled (GPU-free tests / plain OpenAI proxy).
@@ -3122,12 +3231,29 @@ pub fn build_glimmer_router_with_workers(
     tir: GlimmerTirRuntime,
     remote_workers: Vec<Arc<RemoteTirWorker>>,
 ) -> Router {
+    glimmer_router(
+        engine,
+        security_gate,
+        tir,
+        remote_workers,
+        PromptWork::new(),
+    )
+}
+
+fn glimmer_router(
+    engine: Arc<dyn GlimmerSessionEngine>,
+    security_gate: Arc<TirSecurityGate>,
+    tir: GlimmerTirRuntime,
+    remote_workers: Vec<Arc<RemoteTirWorker>>,
+    prompt_work: PromptWork,
+) -> Router {
     let state = GlimmerRouterState {
         engine,
         security_gate,
         worker_check: Arc::new(WorkerCheck::new(&tir)),
         tir,
         remote_workers: Arc::new(remote_workers),
+        prompt_work,
     };
     let mut router = Router::new()
         .route("/health", get(handle_health))
@@ -3291,19 +3417,19 @@ async fn handle_telemetry(
     Ok(Json(t))
 }
 
-/// Diagnostic JEPA `/v1/hidden` endpoint: one forward pass over the prompt on a
-/// temporary slot, returning the next-token top-k and the final pre-LM-head
-/// hidden state at the last token. Control-plane auth required.
-async fn handle_hidden_probe(
-    State(state): State<GlimmerRouterState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    Json(req): Json<HiddenProbeReq>,
-) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let peer_addr = peer.map(|c| c.0);
-    require_control_auth(&state.security_gate, peer_addr, &headers)?;
-    let tokens: Vec<u32> = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
-        state.engine.tokenizer().encode(p, true)
+/// Tokens of a `/v1/hidden` request, refused when there are more than `limit`.
+fn hidden_probe_tokens(
+    req: &HiddenProbeReq,
+    tokenizer: &GlimmerTokenizer,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> std::result::Result<Vec<u32>, (StatusCode, Json<Value>)> {
+    let encode_limit = EncodeLimit {
+        max_tokens: limit + 1,
+        cancelled,
+    };
+    let encoded = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        tokenizer.encode_prompt_limited(p, &encode_limit)
     } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
         validate_messages(msgs).map_err(|e| {
             openai_error(
@@ -3334,24 +3460,18 @@ async fn handle_hidden_probe(
                 add_generation_prompt: true,
                 preserve_thinking: false,
             });
-        state
-            .engine
-            .tokenizer()
-            .encode_prompt(
-                &state
-                    .engine
-                    .tokenizer()
-                    .render_chat_prompt_ext(&glimmer_msgs, &opts)
-                    .map_err(|e| {
-                        openai_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            "render_failed",
-                            format!("failed to render chat messages: {e}"),
-                        )
-                    })?
-                    .replace(GLIMMER_IMAGE_SENTINEL, "[image]"),
-            )
+        let rendered = tokenizer
+            .render_chat_prompt_ext(&glimmer_msgs, &opts)
+            .map_err(|e| {
+                openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "render_failed",
+                    format!("failed to render chat messages: {e}"),
+                )
+            })?
+            .replace(GLIMMER_IMAGE_SENTINEL, "[image]");
+        tokenizer.encode_prompt_limited(&rendered, &encode_limit)
     } else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -3360,6 +3480,20 @@ async fn handle_hidden_probe(
             "provide either `prompt` (raw text) or `messages` (chat turns)",
         ));
     };
+    let tokens = encoded.map_err(|stop| {
+        let message = match stop {
+            EncodeStop::TooLong { at_least } => {
+                format!("prompt is at least {at_least} tokens; the probe limit is {limit} tokens")
+            }
+            EncodeStop::Cancelled => stop.to_string(),
+        };
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_too_long",
+            message,
+        )
+    })?;
     if tokens.is_empty() {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -3368,21 +3502,38 @@ async fn handle_hidden_probe(
             "prompt tokenized to zero tokens",
         ));
     }
-    let limit = state.engine.max_ctx().saturating_sub(64);
-    if tokens.len() > limit {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "prompt_too_long",
-            format!(
-                "prompt is {} tokens; the probe limit is {} tokens",
-                tokens.len(),
-                limit
-            ),
-        ));
-    }
+    Ok(tokens)
+}
+
+/// Diagnostic JEPA `/v1/hidden` endpoint: one forward pass over the prompt on a
+/// temporary slot, returning the next-token top-k and the final pre-LM-head
+/// hidden state at the last token. Control-plane auth required.
+async fn handle_hidden_probe(
+    State(state): State<GlimmerRouterState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<HiddenProbeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_addr = peer.map(|c| c.0);
+    require_control_auth(&state.security_gate, peer_addr, &headers)?;
     let k = req.k.unwrap_or(8).clamp(1, 64);
     let include_hidden = req.include_hidden.unwrap_or(true);
+    let text_bytes = req.prompt.as_ref().map_or(0, String::len)
+        + req
+            .messages
+            .iter()
+            .flatten()
+            .map(value_text_bytes)
+            .sum::<usize>();
+    let engine = Arc::clone(&state.engine);
+    let tokens = state
+        .prompt_work
+        .run(text_bytes, move |cancelled| {
+            let limit = engine.max_ctx().saturating_sub(64);
+            hidden_probe_tokens(&req, engine.tokenizer(), limit, cancelled)
+        })
+        .await
+        .map_err(|e| prompt_work_failed(&e))??;
     let prompt_tokens = tokens.len();
     let probe_ids: Vec<i32> = tokens.into_iter().map(|t| t as i32).collect();
     let engine = Arc::clone(&state.engine);
@@ -3871,8 +4022,15 @@ async fn handle_chat_completions(
         }
         match load_glimmer_probe_weights() {
             Some(pw) => {
-                if let Some((p_direct, enforced)) =
-                    run_glimmer_decision_probe(&state.engine, pw, &mut req, mode == "enforce").await
+                let enforce = mode == "enforce";
+                if let Some((p_direct, enforced)) = run_glimmer_decision_probe(
+                    &state.engine,
+                    &state.prompt_work,
+                    pw,
+                    &mut req,
+                    enforce,
+                )
+                .await
                 {
                     let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
                     tracing::info!(
@@ -3961,13 +4119,29 @@ async fn handle_chat_completions(
         vision_embeddings = Some(emb);
     }
 
-    let (mut engine_req, effort, _thinking) = match translate_chat_request_with_image_counts_and_tir(
-        &req,
-        state.engine.tokenizer(),
-        state.engine.max_ctx(),
-        &image_counts,
-        Some(&request_tir),
-    ) {
+    let engine = Arc::clone(&state.engine);
+    let prepared = state
+        .prompt_work
+        .run(request_text_bytes(&req), move |cancelled| {
+            let limit = EncodeLimit {
+                max_tokens: engine.max_ctx(),
+                cancelled,
+            };
+            let translated = translate_chat_request_with_image_counts_and_tir(
+                &req,
+                engine.tokenizer(),
+                &limit,
+                &image_counts,
+                Some(&request_tir),
+            );
+            (translated, req, request_tir)
+        })
+        .await;
+    let (translated, req, request_tir) = match prepared {
+        Ok(v) => v,
+        Err(e) => return prompt_work_failed(&e).into_response(),
+    };
+    let (mut engine_req, effort, _thinking) = match translated {
         Ok(v) => v,
         Err(e) => {
             return openai_error(
@@ -5847,6 +6021,8 @@ mod tests {
         dflash2: (u64, u64, u64),
         max_ctx: usize,
         max_slots: usize,
+        /// Called whenever a handler asks for the tokenizer, which is where prompt work starts.
+        on_tokenizer: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl MockGlimmerEngine {
@@ -5863,6 +6039,7 @@ mod tests {
                 dflash2: (40, 90, 120),
                 max_ctx: 32_768,
                 max_slots: 64,
+                on_tokenizer: None,
             }
         }
 
@@ -5885,6 +6062,9 @@ mod tests {
         }
 
         fn tokenizer(&self) -> &GlimmerTokenizer {
+            if let Some(hook) = &self.on_tokenizer {
+                hook();
+            }
             &self.tokenizer
         }
 
@@ -7895,6 +8075,242 @@ mod tests {
         )
     }
 
+    // ---- Preparing large prompts ---------------------------------------------------------
+
+    fn user_chat(text: &str) -> String {
+        json!({ "messages": [{ "role": "user", "content": text }] }).to_string()
+    }
+
+    fn random_letters(n: usize) -> String {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x >> 32) as u8 % 26) as char
+            })
+            .collect()
+    }
+
+    fn prompt_work(large: usize) -> PromptWork {
+        PromptWork {
+            large: Arc::new(Semaphore::new(large)),
+            huge: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    fn spawn_with_prompt_work(
+        engine: &Arc<MockGlimmerEngine>,
+        work: &PromptWork,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        spawn_server(glimmer_router(
+            Arc::clone(engine) as Arc<dyn GlimmerSessionEngine>,
+            Arc::new(TirSecurityGate::disabled()),
+            GlimmerTirRuntime::disabled(),
+            Vec::new(),
+            work.clone(),
+        ))
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..2_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// Holds prompt work open until the test lets go, but only off the async thread: a hold on
+    /// the async thread would stop the test itself.
+    #[derive(Clone, Default)]
+    struct Hold {
+        entered: Arc<AtomicUsize>,
+        released: Arc<AtomicBool>,
+    }
+
+    impl Hold {
+        fn hook(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+            let (hold, async_thread) = (self.clone(), std::thread::current().id());
+            Some(Box::new(move || {
+                if std::thread::current().id() != async_thread {
+                    hold.entered.fetch_add(1, Ordering::SeqCst);
+                    while !hold.released.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn small_request_is_answered_while_large_prompts_are_being_prepared() {
+        let Some(tok) = test_tokenizer() else { return };
+        let hold = Hold::default();
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        engine.on_tokenizer = hold.hook();
+        let (addr, srv) = spawn_with_prompt_work(&Arc::new(engine), &prompt_work(2));
+        let large = user_chat(&"many words ".repeat(5_000));
+        let posts: Vec<_> = (0..6)
+            .map(|_| {
+                let body = large.clone();
+                tokio::spawn(
+                    async move { http_post_raw(addr, "/v1/chat/completions", &body).await },
+                )
+            })
+            .collect();
+        wait_until("two large prompts are held", || {
+            hold.entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+
+        let small = http_post_raw(addr, "/v1/chat/completions", &user_chat("hi")).await;
+        assert_eq!(strip_http_headers_and_unchunk(&small).0, 200, "{small}");
+        assert_eq!(
+            hold.entered.load(Ordering::SeqCst),
+            2,
+            "no more than two at a time"
+        );
+
+        hold.released.store(true, Ordering::SeqCst);
+        for post in posts {
+            let raw = post.await.unwrap();
+            assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn long_chat_does_not_wait_behind_huge_bodies() {
+        let Some(tok) = test_tokenizer() else { return };
+        let engine = Arc::new(MockGlimmerEngine::new(Vec::new(), tok));
+        let work = prompt_work(1);
+        let _busy = Arc::clone(&work.huge).acquire_owned().await.unwrap();
+        let (addr, srv) = spawn_with_prompt_work(&engine, &work);
+        let body = user_chat(&"many words ".repeat(5_000));
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        srv.abort();
+        assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn client_that_leaves_frees_its_place_and_reaches_no_engine() {
+        let Some(tok) = test_tokenizer() else { return };
+        let hold = Hold::default();
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        engine.on_tokenizer = hold.hook();
+        let engine = Arc::new(engine);
+        let work = prompt_work(1);
+        let (addr, srv) = spawn_with_prompt_work(&engine, &work);
+        let body = user_chat(&"many words ".repeat(5_000));
+        let post =
+            tokio::spawn(async move { http_post_raw(addr, "/v1/chat/completions", &body).await });
+        wait_until("the prompt is held", || {
+            hold.entered.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        post.abort();
+        let _ = post.await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hold.released.store(true, Ordering::SeqCst);
+        wait_until("the place is free", || work.large.available_permits() == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        srv.abort();
+        assert!(engine.seen_requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_work_is_told_when_nobody_waits_for_it() {
+        let work = prompt_work(1);
+        let (started, gave_up) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (s, g) = (Arc::clone(&started), Arc::clone(&gave_up));
+        let runner = work.clone();
+        let waiting = tokio::spawn(async move {
+            runner
+                .run(INLINE_PROMPT_BYTES, move |cancelled| {
+                    s.store(true, Ordering::SeqCst);
+                    let t0 = Instant::now();
+                    while !cancelled.load(Ordering::Relaxed) && t0.elapsed().as_secs() < 10 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    g.store(cancelled.load(Ordering::Relaxed), Ordering::SeqCst);
+                })
+                .await
+        });
+        wait_until("the work runs", || started.load(Ordering::SeqCst)).await;
+        assert_eq!(work.large.available_permits(), 0);
+        waiting.abort();
+        wait_until("the place is free", || work.large.available_permits() == 1).await;
+        assert!(gave_up.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn panic_while_preparing_a_large_prompt_is_an_error_reply() {
+        let Some(tok) = test_tokenizer() else { return };
+        let mut engine = MockGlimmerEngine::new(Vec::new(), tok);
+        let first = AtomicBool::new(true);
+        engine.on_tokenizer = Some(Box::new(move || {
+            assert!(!first.swap(false, Ordering::SeqCst), "test panic");
+        }));
+        let (addr, srv) = spawn_with_prompt_work(&Arc::new(engine), &prompt_work(1));
+        let body = user_chat(&"many words ".repeat(5_000));
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 500, "{payload}");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"]["type"], "server_error");
+        // The place was given back, so the next one is served.
+        let raw = http_post_raw(addr, "/v1/chat/completions", &body).await;
+        srv.abort();
+        assert_eq!(strip_http_headers_and_unchunk(&raw).0, 200, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn too_long_prompt_is_refused_without_counting_all_of_it() {
+        let Some(tok) = test_tokenizer() else { return };
+        let engine = Arc::new(MockGlimmerEngine::new(Vec::new(), tok));
+        let (addr, srv) = spawn_with_prompt_work(&engine, &prompt_work(1));
+        for text in [random_letters(1_000_000), "many words ".repeat(100_000)] {
+            let raw = http_post_raw(addr, "/v1/chat/completions", &user_chat(&text)).await;
+            let (status, payload) = strip_http_headers_and_unchunk(&raw);
+            assert_eq!(status, 400, "{payload}");
+            let v: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+            assert_eq!(v["error"]["code"], "invalid_request_error");
+            let message = v["error"]["message"].as_str().unwrap();
+            let counted: usize = message
+                .strip_prefix("prompt length of at least ")
+                .and_then(|m| m.strip_suffix(" exceeds max_ctx 32768"))
+                .unwrap_or_else(|| panic!("{message}"))
+                .parse()
+                .unwrap();
+            assert!((32_768..32_900).contains(&counted), "{message}");
+        }
+        srv.abort();
+        assert!(engine.seen_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompt_is_refused_exactly_from_the_context_size_on() {
+        let Some(tok) = test_tokenizer() else { return };
+        let req: GlimmerChatRequest =
+            serde_json::from_str(&user_chat(&random_letters(200_000))).unwrap();
+        let full = translate_chat_request(&req, &tok, usize::MAX)
+            .unwrap()
+            .0
+            .prompt_tokens;
+        let fits = translate_chat_request(&req, &tok, full.len() + 1)
+            .unwrap()
+            .0;
+        assert_eq!(fits.prompt_tokens, full);
+        assert!(translate_chat_request(&req, &tok, full.len()).is_err());
+    }
+
     async fn run_view_image(
         tag: &str,
         vision_url: String,
@@ -8426,8 +8842,13 @@ mod tests {
             }]
         }))
         .unwrap();
-        let (ereq, _, _) =
-            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3]).unwrap();
+        let (ereq, _, _) = translate_chat_request_with_image_counts(
+            &req,
+            &tok,
+            &EncodeLimit::tokens(32_768),
+            &[3],
+        )
+        .unwrap();
         let needle = [200_080i32, 200_092, 200_092, 200_092, 200_081];
         assert!(
             ereq.prompt_tokens.windows(needle.len()).any(|w| w == needle),
@@ -8435,9 +8856,13 @@ mod tests {
         );
         assert!(ereq.vision_embeddings.is_none());
         // Count mismatch with supplied counts is a hard error.
-        assert!(
-            translate_chat_request_with_image_counts(&req, &tok, 32_768, &[3, 3]).is_err()
-        );
+        assert!(translate_chat_request_with_image_counts(
+            &req,
+            &tok,
+            &EncodeLimit::tokens(32_768),
+            &[3, 3]
+        )
+        .is_err());
         // Non-vision/probe path downgrades the sentinel to [image].
         let (probe, _, _) = translate_chat_request(&req, &tok, 32_768).unwrap();
         let decoded = tok.decode(

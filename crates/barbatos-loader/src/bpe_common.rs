@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::ControlFlow;
 
 use regex::Regex;
 
@@ -47,8 +48,19 @@ pub(crate) fn gpt2_bytes_to_unicode() -> ([char; 256], HashMap<char, u8>) {
 pub(crate) fn bpe_merge_spans(
     start: &[usize],
     end: &mut [usize],
+    lookup_pair: impl FnMut((usize, usize), (usize, usize)) -> usize,
+    emit: impl FnMut(usize, usize),
+) {
+    bpe_merge_spans_until(start, end, lookup_pair, emit, || false);
+}
+
+/// [`bpe_merge_spans`] that returns without calling `emit` once `stop` says so.
+pub(crate) fn bpe_merge_spans_until(
+    start: &[usize],
+    end: &mut [usize],
     mut lookup_pair: impl FnMut((usize, usize), (usize, usize)) -> usize,
     mut emit: impl FnMut(usize, usize),
+    stop: impl Fn() -> bool,
 ) {
     let n = start.len();
     debug_assert_eq!(n, end.len());
@@ -75,6 +87,9 @@ pub(crate) fn bpe_merge_spans(
 
     let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::with_capacity(n);
     for i in 0..(n - 1) {
+        if stop() {
+            return;
+        }
         let r = lookup_pair((start[i], end[i]), (start[i + 1], end[i + 1]));
         if r != usize::MAX {
             pair_rank[i] = r;
@@ -83,6 +98,9 @@ pub(crate) fn bpe_merge_spans(
     }
 
     while let Some(Reverse((rank, left, span_len))) = heap.pop() {
+        if stop() {
+            return;
+        }
         if !alive[left] || pair_rank[left] != rank {
             continue;
         }
@@ -137,6 +155,18 @@ pub(crate) fn for_each_pretokenized_chunk<'a>(
     text: &'a str,
     mut on_chunk: impl FnMut(&'a str),
 ) {
+    let _ = try_for_each_pretokenized_chunk(pre_regex, text, |piece| {
+        on_chunk(piece);
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// [`for_each_pretokenized_chunk`] that reads no further once `on_chunk` returns `Break`.
+pub(crate) fn try_for_each_pretokenized_chunk<'a, B>(
+    pre_regex: &Regex,
+    text: &'a str,
+    mut on_chunk: impl FnMut(&'a str) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     let mut pos = 0usize;
     while pos < text.len() {
         let Some(m) = pre_regex.find_at(text, pos) else {
@@ -145,7 +175,7 @@ pub(crate) fn for_each_pretokenized_chunk<'a>(
         let m_start = m.start();
         let m_end = m.end();
         if m_start > pos {
-            on_chunk(&text[pos..m_start]);
+            on_chunk(&text[pos..m_start])?;
         }
         let s = &text[m_start..m_end];
         let chunk_end = if !s.contains('\n')
@@ -163,12 +193,53 @@ pub(crate) fn for_each_pretokenized_chunk<'a>(
         } else {
             m_end
         };
-        on_chunk(&text[m_start..chunk_end]);
+        on_chunk(&text[m_start..chunk_end])?;
         pos = if chunk_end > pos {
             chunk_end
         } else {
             let step = text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             pos + step
         };
+    }
+    ControlFlow::Continue(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_stops_in_the_middle_and_emits_nothing() {
+        let start: Vec<usize> = (0..10_000).collect();
+        // Stop while the pairs are first looked up, and again later among the merges.
+        for allowed in [100, 12_000] {
+            let mut end: Vec<usize> = (1..=10_000).collect();
+            let lookups = std::cell::Cell::new(0);
+            let mut emitted = 0;
+            let rank = |_, _| {
+                lookups.set(lookups.get() + 1);
+                1
+            };
+            let stop = || lookups.get() >= allowed;
+            bpe_merge_spans_until(&start, &mut end, rank, |_, _| emitted += 1, stop);
+            assert!(lookups.get() <= allowed + 1, "{} lookups", lookups.get());
+            assert_eq!(emitted, 0);
+        }
+    }
+
+    #[test]
+    fn pretokenizer_reads_no_further_after_break() {
+        let re = Regex::new(r"\w+|\s+").unwrap();
+        let mut seen = Vec::new();
+        let flow = try_for_each_pretokenized_chunk(&re, "one two three", |piece| {
+            seen.push(piece);
+            if piece == "two" {
+                ControlFlow::Break("stopped")
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(flow, ControlFlow::Break("stopped"));
+        assert_eq!(seen, ["one", " ", "two"]);
     }
 }
