@@ -40,6 +40,7 @@ use barbatos_loader::{BasaltContainer, ModelPack};
 use serde_json::Value;
 
 use super::scratch::check_rc;
+use super::upload::WeightUploads;
 use super::weights::{
     glimmer_meta_json, glimmer_nvfp4_scales_from_meta, parse_bool_env_var, GlimmerLtWeight,
     GlimmerWeights,
@@ -643,7 +644,7 @@ pub fn parse_and_validate_dflash2_meta(meta: &Value) -> Result<GlimmerDflash2Geo
 // Weight loading (81 tensors, GPU DeviceBufs)
 // ---------------------------------------------------------------------------
 
-fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<Vec<u8>> {
+fn check_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<()> {
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("glimmer dflash2 pack is missing tensor '{name}'"))?;
@@ -656,10 +657,25 @@ fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Resul
             spec.shape
         );
     }
-    let mut raw = vec![0u8; bytes];
+    Ok(())
+}
+
+/// Read a tensor whose bytes are changed before they go to the GPU.
+fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Result<Vec<u8>> {
+    check_tensor_bytes(pack, name, expect)?;
+    let mut raw = vec![0u8; expect];
     pack.read_tensor_into(name, &mut raw)
         .with_context(|| format!("reading glimmer dflash2 tensor '{name}'"))?;
     Ok(raw)
+}
+
+/// Allocate one tensor in VRAM and queue its bytes as they are in the pack.
+fn queue_tensor(uploads: &mut WeightUploads, name: &str, expect: usize) -> Result<DeviceBuf> {
+    check_tensor_bytes(uploads.pack(), name, expect)?;
+    let mut dev = DeviceBuf::alloc(expect)
+        .with_context(|| format!("allocating glimmer dflash2 {name} ({expect} B)"))?;
+    uploads.queue(name, &mut dev, 0)?;
+    Ok(dev)
 }
 
 fn bf16_raw_to_f32_bytes(raw: &[u8]) -> Result<Vec<u8>> {
@@ -691,20 +707,18 @@ fn upload_bytes(raw: &[u8], stream: &CudaStream, what: &str) -> Result<DeviceBuf
 }
 
 fn load_nvfp4(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     scales: &BTreeMap<String, f32>,
     name: &str,
     rows: usize,
     cols: usize,
-    stream: &CudaStream,
 ) -> Result<(DeviceBuf, f32)> {
     let expect = df2_nvfp4_bytes(rows, cols)?;
-    let raw = read_tensor_bytes(pack, name, expect)?;
     let scale = scales
         .get(name)
         .copied()
         .ok_or_else(|| anyhow!("glimmer dflash2 meta.nvfp4_scales missing '{name}'"))?;
-    let dev = upload_bytes(&raw, stream, name)?;
+    let dev = queue_tensor(uploads, name, expect)?;
     Ok((dev, scale))
 }
 
@@ -721,14 +735,11 @@ fn load_bf16_to_f32(
 }
 
 fn load_bf16_raw(
-    pack: &BasaltContainer,
+    uploads: &mut WeightUploads,
     name: &str,
     shape: &[usize],
-    stream: &CudaStream,
 ) -> Result<DeviceBuf> {
-    let expect = bf16_bytes(shape)?;
-    let raw = read_tensor_bytes(pack, name, expect)?;
-    upload_bytes(&raw, stream, name)
+    queue_tensor(uploads, name, bf16_bytes(shape)?)
 }
 
 /// Convert one 36-byte NVFP4 `[out_dim, in_dim]` DeviceBuf into the native
@@ -863,35 +874,36 @@ impl GlimmerDflash2Weights {
         let r = geom.selector_rank;
         let proj = 2 * geom.conv_kernel_size * (h / geom.conv_group_size);
 
-        let (fc, fc_scale) = load_nvfp4(pack, &scales, "fc.weight", h, DF2_N_LAYERS * h, stream)?;
+        // The large tensors are checked and allocated here; their bytes arrive in `uploads.run()`.
+        let mut uploads = WeightUploads::new(pack);
+        let (fc, fc_scale) = load_nvfp4(&mut uploads, &scales, "fc.weight", h, DF2_N_LAYERS * h)?;
         let hidden_norm = load_bf16_to_f32(pack, "hidden_norm.weight", &[h], stream)?;
         let norm = load_bf16_to_f32(pack, "norm.weight", &[h], stream)?;
         let selector = load_bf16_raw(
-            pack,
+            &mut uploads,
             "candidate_selector.hidden_projection.weight",
             &[r, h],
-            stream,
         )?;
-        let pred = load_bf16_raw(pack, "candidate_selector.predecessor_codebook", &[v, r], stream)?;
-        let succ = load_bf16_raw(pack, "candidate_selector.successor_codebook", &[v, r], stream)?;
+        let pred = load_bf16_raw(&mut uploads, "candidate_selector.predecessor_codebook", &[v, r])?;
+        let succ = load_bf16_raw(&mut uploads, "candidate_selector.successor_codebook", &[v, r])?;
 
         let mut layers = Vec::with_capacity(geom.n_layers);
         for l in 0..geom.n_layers {
             let p = format!("layers.{l}.");
             let (wq, q_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}self_attn.q_proj.weight"), q, h, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}self_attn.q_proj.weight"), q, h)?;
             let (wk, k_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}self_attn.k_proj.weight"), d, h, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}self_attn.k_proj.weight"), d, h)?;
             let (wv, v_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}self_attn.v_proj.weight"), d, h, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}self_attn.v_proj.weight"), d, h)?;
             let (wo, o_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}self_attn.o_proj.weight"), h, q, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}self_attn.o_proj.weight"), h, q)?;
             let (gate, gate_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}mlp.gate_proj.weight"), i, h, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}mlp.gate_proj.weight"), i, h)?;
             let (up, up_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}mlp.up_proj.weight"), i, h, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}mlp.up_proj.weight"), i, h)?;
             let (down, down_scale) =
-                load_nvfp4(pack, &scales, &format!("{p}mlp.down_proj.weight"), h, i, stream)?;
+                load_nvfp4(&mut uploads, &scales, &format!("{p}mlp.down_proj.weight"), h, i)?;
             let input_norm =
                 load_bf16_to_f32(pack, &format!("{p}input_layernorm.weight"), &[h], stream)?;
             let post_norm = load_bf16_to_f32(
@@ -925,16 +937,14 @@ impl GlimmerDflash2Weights {
                 stream,
             )?;
             let attn_proj = load_bf16_raw(
-                pack,
+                &mut uploads,
                 &format!("{p}attention_conv.kernel_projection.weight"),
                 &[proj, h],
-                stream,
             )?;
             let mlp_proj = load_bf16_raw(
-                pack,
+                &mut uploads,
                 &format!("{p}mlp_conv.kernel_projection.weight"),
                 &[proj, h],
-                stream,
             )?;
             layers.push(GlimmerDflash2LayerWeights {
                 layer: l,
@@ -969,6 +979,8 @@ impl GlimmerDflash2Weights {
                 mlp_proj,
             });
         }
+
+        uploads.run()?;
 
         let mut bytes_total = 0usize;
         let mut add = |b: &DeviceBuf| bytes_total += b.bytes();

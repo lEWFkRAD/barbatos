@@ -67,6 +67,7 @@ pub mod forward;
 pub mod graphs;
 pub mod kv_pool;
 pub mod scratch;
+mod upload;
 pub mod weights;
 
 #[allow(unused_imports)]

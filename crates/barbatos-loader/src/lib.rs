@@ -2,6 +2,7 @@
 
 pub mod basalt_mf;
 mod bpe_common;
+pub mod bulk_read;
 pub mod chat_types {
     pub use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 }
