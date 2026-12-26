@@ -7,7 +7,8 @@
 //! * Before each step, every running chat gets pages for the most tokens one step can write.
 //! * Each step checks its rows against the mapped pages before anything is launched.
 //!
-//! Finished chats stay cached until memory runs short. Then the one used longest ago goes first.
+//! Finished chats stay cached until memory runs short. Then all but one checkpoint of each slot
+//! go first, and after that the chat used longest ago.
 
 use super::*;
 use barbatos_cuda_sys::CudaError;
@@ -96,9 +97,15 @@ impl GlimmerExecutor {
             return true;
         };
         let idle = self.pool.slots.iter().filter(|s| !s.is_active());
-        let idle = idle.map(|s| pages.slot_bytes(s.slot_id)).sum();
+        let idle: u64 = idle.map(|s| pages.slot_bytes(s.slot_id)).sum();
+        let idle = idle + self.checkpoints.spare_bytes(&self.pool.slots);
         let need = pages.bytes_for(prompt_tokens);
         fits(free_vram(), idle, need, self.kv_min_free)
+    }
+
+    /// Whether `bytes` more fit without touching the reserve or any idle chat.
+    pub(super) fn has_spare(&self, bytes: u64) -> bool {
+        fits(free_vram(), 0, bytes, floor_for(true, self.kv_min_free))
     }
 
     /// Mapped global KV bytes, and how many cached chats were given up. `None` when not paged.
@@ -132,8 +139,12 @@ impl GlimmerExecutor {
             reclaim_order(&self.pool.slots, |s| pages.slot_bytes(s), &[slot, keep]).into_iter();
         loop {
             let free = free_vram();
-            // Idle chats go before anything is taken from the reserve.
+            // Extra checkpoints go first, then idle chats, before anything is taken from the
+            // reserve.
             if !fits(free, 0, need, floor_for(true, self.kv_min_free)) {
+                if self.shed_checkpoints()? {
+                    continue;
+                }
                 if let Some(victim) = idle.next() {
                     self.drop_idle_chat(victim)?;
                     continue;
@@ -144,10 +155,15 @@ impl GlimmerExecutor {
             }
             match self.kv_pool.map_slot(slot, end, &self.stream) {
                 Ok(()) => return Ok(true),
-                Err(e) if is_out_of_memory(&e) => match idle.next() {
-                    Some(victim) => self.drop_idle_chat(victim)?,
-                    None => return Ok(false),
-                },
+                Err(e) if is_out_of_memory(&e) => {
+                    if self.shed_checkpoints()? {
+                        continue;
+                    }
+                    match idle.next() {
+                        Some(victim) => self.drop_idle_chat(victim)?,
+                        None => return Ok(false),
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
