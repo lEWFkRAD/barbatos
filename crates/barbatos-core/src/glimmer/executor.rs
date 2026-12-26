@@ -799,8 +799,17 @@ impl GlimmerStepBatch {
     }
 }
 
-/// Plan one step: decode rows first (1 token each), then prefill chunks in
-/// slot order, all within `max_rows` and `max_ctx`.
+/// The prompt that has waited longest gets at least one in this many of a step's prefill rows,
+/// if it needs them.
+const OLDEST_PROMPT_SHARE: usize = 4;
+
+/// Plan one step: decode rows first (1 token each), then prefill chunks, all within
+/// `max_rows` and `max_ctx`.
+///
+/// The prompt with the least left to read goes first, so a short new chat does not wait for a
+/// long prompt that is being read. Of the prompts in the step, the one admitted first keeps a
+/// fixed share of the rows ([`OLDEST_PROMPT_SHARE`]). Newer prompts can slow it down but never
+/// stop it, and later arrivals never become older, so every prompt gets its turn at that share.
 ///
 /// Pure: does not mutate any slot. The caller commits with [`commit_step`].
 ///
@@ -886,27 +895,30 @@ pub fn plan_step_batch_with_max_chunk(
 
     // Phase B: chunked prefill for Prefill slots matching `target_overlay_id`.
     let chunk_cap = prefill_chunk.max(1).min(max_chunk_per_slot.max(1));
-    for s in slots {
-        if s.state != GlimmerSlotState::Prefill || s.overlay_id != target_overlay_id {
-            continue;
-        }
-        if rows.len() >= max_rows {
-            break;
-        }
-        let remaining_prompt = s.prompt.len().saturating_sub(s.prompt_cursor);
-        if remaining_prompt == 0 {
-            continue;
+    let unread = |s: &GlimmerSlotRuntime| s.prompt.len().saturating_sub(s.prompt_cursor);
+    let mut reading: Vec<&GlimmerSlotRuntime> = slots
+        .iter()
+        .filter(|s| {
+            s.state == GlimmerSlotState::Prefill
+                && s.overlay_id == target_overlay_id
+                && unread(s) > 0
+                && s.pos >= 0
+                && (s.pos as usize) < max_ctx
+        })
+        .collect();
+    reading.sort_by_key(|s| (unread(s), s.last_used_seq));
+    // An active slot keeps the sequence number of its admission, so the lowest is the oldest.
+    let oldest = reading.iter().copied().min_by_key(|s| s.last_used_seq);
+    let share = (max_rows - rows.len()).div_ceil(OLDEST_PROMPT_SHARE);
+    let mut reserved = oldest.map_or(0, |s| unread(s).min(chunk_cap).min(share));
+    for s in reading {
+        if oldest.is_some_and(|o| o.slot_id == s.slot_id) {
+            reserved = 0;
         }
         let pos = s.pos;
-        if pos < 0 {
-            continue;
-        }
-        let ctx_left = (max_ctx as i64 - pos as i64).max(0) as usize;
-        if ctx_left == 0 {
-            continue;
-        }
-        let budget = max_rows - rows.len();
-        let chunk = remaining_prompt.min(chunk_cap).min(ctx_left).min(budget);
+        let ctx_left = max_ctx - pos as usize;
+        let budget = max_rows.saturating_sub(rows.len() + reserved);
+        let chunk = unread(s).min(chunk_cap).min(ctx_left).min(budget);
         if chunk == 0 {
             continue;
         }
@@ -4191,6 +4203,92 @@ mod tests {
         assert_eq!(b.rows[59].pos, 19);
         assert!(!b.rows[59].sample);
         assert_eq!(b.n_sample(), 1);
+    }
+
+    /// Prompts in admission order. The first one was admitted first.
+    fn reading(prompts: &[usize], max_new: usize) -> Vec<GlimmerSlotRuntime> {
+        let slot = |(i, &len): (usize, &usize)| {
+            let mut s = admitted(i, &vec![7; len], max_new);
+            s.last_used_seq = i as u64 + 1;
+            s
+        };
+        prompts.iter().enumerate().map(slot).collect()
+    }
+
+    /// Plan and commit one step. Returns the planned rows of every slot.
+    fn read_step(slots: &mut [GlimmerSlotRuntime], max_rows: usize) -> Vec<usize> {
+        let b = plan_step_batch_with_max_chunk(slots, max_rows, 1024, 262_144, 4096);
+        b.validate(max_rows, 262_144).unwrap();
+        commit_step(slots, &b, &vec![5; b.n_sample()], &stop_cfg(), 262_144).unwrap();
+        (0..slots.len())
+            .map(|i| b.rows.iter().filter(|r| r.slot == i).count())
+            .collect()
+    }
+
+    #[test]
+    fn a_short_prompt_is_read_in_the_next_step_beside_long_ones() {
+        for long in [8_192, 50_000] {
+            for n_long in [1, 3, 31] {
+                let mut slots = reading(&vec![long; n_long], 4);
+                read_step(&mut slots, 1024);
+                let mut short = admitted(n_long, &[9; 30], 4);
+                short.last_used_seq = 99;
+                slots.push(short);
+                let rows = read_step(&mut slots, 1024);
+                assert_eq!(slots[n_long].generated.len(), 1, "{n_long} x {long}");
+                assert_eq!(rows.iter().sum::<usize>(), 1024, "no row stays unused");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_of_short_prompts_cannot_starve_a_long_one() {
+        const LEN: usize = 10_000;
+        // Slot 0 is oldest. Slot 1 waits behind it, and must get the share once slot 0 is done.
+        // Two more slots get a new prompt that could fill the step alone, every time one is read.
+        for rows in [1024usize, 32, 1] {
+            let (len, share) = (LEN * rows / 1024 + 1, rows.div_ceil(OLDEST_PROMPT_SHARE));
+            let mut slots = reading(&[len, len, 0, 0], 1);
+            let mut seq = 10;
+            let mut done = [0usize; 2];
+            for step in 1..=3 * len.div_ceil(share) {
+                for i in 2..4 {
+                    if slots[i].state != GlimmerSlotState::Prefill || slots[i].prompt.is_empty() {
+                        seq += 1;
+                        slots[i] = admitted(i, &vec![9; rows], 1);
+                        slots[i].last_used_seq = seq;
+                    }
+                }
+                read_step(&mut slots, rows);
+                for i in 0..2 {
+                    if done[i] == 0 && slots[i].state == GlimmerSlotState::Finished {
+                        done[i] = step;
+                    }
+                }
+            }
+            let turn = len.div_ceil(share);
+            assert!((1..=turn).contains(&done[0]), "{rows}: {done:?}");
+            assert!((1..=2 * turn).contains(&done[1]), "{rows}: {done:?}");
+        }
+    }
+
+    #[test]
+    fn the_oldest_share_moves_on_when_its_turn_is_cancelled() {
+        let mut slots = reading(&[9_000, 8_000, 900, 900], 4);
+        assert_eq!(read_step(&mut slots, 1024), [256, 0, 768, 0]);
+        slots[0].state = GlimmerSlotState::Finished;
+        assert_eq!(read_step(&mut slots, 1024), [0, 256, 132, 636]);
+    }
+
+    #[test]
+    fn prompts_of_one_length_are_read_one_after_the_other() {
+        let mut slots = reading(&[2_048, 2_048], 4);
+        // The slot number does not decide, the time of admission does.
+        slots[0].last_used_seq = 9;
+        assert_eq!(read_step(&mut slots, 1024), [0, 1024]);
+        assert_eq!(read_step(&mut slots, 1024), [0, 1024]);
+        // One prompt alone keeps the whole step.
+        assert_eq!(read_step(&mut slots[..1], 1024), [1024]);
     }
 
     #[test]
