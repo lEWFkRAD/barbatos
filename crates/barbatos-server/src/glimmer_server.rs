@@ -39,6 +39,8 @@ use barbatos_loader::glimmer_tokenizer::{
     GlimmerTokenizer, GLIMMER_IMAGE_SENTINEL,
 };
 use barbatos_loader::{BasaltContainer, ModelArch, ModelPack};
+#[cfg(test)]
+use barbatos_rsi::DenseLoraBundle;
 use barbatos_rsi::{DenseOverlayInfo, DenseOverlayRegistry};
 use barbatos_tir::glimmer_tir::GlimmerTirDetector;
 use barbatos_tir::{
