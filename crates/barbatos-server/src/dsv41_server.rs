@@ -36,8 +36,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::server::{
-    configured_cors_layer, health_ok_json, openai_error, require_control_auth, shutdown_signal,
-    sse_chunk_json, sse_stream_response, sse_usage_chunk_json, unix_now, MAX_CHAT_BODY_BYTES,
+    configured_cors_layer, health_ok_json, openai_error, require_control_auth, serve_app,
+    shutdown_signal, sse_chunk_json, sse_stream_response, sse_usage_chunk_json, unix_now,
+    MAX_CHAT_BODY_BYTES,
 };
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -1680,12 +1681,7 @@ pub async fn serve_dsv41_standalone(
         .await
         .with_context(|| format!("binding DeepSeek-V4.1 server on {bind}"))?;
     println!("Listening on http://{bind}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    serve_app(listener, app, shutdown_signal()).await?;
     Ok(())
 }
 

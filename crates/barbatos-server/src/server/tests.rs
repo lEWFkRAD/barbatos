@@ -2,10 +2,13 @@ use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::Sse;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::routing::get;
+use axum::{Json, Router};
 use barbatos_core::{EngineEvent, TurnPriority};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::multimodal::{downgrade_vision_messages, normalize_messages};
@@ -19,7 +22,7 @@ use super::chat::{
 use super::gpu_temp::parse_nvidia_smi_temp;
 use super::probe::{score_probe, ProbeWeights};
 use super::sse::build_sse_stream;
-use super::{attach_basalt_session_header, extract_basalt_session};
+use super::{attach_basalt_session_header, extract_basalt_session, serve_app};
 
 async fn collect_sse_data_frames_opts(
     rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -698,4 +701,92 @@ fn decision_probe_rejects_zero_or_nonfinite_sd() {
         sd: vec![f32::NAN, 1.0],
     };
     assert!(score_probe(&nan_sd, &[1.0, 0.0]).is_none());
+}
+
+/// TCP_NODELAY as set on this process's own end of the connection from `client`.
+#[cfg(unix)]
+fn accepted_socket_nodelay(client: std::net::SocketAddr) -> Option<bool> {
+    use std::os::fd::FromRawFd;
+    let fds: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    fds.into_iter().find_map(|fd| {
+        // SAFETY: only getpeername and getsockopt are called, which fail cleanly on anything that
+        // is not a connected TCP socket. ManuallyDrop leaves the descriptor to its owner.
+        let sock = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
+        (sock.peer_addr().ok()? == client).then(|| sock.nodelay().unwrap())
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_accepted_connection_sends_small_writes_at_once() {
+    let app = Router::new().route("/", get(|| async { "ok" }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_app(listener, app, std::future::pending()));
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        // The first answer byte proves that the server has set this connection up.
+        client.read_u8().await.unwrap();
+        assert_eq!(
+            accepted_socket_nodelay(client.local_addr().unwrap()),
+            Some(true)
+        );
+        open.push(client);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn shutdown_lets_an_open_stream_finish_and_closes_idle_connections() {
+    let (tx, rx) = mpsc::unbounded_channel::<&'static str>();
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
+    let app = Router::new().route("/idle", get(|| async { "ok" })).route(
+        "/stream",
+        get(move || async move {
+            let rx = rx.lock().unwrap().take().unwrap();
+            axum::body::Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+                let piece = rx.recv().await?;
+                Some((Ok::<_, std::io::Error>(piece), rx))
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_app(listener, app, async {
+        let _ = stopped.await;
+    }));
+
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    idle.write_all(b"GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    idle.read_u8().await.unwrap();
+    let mut busy = TcpStream::connect(addr).await.unwrap();
+    busy.write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    tx.send("first piece").unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"first piece\r\n") {
+        answer.push(busy.read_u8().await.unwrap());
+    }
+
+    stop.send(()).unwrap();
+    // The idle connection ends at once, which also proves that the shutdown has begun.
+    idle.read_to_end(&mut Vec::new()).await.unwrap();
+    assert!(!server.is_finished());
+    tx.send("last piece").unwrap();
+    drop(tx);
+    busy.read_to_end(&mut answer).await.unwrap();
+    assert!(answer.ends_with(b"last piece\r\n0\r\n\r\n"));
+    server.await.unwrap().unwrap();
 }
