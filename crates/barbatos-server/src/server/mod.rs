@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::embeddings::{build_response, EmbeddingsLane, EmbeddingsRequest};
+use crate::embeddings::{EmbeddingsLane, EmbeddingsRequest};
 use anyhow::Result;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};

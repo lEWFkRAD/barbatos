@@ -146,7 +146,7 @@ impl HashingEmbedder {
             .windows(3)
             .map(|w| w.iter().collect())
             .collect();
-        std::iter::once(word.to_string()).chain(grams.into_iter())
+        std::iter::once(word.to_string()).chain(grams)
     }
 }
 

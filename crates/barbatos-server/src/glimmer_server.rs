@@ -1475,7 +1475,7 @@ fn parse_inline_image_b64(url: &str) -> std::result::Result<String, &'static str
         u
     };
     let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return Err("unparseable image");
     }
     let pad = if clean.ends_with("==") {
@@ -1831,7 +1831,7 @@ fn vision_encode_sidecar(
         );
     }
     let floats: Vec<f32> = resp_body
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     Ok((counts, floats))
