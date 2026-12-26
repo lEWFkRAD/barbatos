@@ -18,6 +18,7 @@ use crate::bpe_common::{
     bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, pretokenizer_regex,
     MAX_VOCAB_ID,
 };
+use crate::bpe_ids::{FoldMap, IdPairBpe};
 use crate::tokenizer::{ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
 
@@ -346,14 +347,11 @@ fn python_scalar_str(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct GlimmerTokenizer {
-    /// gpt2-encoded piece string -> token id (base 200,000 vocab)
-    vocab: HashMap<String, u32>,
+    /// Base 200,000 vocab and its merge rules.
+    bpe: IdPairBpe,
     /// token id -> raw bytes (for decoding)
     id_to_bytes: Vec<Vec<u8>>,
     is_special: Vec<bool>,
-    /// `"{left}\0{right}"` -> merge rank
-    merges: HashMap<String, usize>,
-    byte_encoder: [char; 256],
     /// Special tokens sorted longest-first for greedy matching.
     special_tokens: Vec<(String, u32)>,
     special_by_name: HashMap<String, u32>,
@@ -399,11 +397,10 @@ impl GlimmerTokenizer {
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow!("tokenizer.json model.vocab is missing"))?;
 
-        let (byte_encoder, byte_decoder) = gpt2_bytes_to_unicode();
+        let (_, byte_decoder) = gpt2_bytes_to_unicode();
 
-        let mut vocab: HashMap<String, u32> = HashMap::with_capacity(vocab_obj.len() + 2048);
         let mut max_id = 0usize;
-        let mut base_entries: Vec<(String, u32)> = Vec::with_capacity(vocab_obj.len());
+        let mut base_entries: Vec<(&str, u32)> = Vec::with_capacity(vocab_obj.len());
         for (piece, val) in vocab_obj {
             let id = val
                 .as_u64()
@@ -413,8 +410,7 @@ impl GlimmerTokenizer {
                 bail!("tokenizer vocab token ID {id} exceeds max allowed {MAX_VOCAB_ID}");
             }
             max_id = max_id.max(id as usize);
-            base_entries.push((piece.clone(), id));
-            vocab.insert(piece.clone(), id);
+            base_entries.push((piece, id));
         }
 
         // Added tokens (2048 reserved/special slots 200000..202047).
@@ -444,22 +440,34 @@ impl GlimmerTokenizer {
         let mut id_to_bytes: Vec<Vec<u8>> = vec![Vec::new(); n];
         let mut is_special = vec![false; n];
 
+        // A piece with a character outside the byte alphabet decodes as its own text and can never
+        // be produced by encoding.
+        let mut byte_of = [None; 512];
+        for (c, b) in byte_decoder {
+            byte_of[c as usize] = Some(b);
+        }
+        let push_raw = |raw: &mut Vec<u8>, piece: &str| {
+            piece.chars().all(|c| {
+                let byte = byte_of.get(c as usize).copied().flatten();
+                raw.extend(byte);
+                byte.is_some()
+            })
+        };
+        let mut pieces: FoldMap<Box<[u8]>, u32> =
+            FoldMap::with_capacity_and_hasher(base_entries.len(), Default::default());
+        let mut id_taken = vec![false; n];
         for (piece, id) in base_entries {
-            let mut raw = Vec::with_capacity(piece.len());
-            let mut ok = true;
-            for ch in piece.chars() {
-                if let Some(&b) = byte_decoder.get(&ch) {
-                    raw.push(b);
-                } else {
-                    ok = false;
-                    break;
-                }
+            // Merge rules are stored by id, so an id must name one piece.
+            if std::mem::replace(&mut id_taken[id as usize], true) {
+                bail!("tokenizer.json model.vocab gives id {id} to more than one piece");
             }
-            id_to_bytes[id as usize] = if ok {
-                raw
+            let mut raw = Vec::with_capacity(piece.len());
+            if push_raw(&mut raw, piece) {
+                pieces.insert(raw.as_slice().into(), id);
             } else {
-                piece.as_bytes().to_vec()
-            };
+                raw = piece.as_bytes().to_vec();
+            }
+            id_to_bytes[id as usize] = raw;
         }
 
         let mut special_tokens: Vec<(String, u32)> = Vec::with_capacity(added.len());
@@ -475,33 +483,36 @@ impl GlimmerTokenizer {
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         // BPE merges: array of [left, right] pairs or "left right" strings.
-        let mut merges: HashMap<String, usize> = HashMap::new();
         let merges_val = model
             .get("merges")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("tokenizer.json model.merges is missing"))?;
+        let mut bpe = IdPairBpe::new(pieces, merges_val.len());
+        let mut joined = Vec::new();
         for (rank, m) in merges_val.iter().enumerate() {
             let (a, b) = if let Some(pair) = m.as_array() {
                 if pair.len() != 2 {
                     bail!("tokenizer.json merge {rank} is not a pair");
                 }
                 (
-                    pair[0].as_str().unwrap_or("").to_string(),
-                    pair[1].as_str().unwrap_or("").to_string(),
+                    pair[0].as_str().unwrap_or(""),
+                    pair[1].as_str().unwrap_or(""),
                 )
             } else if let Some(s) = m.as_str() {
                 match s.split_once(' ') {
-                    Some((a, b)) => (a.to_string(), b.to_string()),
+                    Some((a, b)) => (a, b),
                     None => bail!("malformed tokenizer.json merge string: {s}"),
                 }
             } else {
                 bail!("malformed tokenizer.json merge at rank {rank}");
             };
-            let mut key = String::with_capacity(a.len() + b.len() + 1);
-            key.push_str(&a);
-            key.push('\0');
-            key.push_str(&b);
-            merges.insert(key, rank);
+            joined.clear();
+            if push_raw(&mut joined, a) {
+                let split = joined.len();
+                if push_raw(&mut joined, b) {
+                    bpe.add_merge(rank as u32, &joined, split);
+                }
+            }
         }
 
         // Pre-tokenizer regex from tokenizer.json (Rust `regex` has no lookahead;
@@ -522,11 +533,9 @@ impl GlimmerTokenizer {
         let message_token_id = resolve(GLIMMER_MESSAGE_NAME, GLIMMER_MESSAGE_TOKEN_ID);
 
         Ok(Self {
-            vocab,
+            bpe,
             id_to_bytes,
             is_special,
-            merges,
-            byte_encoder,
             special_tokens,
             special_by_name,
             pre_regex,
@@ -556,72 +565,9 @@ impl GlimmerTokenizer {
             .unwrap_or(&[])
     }
 
-    fn encode_bpe_chunk(&self, piece: &str, out: &mut Vec<u32>) {
-        if piece.is_empty() {
-            return;
-        }
-        // Map raw UTF-8 bytes to GPT-2 printable Unicode chars.
-        let mut mapped = String::with_capacity(piece.len());
-        for &b in piece.as_bytes() {
-            mapped.push(self.byte_encoder[b as usize]);
-        }
-        let n_chars = mapped.chars().count();
-        if n_chars == 0 {
-            return;
-        }
-        if let Some(&id) = self.vocab.get(&mapped) {
-            out.push(id);
-            return;
-        }
-        let mut starts: Vec<usize> = Vec::with_capacity(n_chars);
-        let mut ends: Vec<usize> = Vec::with_capacity(n_chars);
-        for (idx, ch) in mapped.char_indices() {
-            starts.push(idx);
-            ends.push(idx + ch.len_utf8());
-        }
-        bpe_merge_spans(
-            &starts,
-            &mut ends,
-            |(ls, le), (rs, re)| {
-                let mut key = String::with_capacity((le - ls) + (re - rs) + 1);
-                key.push_str(&mapped[ls..le]);
-                key.push('\0');
-                key.push_str(&mapped[rs..re]);
-                match self.merges.get(&key) {
-                    Some(&rank) => {
-                        let mut merged = String::with_capacity(re - ls);
-                        merged.push_str(&mapped[ls..le]);
-                        merged.push_str(&mapped[rs..re]);
-                        if self.vocab.contains_key(&merged) {
-                            rank
-                        } else {
-                            usize::MAX
-                        }
-                    }
-                    None => usize::MAX,
-                }
-            },
-            |s, e| {
-                let sub = &mapped[s..e];
-                if let Some(&id) = self.vocab.get(sub) {
-                    out.push(id);
-                } else {
-                    // Fallback: emit single mapped chars (all single bytes exist).
-                    for ch in sub.chars() {
-                        let mut one = String::new();
-                        one.push(ch);
-                        if let Some(&id) = self.vocab.get(&one) {
-                            out.push(id);
-                        }
-                    }
-                }
-            },
-        );
-    }
-
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
         for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
-            self.encode_bpe_chunk(piece, out);
+            self.bpe.encode_piece(piece.as_bytes(), out);
         });
     }
 
@@ -1859,6 +1805,8 @@ pub fn format_tool_response(tool_name: &str, output: &str) -> String {
 mod stream_reference;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod encode_tests;
 
 #[cfg(test)]
 mod tests {
