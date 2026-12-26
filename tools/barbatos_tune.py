@@ -22,10 +22,13 @@ import json
 import os
 import pathlib
 import platform
+import math
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -305,6 +308,129 @@ def read_gpu_telemetry() -> Tuple[float, float]:
         return (0.0, 0.0)
 
 
+def read_gpu_load_sample() -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return one (free_vram_gib, max_temp_c, max_power_draw_w) sample.
+
+    Free VRAM is summed across GPUs; temperature and power are the hottest /
+    hungriest single GPU, since the thermal and wattage caps are per-device.
+    Any value that cannot be read is None (never a fake zero).
+    """
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.free,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+    except Exception:
+        if platform.system().lower() == "darwin" and platform.machine().lower() == "arm64":
+            free = _probe_macos_free_ram_gib()
+            return (free if free > 0.0 else None, None, None)
+        return (None, None, None)
+
+    frees: List[float] = []
+    temps: List[float] = []
+    powers: List[float] = []
+    for ln in out.splitlines():
+        parts = [x.strip() for x in ln.split(",")]
+        for idx, bucket, scale in ((0, frees, 1.0 / 1024.0), (1, temps, 1.0), (2, powers, 1.0)):
+            if idx < len(parts):
+                try:
+                    bucket.append(float(parts[idx]) * scale)
+                except ValueError:
+                    pass  # "[N/A]" / "[Not Supported]"
+    return (
+        sum(frees) if frees else None,
+        max(temps) if temps else None,
+        max(powers) if powers else None,
+    )
+
+
+class GpuLoadSampler:
+    """Background sampler that records worst-case GPU telemetry while a workload runs.
+
+    The safety gates must judge a candidate by what the GPU did *under load*:
+    peak temperature, peak power draw, and minimum free VRAM. A single reading
+    taken before the workload starts (or after the server has exited) only ever
+    sees an idle card.
+    """
+
+    def __init__(
+        self,
+        interval_sec: float = 1.0,
+        sample_fn: Callable[[], Tuple[Optional[float], Optional[float], Optional[float]]] = read_gpu_load_sample,
+    ) -> None:
+        self.interval_sec = max(0.05, float(interval_sec))
+        self._sample_fn = sample_fn
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self.min_free_vram_gib: Optional[float] = None
+        self.peak_temp_c: Optional[float] = None
+        self.peak_power_w: Optional[float] = None
+        self.samples = 0
+
+    def sample_once(self) -> None:
+        try:
+            free, temp, power = self._sample_fn()
+        except Exception:
+            return
+        with self._lock:
+            self.samples += 1
+            if free is not None:
+                self.min_free_vram_gib = free if self.min_free_vram_gib is None else min(self.min_free_vram_gib, free)
+            if temp is not None:
+                self.peak_temp_c = temp if self.peak_temp_c is None else max(self.peak_temp_c, temp)
+            if power is not None:
+                self.peak_power_w = power if self.peak_power_w is None else max(self.peak_power_w, power)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.sample_once()
+            self._stop.wait(self.interval_sec)
+
+    def start(self) -> "GpuLoadSampler":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="barbatos-gpu-load-sampler", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> Dict[str, Any]:
+        """Stop sampling (taking one final reading) and return the worst-case summary."""
+        self._stop.set()
+        worker_stuck = False
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+            worker_stuck = self._thread.is_alive()
+            self._thread = None
+        if not worker_stuck:
+            # Never sample on the caller's thread while the worker is wedged inside the
+            # sensor call: the caller still has a staging server to tear down.
+            self.sample_once()
+        return self.summary()
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "min_free_vram_gib": self.min_free_vram_gib,
+                "peak_temp_c": self.peak_temp_c,
+                "peak_power_w": self.peak_power_w,
+                "samples": self.samples,
+            }
+
+    def __enter__(self) -> "GpuLoadSampler":
+        return self.start()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
+
+
 # ---------------------------------------------------------------------------
 # 2. Layer 1 Prior Lookup (Exact, Explicit Override, or Nearest Neighbor)
 # ---------------------------------------------------------------------------
@@ -414,6 +540,17 @@ WORKLOAD_WEIGHTS = {
 }
 
 
+DEFAULT_SCORECARD_REPEATS = 3
+
+# weight key -> (scorecard metric, higher_is_better)
+SCORE_METRICS: Dict[str, Tuple[str, bool]] = {
+    "decode": ("c1_decode_tok_s", True),
+    "prefill": ("cold_6k_prefill_tok_s", True),
+    "ttft": ("short_ttft_ms", False),
+    "c4": ("warm_prefix_reuse_tok_s", True),
+}
+
+
 @dataclass
 class CompletionResult:
     content: str
@@ -516,81 +653,236 @@ def run_parity_canary(base_url: str, model: str, max_tokens: int = 256) -> Tuple
     return (len(errors) == 0, errors)
 
 
-def run_micro_scorecard(base_url: str, model: str, preset: str) -> Dict[str, Any]:
-    """Fast ~20-45s deterministic scorecard against a live Barbatos endpoint."""
-    # 1. Short TTFT
-    res_short = _chat_completion(
-        base_url,
-        model,
-        "Say OK.",
-        max_tokens=16,
-        timeout=45,
-        disable_thinking=True,
-    )
-    short_ttft_ms = round(res_short.elapsed_sec * 1000.0, 1)
+def _measure_ttft_ms(base_url: str, model: str, prompt: str, timeout: int = 45) -> Tuple[float, str]:
+    """Measure real time-to-first-token with a streaming request.
 
-    # 2. C1 Decode (capture both wall-clock tok/s and server-reported barbatos_decode_tps)
-    res_dec = _chat_completion(
-        base_url,
-        model,
-        "Write a concise 120-word technical explanation of paged KV caching in GPU inference.",
-        max_tokens=160,
-        timeout=180,
-        disable_thinking=True,
+    Returns (milliseconds, method). `method` is "stream_first_token" when the
+    first content/reasoning delta was observed on the SSE stream, or
+    "non_streaming_total" when the server did not stream and the whole round
+    trip had to be used instead.
+    """
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "stream": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+    }
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
     )
-    c1_decode_wall_tok_s = round(res_dec.completion_tokens / res_dec.elapsed_sec, 1)
-    c1_decode_server_tok_s = (
-        round(res_dec.barbatos_decode_tps, 1) if res_dec.barbatos_decode_tps is not None else None
-    )
-    # Prefer server-reported barbatos_decode_tps when present; always report both
-    c1_decode_tok_s = c1_decode_server_tok_s if c1_decode_server_tok_s is not None else c1_decode_wall_tok_s
+    first_token_sec: Optional[float] = None
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # Drain the whole (16-token) stream so the server slot is free for the next request.
+        for raw in resp:
+            if first_token_sec is not None:
+                continue
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if not body or body == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(body)
+                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            except (ValueError, AttributeError, IndexError):
+                continue
+            if delta.get("content") or delta.get("reasoning_content"):
+                first_token_sec = time.perf_counter() - t0
+    total_sec = max(time.perf_counter() - t0, 1e-6)
+    if first_token_sec is not None:
+        return round(max(first_token_sec, 1e-6) * 1000.0, 1), "stream_first_token"
+    return round(total_sec * 1000.0, 1), "non_streaming_total"
 
-    # 3. Cold ~3K-token prefill
-    filler = " ".join(f"shard_{i:04d}: checksum=0x{i*2654435761 & 0xffffffff:08x} ok." for i in range(420))
-    prefill_prompt = filler + "\nReply with ONLY the word DONE."
-    res_pf = _chat_completion(
-        base_url,
-        model,
-        prefill_prompt,
-        max_tokens=16,
-        timeout=420,
-        disable_thinking=True,
-    )
-    prompt_toks = float(res_pf.prompt_tokens) if res_pf.prompt_tokens > 0 else 3000.0
-    cold_prefill_tok_s = round(prompt_toks / max(res_pf.elapsed_sec, 1e-4), 1)
 
-    # 4. Warm prefix reuse (repeat identical prompt)
-    res_warm = _chat_completion(
-        base_url,
-        model,
-        prefill_prompt,
-        max_tokens=16,
-        timeout=120,
-        disable_thinking=True,
-    )
-    warm_prompt_toks = float(res_warm.prompt_tokens) if res_warm.prompt_tokens > 0 else prompt_toks
-    warm_reuse_tok_s = round(warm_prompt_toks / max(res_warm.elapsed_sec, 1e-4), 1)
+def _median_and_spread_pct(values: List[float]) -> Tuple[float, Optional[float]]:
+    """Return (median, half-range as % of median). Spread is None for a single sample."""
+    med = statistics.median(values)
+    if len(values) < 2 or med <= 0:
+        return med, None
+    return med, (max(values) - min(values)) / 2.0 / med * 100.0
 
-    # Scalar objective (higher is better)
+
+def run_micro_scorecard(
+    base_url: str,
+    model: str,
+    preset: str,
+    repeats: int = DEFAULT_SCORECARD_REPEATS,
+) -> Dict[str, Any]:
+    """Deterministic scorecard against a live Barbatos endpoint.
+
+    Every metric is measured `repeats` times and reported as the median, with the
+    run-to-run spread recorded so callers can refuse to act on a "gain" that is
+    smaller than the measurement noise. One discarded warm-up request is sent
+    first so cold-start effects (graph capture, allocator warm-up) of a freshly
+    launched server do not land in the first sample.
+    """
+    repeats = max(1, int(repeats))
+    nonce = f"{time.time_ns():x}"
+
+    # 0. Discarded warm-up
+    try:
+        _chat_completion(base_url, model, "Say OK.", max_tokens=8, timeout=120, disable_thinking=True)
+    except Exception:
+        pass  # a genuinely broken endpoint fails loudly on the measured requests below
+
+    ttft_ms: List[float] = []
+    request_ms: List[float] = []
+    decode_tok_s: List[float] = []
+    decode_wall_tok_s: List[float] = []
+    decode_server_tok_s: List[float] = []
+    cold_prefill_tok_s: List[float] = []
+    warm_reuse_tok_s: List[float] = []
+    ttft_method = "stream_first_token"
+    prompt_toks = 3000.0
+    warm_cached_tokens = 0
+
+    for rep in range(repeats):
+        # 1. Short request: real streaming TTFT, plus the legacy full round trip
+        try:
+            ms, method = _measure_ttft_ms(base_url, model, "Say OK.")
+        except Exception:
+            ms, method = None, "non_streaming_total"
+        res_short = _chat_completion(base_url, model, "Say OK.", max_tokens=16, timeout=45, disable_thinking=True)
+        round_trip_ms = round(res_short.elapsed_sec * 1000.0, 1)
+        request_ms.append(round_trip_ms)
+        if ms is None or method != "stream_first_token":
+            ttft_method = "non_streaming_total"
+            ms = ms if ms is not None else round_trip_ms
+        ttft_ms.append(ms)
+
+        # 2. C1 decode (wall-clock tok/s and server-reported barbatos_decode_tps)
+        res_dec = _chat_completion(
+            base_url,
+            model,
+            "Write a concise 120-word technical explanation of paged KV caching in GPU inference.",
+            max_tokens=160,
+            timeout=180,
+            disable_thinking=True,
+        )
+        wall = res_dec.completion_tokens / res_dec.elapsed_sec
+        decode_wall_tok_s.append(wall)
+        if res_dec.barbatos_decode_tps is not None:
+            decode_server_tok_s.append(res_dec.barbatos_decode_tps)
+        # Prefer server-reported barbatos_decode_tps when present
+        decode_tok_s.append(res_dec.barbatos_decode_tps if res_dec.barbatos_decode_tps is not None else wall)
+
+        # 3. Cold ~3K-token prefill. The leading run tag makes every repeat (and every
+        #    scorecard run against a long-lived server) miss the prefix cache.
+        filler = " ".join(f"shard_{i:04d}: checksum=0x{i*2654435761 & 0xffffffff:08x} ok." for i in range(420))
+        prefill_prompt = f"run {nonce}-{rep}: " + filler + "\nReply with ONLY the word DONE."
+        res_pf = _chat_completion(base_url, model, prefill_prompt, max_tokens=16, timeout=420, disable_thinking=True)
+        prompt_toks = float(res_pf.prompt_tokens) if res_pf.prompt_tokens > 0 else 3000.0
+        cold_prefill_tok_s.append(prompt_toks / max(res_pf.elapsed_sec, 1e-4))
+
+        # 4. Warm prefix reuse (repeat the identical prompt)
+        res_warm = _chat_completion(base_url, model, prefill_prompt, max_tokens=16, timeout=120, disable_thinking=True)
+        warm_prompt_toks = float(res_warm.prompt_tokens) if res_warm.prompt_tokens > 0 else prompt_toks
+        warm_reuse_tok_s.append(warm_prompt_toks / max(res_warm.elapsed_sec, 1e-4))
+        warm_cached_tokens = res_warm.cached_tokens
+
+    short_ttft_ms, ttft_spread = _median_and_spread_pct(ttft_ms)
+    short_request_ms, _ = _median_and_spread_pct(request_ms)
+    c1_decode_tok_s, decode_spread = _median_and_spread_pct(decode_tok_s)
+    c1_decode_wall, _ = _median_and_spread_pct(decode_wall_tok_s)
+    cold_pf, prefill_spread = _median_and_spread_pct(cold_prefill_tok_s)
+    warm_pf, warm_spread = _median_and_spread_pct(warm_reuse_tok_s)
+
     w = WORKLOAD_WEIGHTS[preset]
+    spreads = {"decode": decode_spread, "prefill": prefill_spread, "ttft": ttft_spread, "c4": warm_spread}
+    noise_pct: Optional[float] = None
+    if all(v is not None for v in spreads.values()):
+        noise_pct = round(sum(w[k] * float(spreads[k]) for k in spreads), 2)
+
+    # Legacy absolute composite, kept byte-for-byte comparable with existing receipts and
+    # registry rows (it uses the full short-request round trip, as it always has). Accept /
+    # reject decisions use relative_gain_pct() instead, which no single term can dominate.
     score = (
         w["decode"] * (c1_decode_tok_s / 250.0)
-        + w["prefill"] * (cold_prefill_tok_s / 5000.0)
-        + w["ttft"] * (100.0 / max(short_ttft_ms, 10.0))
-        + w["c4"] * (warm_reuse_tok_s / 50000.0)
+        + w["prefill"] * (cold_pf / 5000.0)
+        + w["ttft"] * (100.0 / max(short_request_ms, 10.0))
+        + w["c4"] * (warm_pf / 50000.0)
     )
     return {
         "workload_preset": preset,
-        "short_ttft_ms": short_ttft_ms,
-        "cold_6k_prefill_tok_s": cold_prefill_tok_s,
-        "warm_prefix_reuse_tok_s": warm_reuse_tok_s,
-        "c1_decode_tok_s": c1_decode_tok_s,
-        "c1_decode_wall_tok_s": c1_decode_wall_tok_s,
-        "barbatos_decode_tps": c1_decode_server_tok_s,
+        "scorecard_repeats": repeats,
+        "short_ttft_ms": round(short_ttft_ms, 1),
+        "short_ttft_method": ttft_method,
+        "short_request_ms": round(short_request_ms, 1),
+        "cold_6k_prefill_tok_s": round(cold_pf, 1),
+        "warm_prefix_reuse_tok_s": round(warm_pf, 1),
+        "c1_decode_tok_s": round(c1_decode_tok_s, 1),
+        "c1_decode_wall_tok_s": round(c1_decode_wall, 1),
+        "barbatos_decode_tps": round(statistics.median(decode_server_tok_s), 1) if decode_server_tok_s else None,
         "prefill_prompt_tokens": int(prompt_toks),
-        "warm_cached_tokens": res_warm.cached_tokens,
+        "warm_cached_tokens": warm_cached_tokens,
+        "metric_spread_pct": {k: (round(v, 2) if v is not None else None) for k, v in spreads.items()},
+        "noise_pct": noise_pct,
         "composite_score": round(score, 4),
     }
+
+
+def _positive_number(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+def relative_gain_pct(
+    base_metrics: Dict[str, Any],
+    cand_metrics: Dict[str, Any],
+    preset: Optional[str] = None,
+) -> float:
+    """Gain of a candidate over a baseline, as a percentage, measured on the same machine.
+
+    Each metric is turned into a candidate/baseline ratio (inverted for lower-is-better
+    metrics) and the ratios are combined as a weighted geometric mean using the workload
+    preset's weights. A 2% decode gain therefore counts the same on a slow card as on a
+    fast one, and no metric can swamp the others just because of its units.
+
+    Falls back to the ratio of legacy composite scores when the per-metric values are
+    not available on both sides.
+    """
+    preset = preset or cand_metrics.get("workload_preset") or base_metrics.get("workload_preset")
+    weights = WORKLOAD_WEIGHTS.get(str(preset))
+    if weights:
+        log_sum = 0.0
+        weight_sum = 0.0
+        for wkey, (mkey, higher_is_better) in SCORE_METRICS.items():
+            b = _positive_number(base_metrics.get(mkey))
+            c = _positive_number(cand_metrics.get(mkey))
+            if b is None or c is None:
+                continue
+            ratio = (c / b) if higher_is_better else (b / c)
+            log_sum += weights[wkey] * math.log(ratio)
+            weight_sum += weights[wkey]
+        if weight_sum > 0.0:
+            return (math.exp(log_sum / weight_sum) - 1.0) * 100.0
+
+    b = _positive_number(base_metrics.get("composite_score"))
+    c = _positive_number(cand_metrics.get("composite_score"))
+    if b is None or c is None:
+        return 0.0 if c is None else 100.0
+    return (c - b) / b * 100.0
+
+
+def comparison_noise_pct(base_metrics: Dict[str, Any], cand_metrics: Dict[str, Any]) -> float:
+    """Measurement noise (in %) to clear before a gain between two scorecards is believable."""
+    vals = [_positive_number(m.get("noise_pct")) for m in (base_metrics, cand_metrics)]
+    return max([v for v in vals if v is not None], default=0.0)
+
+
+def required_gain_pct(base_metrics: Dict[str, Any], cand_metrics: Dict[str, Any], min_gain_pct: float) -> float:
+    """The gain a candidate must reach: the configured minimum or the noise band, whichever is larger."""
+    return max(float(min_gain_pct), comparison_noise_pct(base_metrics, cand_metrics))
 
 
 # ---------------------------------------------------------------------------
@@ -651,18 +943,40 @@ def hillclimb_coordinate_ascent(
     evaluate_fn: Callable[[Dict[str, Any]], Tuple[bool, str, Dict[str, Any]]],
     max_trials: int = 12,
     min_gain_pct: float = 1.0,
+    max_seconds: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[TrialResult]]:
     """
     Model-free coordinate ascent starting from the Layer 1 prior.
     Stops early if max_trials is reached or candidates fail safety/parity gates.
+
+    With `max_seconds`, no new trial starts unless one as long as the slowest so far would
+    still finish inside the budget, so a caller that kills this process at a wall-clock
+    cap gets the best profile found instead of nothing.
     """
     best = copy.deepcopy(base_profile)
     history: List[TrialResult] = []
+    started = time.monotonic()
+    slowest_trial_sec = 0.0
 
-    ok, reason, base_metrics = evaluate_fn(best)
+    def _timed_eval(profile: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        nonlocal slowest_trial_sec
+        t0 = time.monotonic()
+        try:
+            return evaluate_fn(profile)
+        finally:
+            slowest_trial_sec = max(slowest_trial_sec, time.monotonic() - t0)
+
+    def _out_of_budget() -> bool:
+        if trials_used >= max_trials:
+            return True
+        return max_seconds is not None and (time.monotonic() - started + slowest_trial_sec) >= max_seconds
+
+    trials_used = 0
+    ok, reason, base_metrics = _timed_eval(best)
     if not ok:
         raise RuntimeError(f"Starting prior failed safety/parity gate: {reason}")
     best_score = base_metrics["composite_score"]
+    best_metrics = base_metrics
     best["scorecard"].update(base_metrics)
     best["scorecard"]["parity_canary_passed"] = True
     history.append(TrialResult("baseline", "prior", True, "ok", best_score, base_metrics))
@@ -672,22 +986,23 @@ def hillclimb_coordinate_ascent(
 
     # Phase A: Discrete coordinate ascent
     for knob, candidates in DISCRETE_SEARCH_SPACE.items():
-        if trials_used >= max_trials:
+        if _out_of_budget():
             break
         current_val = rc.get(knob)
         for val in candidates:
-            if val == current_val or trials_used >= max_trials:
+            if val == current_val or _out_of_budget():
                 continue
             cand = copy.deepcopy(best)
             cand["runtime_config"][knob] = val
-            ok, reason, metrics = evaluate_fn(cand)
+            ok, reason, metrics = _timed_eval(cand)
             trials_used += 1
             score = metrics.get("composite_score", 0.0) if ok else 0.0
-            gain_pct = ((score - best_score) / max(best_score, 1e-6)) * 100.0
-            if ok and gain_pct >= min_gain_pct:
+            gain_pct = relative_gain_pct(best_metrics, metrics) if ok else -100.0
+            if ok and gain_pct >= required_gain_pct(best_metrics, metrics, min_gain_pct):
                 best = cand
                 rc = best["runtime_config"]
                 best_score = score
+                best_metrics = metrics
                 best["scorecard"].update(metrics)
                 best["scorecard"]["parity_canary_passed"] = True
                 history.append(TrialResult(knob, val, True, f"+{gain_pct:.2f}%", score, metrics))
@@ -698,23 +1013,24 @@ def hillclimb_coordinate_ascent(
     # Phase B: Local 1D refinement for continuous DFlash2 thresholds (if DFlash2 enabled)
     if rc.get("dflash2_enabled"):
         for knob, (lo, hi, step) in CONTINUOUS_KNOBS.items():
-            if trials_used >= max_trials:
+            if _out_of_budget():
                 break
             cur = float(rc.get(knob) or 0.55)
             for delta in (-step, step):
                 nxt = round(cur + delta, 3)
-                if nxt < lo or nxt > hi or trials_used >= max_trials:
+                if nxt < lo or nxt > hi or _out_of_budget():
                     continue
                 cand = copy.deepcopy(best)
                 cand["runtime_config"][knob] = nxt
-                ok, reason, metrics = evaluate_fn(cand)
+                ok, reason, metrics = _timed_eval(cand)
                 trials_used += 1
                 score = metrics.get("composite_score", 0.0) if ok else 0.0
-                gain_pct = ((score - best_score) / max(best_score, 1e-6)) * 100.0
-                if ok and gain_pct >= min_gain_pct:
+                gain_pct = relative_gain_pct(best_metrics, metrics) if ok else -100.0
+                if ok and gain_pct >= required_gain_pct(best_metrics, metrics, min_gain_pct):
                     best = cand
                     rc = best["runtime_config"]
                     best_score = score
+                    best_metrics = metrics
                     best["scorecard"].update(metrics)
                     history.append(TrialResult(knob, nxt, True, f"+{gain_pct:.2f}%", score, metrics))
                     break
@@ -735,6 +1051,7 @@ def _wait_for_server_ready(
     base_url: str,
     proc: subprocess.Popen,
     timeout_sec: int = 180,
+    stderr_file: Optional[Any] = None,
 ) -> Tuple[bool, str, Optional[str]]:
     """Poll /v1/models until the staging barbatos serve instance is ready."""
     deadline = time.monotonic() + timeout_sec
@@ -745,11 +1062,14 @@ def _wait_for_server_ready(
         rc = proc.poll()
         if rc is not None:
             stderr_tail = ""
-            if proc.stderr is not None:
-                try:
+            try:
+                if stderr_file is not None:
+                    stderr_file.seek(0)
+                    stderr_tail = stderr_file.read()[-800:]
+                elif proc.stderr is not None:
                     stderr_tail = proc.stderr.read()[-800:]
-                except Exception:
-                    pass
+            except Exception:
+                pass
             return False, f"staging server exited prematurely (rc={rc}): {stderr_tail.strip()}", None
 
         try:
@@ -797,13 +1117,23 @@ def make_staging_evaluator(
     extra_args: List[str],
     ready_timeout: int = 180,
     vendor: str = "nvidia",
+    repeats: int = DEFAULT_SCORECARD_REPEATS,
+    telemetry_interval_sec: float = 1.0,
+    telemetry_sample_fn: Callable[[], Tuple[Optional[float], Optional[float], Optional[float]]] = read_gpu_load_sample,
 ) -> Callable[[Dict[str, Any]], Tuple[bool, str, Dict[str, Any]]]:
-    """Create a real staging evaluator that spawns `barbatos serve --profile <tmp.json>`."""
+    """Create a real staging evaluator that spawns `barbatos serve --profile <tmp.json>`.
+
+    On failure the returned metrics dict still carries whatever under-load
+    telemetry was captured, so callers can report the offending reading.
+    """
     base_url = f"http://{bind}"
 
     def _evaluate(candidate: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         tmp_path: Optional[pathlib.Path] = None
         proc: Optional[subprocess.Popen] = None
+        # Server stderr goes to a file, not a pipe: nobody drains a pipe while the scorecard
+        # runs, so a chatty server would fill it and block mid-measurement.
+        stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
         try:
             # Re-sign candidate's canonical SHA-256 after mutating runtime_config
             # so `barbatos serve --profile` validates the mutated candidate cleanly.
@@ -838,37 +1168,93 @@ def make_staging_evaluator(
                 cmd,
                 env=env,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=stderr_file,
                 text=True,
             )
 
-            ready, reason, served_model = _wait_for_server_ready(base_url, proc, timeout_sec=ready_timeout)
+            ready, reason, served_model = _wait_for_server_ready(
+                base_url, proc, timeout_sec=ready_timeout, stderr_file=stderr_file
+            )
             if not ready:
                 return False, reason, {}
 
-            # NVML safety gates (free VRAM & temperature)
+            # Run the parity canary and scorecard while sampling GPU telemetry, so the
+            # safety gates below judge the candidate by its worst case UNDER LOAD
+            # (peak temperature, peak power, minimum free VRAM) rather than by an
+            # idle reading taken before any request was served.
             se = candidate.get("safety_envelope") or {}
             min_free_gib = float(se.get("min_free_vram_gib", 4.0))
             max_temp_c = float(se.get("max_temp_c", 85.0))
-            free_gib, temp_c = read_gpu_telemetry()
-            if vendor == "nvidia":
-                if temp_c > max_temp_c:
-                    return False, f"safety gate: GPU temp {temp_c:.1f}C > {max_temp_c:.1f}C", {}
-                if free_gib > 0.0 and free_gib < min_free_gib:
-                    return False, f"safety gate: free VRAM {free_gib:.2f} GiB < {min_free_gib:.2f} GiB", {}
-
             model_id = served_model or fallback_model_id
-            ok_canary, errs = run_parity_canary(base_url, model_id)
-            if not ok_canary:
-                return False, f"parity canary failed: {'; '.join(errs)}", {}
 
-            metrics = run_micro_scorecard(base_url, model_id, preset)
-            metrics["free_vram_gib"] = round(free_gib, 2)
-            metrics["gpu_temp_c"] = temp_c
+            def _gate_violation(load_summary: Dict[str, Any], phase: str) -> Optional[str]:
+                if vendor != "nvidia":
+                    return None
+                temp = load_summary["peak_temp_c"]
+                free = load_summary["min_free_vram_gib"]
+                if temp is None:
+                    # Fail closed: an NVIDIA card whose temperature cannot be read is not tuned.
+                    return f"safety gate: GPU temperature unreadable {phase} (fail-closed)"
+                if temp > max_temp_c:
+                    return f"safety gate: peak GPU temp {phase} {temp:.1f}C > {max_temp_c:.1f}C"
+                if free is not None and free < min_free_gib:
+                    return f"safety gate: min free VRAM {phase} {free:.2f} GiB < {min_free_gib:.2f} GiB"
+                return None
+
+            def _telemetry(load_summary: Dict[str, Any]) -> Dict[str, Any]:
+                out: Dict[str, Any] = {
+                    "telemetry_samples": load_summary["samples"],
+                    "telemetry_under_load": load_summary["peak_temp_c"] is not None,
+                }
+                if load_summary["min_free_vram_gib"] is not None:
+                    out["free_vram_gib"] = round(load_summary["min_free_vram_gib"], 2)
+                if load_summary["peak_temp_c"] is not None:
+                    out["gpu_temp_c"] = load_summary["peak_temp_c"]
+                if load_summary["peak_power_w"] is not None:
+                    out["power_draw_w"] = round(load_summary["peak_power_w"], 1)
+                return out
+
+            sampler = GpuLoadSampler(interval_sec=telemetry_interval_sec, sample_fn=telemetry_sample_fn)
+
+            # Gate once BEFORE sending any request: a card that is already too hot, or a
+            # candidate whose model load alone ate the VRAM headroom, gets no workload at all.
+            sampler.sample_once()
+            pre = sampler.summary()
+            violation = _gate_violation(pre, "before workload")
+            if violation:
+                return False, violation, _telemetry(pre)
+
+            sampler.start()
+            ok_canary, errs, metrics = False, [], {}
+            workload_exc: Optional[BaseException] = None
+            try:
+                ok_canary, errs = run_parity_canary(base_url, model_id)
+                # Re-check between the canary and the (longer) scorecard so a candidate that is
+                # already out of bounds is not driven for another full measurement pass.
+                if ok_canary and _gate_violation(sampler.summary(), "under load") is None:
+                    metrics = run_micro_scorecard(base_url, model_id, preset, repeats=repeats)
+            except Exception as exc:  # judged below, after the telemetry gates
+                workload_exc = exc
+            finally:
+                load = sampler.stop()
+
+            telemetry = _telemetry(load)
+            violation = _gate_violation(load, "under load")
+            if violation:
+                # Takes precedence over a crash: a server that died while over temperature or
+                # out of VRAM is an unsafe candidate, not a flaky one.
+                return False, violation, telemetry
+            if workload_exc is not None:
+                raise workload_exc
+            if not ok_canary:
+                return False, f"parity canary failed: {'; '.join(errs)}", telemetry
+
+            metrics.update(telemetry)
             return True, "ok", metrics
         finally:
             if proc is not None:
                 _terminate_process(proc)
+            stderr_file.close()
             if tmp_path is not None:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -1006,7 +1392,9 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8012", help="Live Barbatos endpoint for verify-live")
     ap.add_argument("--model", default="inkling2-mini", help="Model ID for verify-live / prior affinity")
     ap.add_argument("--max-trials", type=int, default=12, help="Max hillclimb trials for run/plan")
-    ap.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% composite score gain to accept a trial")
+    ap.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% gain to accept a trial (raised to the measured noise band when that is larger)")
+    ap.add_argument("--max-seconds", type=float, default=None, help="Wall-clock budget for run: no new trial starts unless it would finish inside it")
+    ap.add_argument("--scorecard-repeats", type=int, default=DEFAULT_SCORECARD_REPEATS, help="Measurements per metric per trial; the median is used")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Optional output JSON path (verify-live / turbofit-ceiling / receipt fallback)")
 
     # `run` subcommand staging options
@@ -1102,6 +1490,7 @@ def main() -> int:
                 extra_args=extra_args,
                 ready_timeout=args.ready_timeout,
                 vendor=hw["vendor"],
+                repeats=args.scorecard_repeats,
             )
 
         winning_profile, history = hillclimb_coordinate_ascent(
@@ -1109,6 +1498,7 @@ def main() -> int:
             evaluate_fn=evaluator,
             max_trials=args.max_trials,
             min_gain_pct=args.min_gain_pct,
+            max_seconds=args.max_seconds,
         )
 
         if args.out_profile:
@@ -1120,6 +1510,9 @@ def main() -> int:
             "starting_prior": prior["profile_id"],
             "winning_profile_id": winning_profile["profile_id"],
             "winning_profile_sha256": winning_profile["provenance"]["profile_sha256"],
+            # Top-level so barbatos_install.py promote's Gate 1 (and MOD-810)
+            # can check it without digging into winning_scorecard.
+            "parity_canary_passed": bool(winning_profile.get("scorecard", {}).get("parity_canary_passed")),
             "workload_preset": args.preset,
             "trials_run": len(history),
             "accepted_trials": sum(1 for t in history if t.accepted),

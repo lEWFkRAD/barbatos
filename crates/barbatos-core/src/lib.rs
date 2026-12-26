@@ -9,6 +9,7 @@ mod dsv41_tc_iq_parity;
 pub mod dual_motor;
 pub mod executor;
 pub mod glimmer;
+pub mod qwen3_embed;
 pub mod qwen4;
 pub mod qwen4_dflash2;
 pub mod qwen4_weights;

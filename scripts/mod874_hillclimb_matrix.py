@@ -811,6 +811,13 @@ def run_matrix(
     if row_cfg.get("requires_mod5_xid62") and not live:
         followups.append("Verify Xid 62 cap (1450 MHz / 250 W) during --live run on fenrir.")
 
+    d3_gate = next((g for g in gates if g.get("gate") == "D3"), None)
+    zero_kill_invariant = (
+        verdict == "PASS"
+        and bool(d3_gate and d3_gate.get("passed"))
+        and not anomalies
+    )
+
     now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     report_id = f"mod874-matrix-{matrix_row}-{model_arg}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     payload: Dict[str, Any] = {
@@ -824,7 +831,7 @@ def run_matrix(
         "preset": preset,
         "verdict": verdict,
         "exit_code": exit_code,
-        "zero_kill_invariant": True,
+        "zero_kill_invariant": zero_kill_invariant,
         "gate_order": [g["gate"] for g in gates],
         "gates": gates,
         "hardware": hw,

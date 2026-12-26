@@ -1255,6 +1255,19 @@ fn is_intercepted(decision: &TirDispatchDecision) -> bool {
     )
 }
 
+/// Declared ATEM parameter types for this request's tools (schema-aware
+/// decoding: string-declared parameters stay strings). Feeds
+/// `GlimmerTirDetector::set_param_types` so the streaming detector parses
+/// tool calls with the same schema knowledge as the non-streaming path.
+fn atem_param_types(
+    req: &GlimmerChatRequest,
+    choice: &GlimmerToolChoice,
+    tir: &GlimmerTirRuntime,
+) -> barbatos_tir::glimmer_tir::ToolParamTypes {
+    let tools = tools_for_render_with_tir(req, choice, Some(tir));
+    barbatos_tir::glimmer_tir::tool_param_types(&tools)
+}
+
 /// Glimmer ATEM tool-output injection (chat_template.jinja `role == 'tool'`) built with
 /// Lane 3's canonical `format_tool_response`. Each tool message is
 /// `<|start|>tool {name}<|message|><tool_output name="{name}">\n{output}\n</tool_output><|eot|>`;
@@ -3114,6 +3127,7 @@ struct GlimmerRouterState {
     tir: GlimmerTirRuntime,
     remote_workers: Arc<Vec<Arc<RemoteTirWorker>>>,
     prompt_work: PromptWork,
+    embeddings: Arc<crate::embeddings::EmbeddingsLane>,
 }
 
 /// Requests with less text than this are prepared right on the async thread: about 8,000 tokens,
@@ -3253,6 +3267,7 @@ fn glimmer_router(
         tir,
         remote_workers: Arc::new(remote_workers),
         prompt_work,
+        embeddings: Arc::new(crate::embeddings::EmbeddingsLane::from_env()),
     };
     let mut router = Router::new()
         .route("/health", get(handle_health))
@@ -3274,6 +3289,7 @@ fn glimmer_router(
         )
         .route("/v1/rsi/overlays/:id", delete(handle_unload_overlay))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/embeddings", post(handle_embeddings_glimmer))
         .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
         .with_state(state);
     if let Some(cors) = configured_cors_layer() {
@@ -3334,28 +3350,51 @@ async fn handle_health(State(state): State<GlimmerRouterState>) -> Json<Value> {
     Json(payload)
 }
 
+/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075), shared logic with the
+/// generic router: see crate::embeddings::handle_embeddings.
+async fn handle_embeddings_glimmer(
+    State(state): State<GlimmerRouterState>,
+    Json(req): Json<crate::embeddings::EmbeddingsRequest>,
+) -> std::result::Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
+    crate::embeddings::handle_embeddings(Arc::clone(&state.embeddings), req)
+        .await
+        .map(Json)
+        .map_err(|(s, v)| (s, Json(v)))
+}
+
+
 async fn handle_models(State(state): State<GlimmerRouterState>) -> Json<Value> {
     let id = state.engine.model_id();
     let max_ctx = state.engine.max_ctx();
     let t = state.engine.telemetry();
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": id,
+    let mut data = vec![json!({
+        "id": id,
+        "object": "model",
+        "created": unix_now(),
+        "owned_by": "barbatos",
+        "meta": {
+            "arch": "muse_glimmer",
+            "n_ctx": max_ctx,
+            "max_slots": t.max_slots,
+            "kv_format": t.kv_format,
+            "ablation_rank": t.ablation_rank,
+            "ablation_recipe": t.ablation_recipe,
+            "reasoning_efforts": GLIMMER_REASONING_EFFORTS,
+            "default_reasoning_effort": "low",
+        }
+    })];
+    if state.embeddings.config.enabled {
+        data.push(json!({
+            "id": state.embeddings.config.model_id,
             "object": "model",
             "created": unix_now(),
-            "owned_by": "barbatos",
-            "meta": {
-                "arch": "muse_glimmer",
-                "n_ctx": max_ctx,
-                "max_slots": t.max_slots,
-                "kv_format": t.kv_format,
-                "ablation_rank": t.ablation_rank,
-                "ablation_recipe": t.ablation_recipe,
-                "reasoning_efforts": GLIMMER_REASONING_EFFORTS,
-                "default_reasoning_effort": "low",
-            }
-        }]
+            "owned_by": "barbatos-embeddings",
+            "embedding_dimensions": state.embeddings.dims(),
+        }));
+    }
+    Json(json!({
+        "object": "list",
+        "data": data,
     }))
 }
 
@@ -4389,6 +4428,10 @@ async fn handle_chat_completions(
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<String>();
     let engine = Arc::clone(&state.engine);
     let tir_cfg = request_tir.clone();
+    // The request was validated earlier in the handler, so re-normalizing
+    // here cannot fail on input the handler accepted; Auto is the safe floor.
+    let stream_choice = normalize_tool_choice(req.tool_choice.as_ref()).unwrap_or(GlimmerToolChoice::Auto);
+    let atem_types = atem_param_types(&req, &stream_choice, &request_tir);
     let req_for_tir = req;
     tokio::spawn(async move {
         let mut parser =
@@ -4402,6 +4445,7 @@ async fn handle_chat_completions(
         let mut tir_images = 0usize;
         let mut intercepted_calls = 0u64;
         let mut tir = GlimmerTirDetector::new();
+        tir.set_param_types(atem_types.clone());
         if let Some(rcpt) = engine_req.pre_opened_recipient.as_deref() {
             let _ = tir.feed(&format!(" to={rcpt}<|message|>"));
         }
@@ -4578,6 +4622,7 @@ async fn handle_chat_completions(
                                             tir_hold.clear();
                                             saw_tool_call = false;
                                             tir = GlimmerTirDetector::new();
+                                            tir.set_param_types(atem_types.clone());
                                             // TIR continuation always ends with `<|start|>assistant`
                                             // (no pre-opened recipient), regardless of `thinking`.
                                             parser = GlimmerStreamParser::new();

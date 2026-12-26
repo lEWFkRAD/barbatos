@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use crate::embeddings::{EmbeddingsLane, EmbeddingsRequest};
 use barbatos_core::{BarbatosEngine, Qwen4PeerRuntime};
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_tir::TirSecurityGate;
@@ -160,12 +161,15 @@ impl ServerBackend {
 pub struct AppState {
     pub backend: ServerBackend,
     pub gpu_temp: GpuTempCache,
+    /// Auxiliary encode-only lane (MOD-1075); independent of the generation backend.
+    pub embeddings: Arc<EmbeddingsLane>,
 }
 
 fn build_router_with_backend(backend: ServerBackend) -> Router {
     let state = AppState {
         backend,
         gpu_temp: GpuTempCache::new(),
+        embeddings: Arc::new(EmbeddingsLane::from_env()),
     };
 
     let mut inference_routes = Router::new()
@@ -176,6 +180,10 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
         .route(
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        )
+        .route(
+            "/v1/embeddings",
+            post(embeddings).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
         );
     if let Some(cors) = configured_cors_layer() {
         inference_routes = inference_routes.layer(cors);
@@ -275,6 +283,20 @@ pub(crate) async fn shutdown_signal() {
             println!("barbatos received SIGTERM, shutting down gracefully...");
         }
     }
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` (MOD-1075).
+/// Encode-only auxiliary lane: no generation, no KV-slot use.
+/// Logic lives in crate::embeddings::handle_embeddings, shared with the
+/// Glimmer router.
+async fn embeddings(
+    State(st): State<AppState>,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Result<Json<crate::embeddings::EmbeddingsResponse>, (StatusCode, Json<Value>)> {
+    crate::embeddings::handle_embeddings(std::sync::Arc::clone(&st.embeddings), req)
+        .await
+        .map(Json)
+        .map_err(|(s, v)| (s, Json(v)))
 }
 
 pub(crate) fn openai_error(
