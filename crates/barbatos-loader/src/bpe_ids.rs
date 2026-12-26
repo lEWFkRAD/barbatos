@@ -127,6 +127,10 @@ impl IdPairBpe {
     }
 
     /// Append the token ids of one pre-tokenized piece.
+    pub(crate) fn piece_keys(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.pieces.keys().map(|k| &k[..])
+    }
+
     pub(crate) fn encode_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
         if let Some(&id) = self.pieces.get(piece) {
             out.push(id);
