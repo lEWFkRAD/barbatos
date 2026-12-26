@@ -955,6 +955,11 @@ impl GlimmerKvPoolGpu {
         self.pages.as_ref().is_none_or(|p| p.covers(slot, end))
     }
 
+    /// Global KV memory behind the first `tokens` tokens of a slot, 0 when all of it is mapped.
+    pub fn bytes_for(&self, tokens: usize) -> u64 {
+        self.pages.as_ref().map_or(0, |p| p.bytes_for(tokens))
+    }
+
     /// Put memory behind tokens `0..end` of `slot`. After an error the slot has what it had.
     pub fn map_slot(&mut self, slot: usize, end: usize, stream: &CudaStream) -> Result<()> {
         let Some(pages) = self.pages.as_ref() else {

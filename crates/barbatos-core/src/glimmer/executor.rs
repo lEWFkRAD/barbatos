@@ -631,7 +631,10 @@ pub struct GlimmerSlotRuntime {
     /// First position whose sliding-window KV the slot held when this turn began. Older rows
     /// in its ring may belong to another text. See [`GlimmerSlotPool::window_from`].
     pub window_from: usize,
-    checkpoint: Option<usize>,
+    /// Saved sliding windows of the prompt, by ascending position.
+    checkpoints: Vec<checkpoint::Snapshot>,
+    /// Where the last user message of the prompt ends, 0 without one. See [`checkpoint::turn_end`].
+    turn_at: usize,
 }
 
 fn new_glimmer_loop_guard() -> RepetitionLoopGuard {
@@ -664,7 +667,8 @@ impl GlimmerSlotRuntime {
             loop_guard: new_glimmer_loop_guard(),
             last_used_seq: 0,
             window_from: 0,
-            checkpoint: None,
+            checkpoints: Vec::new(),
+            turn_at: 0,
         }
     }
 
@@ -672,7 +676,8 @@ impl GlimmerSlotRuntime {
         self.state = GlimmerSlotState::Free;
         self.overlay_id = 0;
         self.overlay_handle = None;
-        self.checkpoint = None;
+        self.checkpoints.clear();
+        self.turn_at = 0;
         self.prompt.clear();
         self.prompt_cursor = 0;
         self.generated.clear();
@@ -1499,6 +1504,26 @@ impl GlimmerSlotPool {
             .map(|s| s.slot_id)
     }
 
+    /// The slot for a chat that starts in none of its own. While the drafter has rings to
+    /// spare (`ring_slots`), one of those.
+    fn slot_to_fill(&self, ring_slots: usize) -> Option<usize> {
+        if ring_slots == 0 || self.stats().active >= ring_slots {
+            return self.free_slot();
+        }
+        let rings = &self.slots[..ring_slots];
+        rings
+            .iter()
+            .find(|s| s.state == GlimmerSlotState::Free)
+            .or_else(|| {
+                rings
+                    .iter()
+                    .filter(|s| s.state == GlimmerSlotState::Finished)
+                    .min_by_key(|s| (s.last_used_seq, s.slot_id))
+            })
+            .map(|s| s.slot_id)
+            .or_else(|| self.free_slot())
+    }
+
     /// Admit a session at `slot` (0..max_slots), prefill starting at
     /// `start_pos` (0 unless a prefix was copied from another slot).
     pub fn admit_at(
@@ -1594,6 +1619,7 @@ impl GlimmerSlotPool {
         s.overlay_id = overlay_id;
         s.overlay_handle = overlay_handle;
         s.prompt = prompt.to_vec();
+        s.turn_at = checkpoint::turn_end(prompt);
         s.prompt_cursor = start_pos;
         s.pos = start_pos as i32;
         s.state = GlimmerSlotState::Prefill;
@@ -1854,7 +1880,7 @@ impl GlimmerSlotPool {
             // Donor SWA ring guard: the target's live window must be intact in
             // the donor's ring.
             if swa_cap > 0 && s.ring_start(swa_cap) > capped.saturating_sub(sliding_window) {
-                let Some(p) = s.checkpoint.filter(|&p| p >= min_len && p <= capped) else {
+                let Some(p) = checkpoint::latest(s, capped).filter(|&p| p >= min_len) else {
                     continue;
                 };
                 capped = p;
@@ -2117,22 +2143,7 @@ pub fn plan_prefix_admit_vision_df2_overlay(
             });
         }
     }
-    let slot = if ring_slots > 0 && pool.stats().active < ring_slots {
-        pool.slots[..ring_slots]
-            .iter()
-            .find(|s| s.state == GlimmerSlotState::Free)
-            .or_else(|| {
-                pool.slots[..ring_slots]
-                    .iter()
-                    .filter(|s| s.state == GlimmerSlotState::Finished)
-                    .min_by_key(|s| (s.last_used_seq, s.slot_id))
-            })
-            .map(|s| s.slot_id)
-            .or_else(|| pool.free_slot())
-    } else {
-        pool.free_slot()
-    }
-    .ok_or_else(|| {
+    let slot = pool.slot_to_fill(ring_slots).ok_or_else(|| {
         anyhow!(
             "GlimmerExecutor: no free slots (max_slots={})",
             pool.max_slots
@@ -2396,6 +2407,7 @@ impl GlimmerExecutor {
         let stop = GlimmerStopConfig::from_geometry(&geom);
         let pool = GlimmerSlotPool::new(config.max_slots, config.max_ctx);
         let slot_df2_synced = vec![true; config.max_slots];
+        let checkpoints = checkpoint::Store::from_env(config.max_slots, &kv_pool.layout);
         Ok(Self {
             weights,
             kv_pool,
@@ -2416,7 +2428,7 @@ impl GlimmerExecutor {
             interleaved_prefill_steps: 0,
             slot_df2_synced,
             overlay_registry,
-            checkpoints: checkpoint::Store::new(),
+            checkpoints,
             kv_min_free: paging::min_free_from_env(),
             kv_reclaimed_chats: 0,
         })
@@ -2594,12 +2606,13 @@ impl GlimmerExecutor {
         }
         let dflash2_ring_slots = self.dflash2.as_ref().map(|d| d.ring_slots());
         let _ = has_vision;
-        let decision = loop {
+        let (window, swa_cap) = (self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap);
+        let (decision, snapshot) = loop {
             let df2_state = self
                 .dflash2
                 .as_ref()
                 .map(|d| (d.slot_committed_slice(), d.ring_cap(), d.sliding_window()));
-            let plan = plan_prefix_admit_vision_df2_overlay(
+            let mut plan = plan_prefix_admit_vision_df2_overlay(
                 &self.pool,
                 prompt,
                 vision.as_ref(),
@@ -2611,9 +2624,20 @@ impl GlimmerExecutor {
                 GLIMMER_MIN_PREFIX_REUSE,
                 overlay_id,
             )?;
+            // Only with memory to spare. The copy may still take the slot of the chat used longest
+            // ago, as any new chat does.
+            if self.has_spare(self.kv_pool.bytes_for(prompt.len())) {
+                let rings = dflash2_ring_slots.unwrap_or(0);
+                plan = checkpoint::spare_donor(&self.pool, prompt, plan, rings, window, swa_cap);
+            }
             let donor = plan.donor.map_or(plan.slot, |m| m.slot);
+            // Held from here on, because making room may take checkpoints away from slots.
+            let snapshot =
+                checkpoint::needed(&self.pool.slots[donor], plan.start_pos, window, swa_cap)
+                    .filter(|_| plan.donor.is_some())
+                    .cloned();
             if self.reserve_prompt(plan.slot, prompt.len(), donor)? {
-                break plan;
+                break (plan, snapshot);
             }
             // The last idle chat may be the one to copy from. Then read the prompt again instead.
             if donor == plan.slot || self.pool.slots[donor].is_active() {
@@ -2632,12 +2656,10 @@ impl GlimmerExecutor {
         // is simply kept out of speculation when the ring wrapped.
         let mut df2_synced = self.dflash2.is_none() && overlay_id == 0;
         let mut window_from = 0;
+        let mut kept = Vec::new();
         if let Some(m) = decision.donor {
-            let (window, swa_cap) = (self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap);
             let donor_ring_start = self.pool.slots[m.slot].ring_start(swa_cap);
-            let restore =
-                checkpoint::needs_restore(&self.pool.slots[m.slot], start_pos, window, swa_cap);
-            if restore {
+            if snapshot.is_some() {
                 if overlay_id == 0 {
                     if let Some(df2) = self.dflash2.as_mut().filter(|_| in_ring) {
                         if checkpoint::drafter_recovers(prompt.len(), start_pos, df2.sliding_window()) {
@@ -2681,8 +2703,13 @@ impl GlimmerExecutor {
             window_from = self
                 .pool
                 .window_from(m.slot, slot, start_pos, window, swa_cap);
-            if restore {
-                self.checkpoints.restore(&self.kv_pool, m.slot, slot, start_pos, &self.stream)?;
+            kept = checkpoint::inherit(&self.pool.slots[m.slot], start_pos);
+            if let Some(snapshot) = snapshot {
+                self.checkpoints
+                    .restore(&self.kv_pool, &snapshot, m.slot, slot, &self.stream)?;
+                if kept.last().is_none_or(|c| c.pos < snapshot.pos) {
+                    kept.push(snapshot);
+                }
             } else if !decision.zero_copy() && start_pos > 0 {
                 // Bring every row the donor ring holds for the prefix, not only the newest
                 // window, so this slot can serve later turns that share less of the prompt.
@@ -2717,6 +2744,7 @@ impl GlimmerExecutor {
             overlay_handle,
         )?;
         self.pool.slots[slot].window_from = window_from;
+        self.pool.slots[slot].checkpoints = kept;
         if slot < self.slot_df2_synced.len() {
             self.slot_df2_synced[slot] = df2_synced;
         }
@@ -3169,11 +3197,10 @@ impl GlimmerExecutor {
         };
 
         if self.checkpoints.enabled() {
-            let tail = self.dflash2.as_ref().map_or(0, |d| d.sliding_window());
-            for row in batch.rows.iter().filter(|r| r.sample) {
-                let state = &mut self.pool.slots[row.slot];
-                if state.state == GlimmerSlotState::Prefill {
-                    self.checkpoints.save(&self.kv_pool, state, tail, &self.stream)?;
+            for (i, row) in batch.rows.iter().enumerate() {
+                let last_of_chunk = batch.rows.get(i + 1).is_none_or(|r| r.slot != row.slot);
+                if last_of_chunk && self.pool.slots[row.slot].needs_prefill() {
+                    self.save_checkpoints(row.slot, row.pos as usize + 1)?;
                 }
             }
         }
@@ -3663,19 +3690,23 @@ impl GlimmerExecutor {
         } else {
             None
         };
+        let snapshot = donor.and_then(|m| {
+            let l = &self.kv_pool.layout;
+            let donor = &self.pool.slots[m.slot];
+            checkpoint::needed(donor, m.matched_len, l.sliding_window, l.swa_cap).cloned()
+        });
         if !self.reserve_prompt(slot, tokens.len(), donor.map_or(slot, |m| m.slot))? {
             bail!("glimmer probe: not enough free GPU memory for {} tokens", tokens.len());
         }
         let start_pos = if let Some(m) = donor {
-            {
+            if let Some(snapshot) = snapshot {
+                self.checkpoints
+                    .restore(&self.kv_pool, &snapshot, m.slot, slot, &self.stream)?;
+            } else {
                 self.kv_pool
                     .copy_prefix_from_slot(m.slot, slot, m.matched_len, &self.stream)?;
-                if checkpoint::needs_restore(&self.pool.slots[m.slot], m.matched_len,
-                    self.kv_pool.layout.sliding_window, self.kv_pool.swa_cap) {
-                    self.checkpoints.restore(&self.kv_pool, m.slot, slot, m.matched_len, &self.stream)?;
-                }
-                m.matched_len
             }
+            m.matched_len
         } else {
             0
         };

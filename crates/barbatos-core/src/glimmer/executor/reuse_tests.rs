@@ -90,7 +90,11 @@ const CAP: usize = 192;
 struct Engine {
     pool: GlimmerSlotPool,
     caches: Vec<Cache>,
+    /// The checkpoints, each with the ring it was saved from.
+    saved: checkpoint::Store<std::cell::RefCell<[u64; CAP]>>,
     random: u64,
+    /// Also do what only happens now and then: memory runs short, the drafter needs more rows.
+    chaos: bool,
     /// How often each way to reuse a cache came up.
     seen: std::collections::BTreeMap<&'static str, usize>,
 }
@@ -102,11 +106,28 @@ struct Cache {
     global: Vec<u64>,
     /// The sliding-window layers, which keep `CAP` rows.
     ring: [u64; CAP],
-    /// The ring when the checkpoint was saved.
-    saved: [u64; CAP],
 }
 
 impl Engine {
+    fn new(random: u64, per_slot: usize, chaos: bool) -> Self {
+        let empty = Cache {
+            global: Vec::new(),
+            ring: [0; CAP],
+        };
+        Self {
+            pool: GlimmerSlotPool::new(SLOTS, 8192),
+            caches: vec![empty; SLOTS],
+            saved: checkpoint::Store::new(per_slot * SLOTS, 1, SLOTS),
+            random,
+            chaos,
+            seen: Default::default(),
+        }
+    }
+
+    fn rarely(&mut self, n: usize) -> bool {
+        self.chaos && self.below(n) == 0
+    }
+
     fn below(&mut self, n: usize) -> usize {
         self.random = self.random.wrapping_mul(0x5851_f42d_4c95_7f2d) + 1;
         (self.random >> 33) as usize % n
@@ -127,6 +148,10 @@ impl Engine {
         let (read, mut prompt) = (s.prompt.len(), [&s.prompt[..], &s.generated].concat());
         let keep = [read, prompt.len(), self.below(prompt.len() + 1)][self.below(3)];
         prompt.truncate(keep.min(700));
+        // A user message, so that the turn has a place to save for the next one.
+        if self.below(3) == 0 {
+            prompt.extend([200_022, 1, 200_023, 5, 200_008]);
+        }
         for _ in 0..=self.below(120) {
             prompt.push(self.token());
         }
@@ -134,18 +159,29 @@ impl Engine {
     }
 
     /// The same steps as in `GlimmerExecutor::admit_with_vision`.
-    fn admit(&mut self, prompt: &[i32], max_new: usize) {
+    fn admit(&mut self, prompt: &[i32], max_new: usize) -> (usize, usize) {
         let min = GLIMMER_MIN_PREFIX_REUSE;
         let plan = plan_prefix_admit(&self.pool, prompt, false, true, None, WINDOW, CAP, min);
-        let plan = plan.unwrap();
+        let mut plan = plan.unwrap();
+        if !self.rarely(4) {
+            plan = checkpoint::spare_donor(&self.pool, prompt, plan, 0, WINDOW, CAP);
+        }
+        let snapshot = plan.donor.and_then(|m| {
+            checkpoint::needed(&self.pool.slots[m.slot], plan.start_pos, WINDOW, CAP).cloned()
+        });
+        // Memory may run short at any time, also between the plan and the copy.
+        if self.rarely(40) {
+            self.shed();
+        }
         let (slot, mut start) = (plan.slot, plan.start_pos);
         let mut window_from = 0;
+        let mut kept = Vec::new();
         let mut cache = self.caches[slot].clone();
         cache.global.clear();
         if let Some(m) = plan.donor {
             let ring_start = self.pool.slots[m.slot].ring_start(CAP);
-            let restore = checkpoint::needs_restore(&self.pool.slots[m.slot], start, WINDOW, CAP);
-            if !restore && self.below(3) == 0 {
+            let restore = snapshot.is_some();
+            if !restore && self.rarely(3) {
                 let len = prompt.len();
                 if let Some(back) = df2_tail_recovery_start(len, start, ring_start, WINDOW, WINDOW)
                 {
@@ -154,8 +190,12 @@ impl Engine {
                 }
             }
             window_from = self.pool.window_from(m.slot, slot, start, WINDOW, CAP);
+            kept = checkpoint::inherit(&self.pool.slots[m.slot], start);
             let donor = &self.caches[m.slot];
-            let rows = if restore { &donor.saved } else { &donor.ring };
+            let rows = match &snapshot {
+                Some(s) => *self.saved.get(s).expect("a buffer").borrow(),
+                None => donor.ring,
+            };
             for pos in start.saturating_sub(WINDOW)..start {
                 cache.ring[pos % CAP] = rows[pos % CAP];
             }
@@ -172,6 +212,66 @@ impl Engine {
             .admit_at(slot, prompt, greedy, max_new, start)
             .unwrap();
         self.pool.slots[slot].window_from = window_from;
+        self.pool.slots[slot].checkpoints = kept;
+        (slot, start)
+    }
+
+    /// One whole turn. Returns its slot and how many prompt tokens it had to read.
+    fn turn(&mut self, prompt: &[i32], answer: usize) -> (usize, usize) {
+        let (slot, start) = self.admit(prompt, answer);
+        while self.pool.slots[slot].is_active() {
+            self.step();
+        }
+        (slot, prompt.len() - start)
+    }
+
+    fn text(&mut self, n: usize) -> Vec<i32> {
+        (0..n).map(|_| self.token()).collect()
+    }
+
+    /// A long chat whose last user message is followed by `hops` tool calls that return `result`
+    /// tokens each. Returns the chat up to the end of that message, and all of it.
+    fn chat_with_tools(&mut self, hops: usize, result: usize) -> (Vec<i32>, Vec<i32>) {
+        let mut chat = self.text(600);
+        chat.extend([200_022, 1, 200_023, 5, 200_008]);
+        let asked = chat.clone();
+        for _ in 0..hops {
+            let (slot, _) = self.turn(&chat, 20);
+            chat.extend(&self.pool.slots[slot].generated);
+            chat.extend(self.text(result));
+        }
+        self.turn(&chat, 20);
+        (asked, chat)
+    }
+
+    fn shed(&mut self) {
+        let spare = self.saved.spare_bytes(&self.pool.slots);
+        let freed = self.saved.shed(&mut self.pool.slots, || Ok(())).unwrap();
+        assert!(freed || spare == 0);
+        assert!(self.pool.slots.iter().all(|s| s.checkpoints.len() <= 1));
+        self.saw("made room");
+    }
+
+    /// The same steps as in `GlimmerExecutor::save_checkpoints`.
+    fn save(&mut self, slot: usize, end: usize) {
+        let max = self.saved.per_slot();
+        for _ in 0..2 {
+            let s = &mut self.pool.slots[slot];
+            let Some(p) = checkpoint::make_room(s, end, max, WINDOW, WINDOW, CAP) else {
+                break;
+            };
+            let empty = |_| Some(std::cell::RefCell::new([0; CAP]));
+            let (id, buf) = self.saved.claim(empty).expect("within the budget");
+            *buf.borrow_mut() = self.caches[slot].ring;
+            checkpoint::add(s, p, id);
+            assert!(s.checkpoints.len() <= max);
+            self.check(slot, p);
+            self.saw(if end < self.pool.slots[slot].prompt.len() {
+                "saved for the next turn"
+            } else {
+                "saved"
+            });
+        }
     }
 
     fn check(&self, slot: usize, end: usize) {
@@ -205,15 +305,10 @@ impl Engine {
         {
             self.check(slot, s.pos as usize);
         }
-        for slot in batch.rows.iter().filter(|r| r.sample).map(|r| r.slot) {
-            let s = &mut self.pool.slots[slot];
-            if s.needs_prefill() {
-                s.checkpoint = checkpoint::save_pos(s, WINDOW, WINDOW, CAP);
-                self.caches[slot].saved = self.caches[slot].ring;
-                if let Some(end) = s.checkpoint {
-                    self.check(slot, end);
-                    self.saw("saved");
-                }
+        for (i, row) in batch.rows.iter().enumerate() {
+            let last = batch.rows.get(i + 1).is_none_or(|r| r.slot != row.slot);
+            if last && self.pool.slots[row.slot].needs_prefill() {
+                self.save(row.slot, row.pos as usize + 1);
             }
         }
         let stop = GlimmerStopConfig {
@@ -221,10 +316,10 @@ impl Engine {
             eom: 200_007,
             extra_stops: Vec::new(),
         };
-        commit_step(&mut self.pool.slots, &batch, &sampled, &stop, 4096).unwrap();
+        commit_step(&mut self.pool.slots, &batch, &sampled, &stop, 8192).unwrap();
         // Draft tokens that the model rejected leave their rows behind.
         for slot in batch.rows.iter().filter(|r| r.sample).map(|r| r.slot) {
-            if self.below(4) == 0 {
+            if self.rarely(4) {
                 let pos = self.pool.slots[slot].pos as usize;
                 for row in pos..pos + DF2_MAX_DRAFT_K {
                     self.caches[slot].ring[row % CAP] = 0;
@@ -237,18 +332,9 @@ impl Engine {
 #[test]
 fn turns_only_read_rows_that_hold_their_own_text() {
     for seed in 1..=4 {
-        let empty = Cache {
-            global: Vec::new(),
-            ring: [0; CAP],
-            saved: [0; CAP],
-        };
-        let mut engine = Engine {
-            pool: GlimmerSlotPool::new(SLOTS, 4096),
-            caches: vec![empty; SLOTS],
-            random: seed,
-            seen: Default::default(),
-        };
-        for _ in 0..12_000 {
+        // Room for one to four checkpoints per slot.
+        let mut engine = Engine::new(seed, seed as usize, true);
+        for _ in 0..16_000 {
             if engine.below(8) == 0 && engine.pool.free_slot().is_some() {
                 let prompt = engine.next_prompt();
                 let long = engine.below(5) == 0;
@@ -269,8 +355,77 @@ fn turns_only_read_rows_that_hold_their_own_text() {
         }
         let seen = &engine.seen;
         assert!(
-            seen.len() == 7 && seen.values().all(|&n| n > 20),
+            seen.len() == 9 && seen.values().all(|&n| n > 20),
             "{seen:?}"
         );
     }
+}
+
+#[test]
+fn a_turn_after_tool_calls_starts_near_the_last_user_message() {
+    for (hops, result) in (1..=6).flat_map(|h| [(h, 10), (h, 60), (h, 900)]) {
+        // The client may keep the reasoning before the first call, or not. It never sees the
+        // calls that ran inside the engine, nor their results.
+        for (reasoning, short) in [(0, false), (12, false), (0, true), (12, true)] {
+            let mut engine = Engine::new(1, 3, false);
+            let (asked, chat) = engine.chat_with_tools(hops, result);
+            if short {
+                engine.shed();
+            }
+            let same = asked.len() + reasoning;
+            let next = [chat[..same].to_vec(), engine.text(40)].concat();
+            let (_, read) = engine.turn(&next, 5);
+            // The new text, and at most one window that the drafter needs before the message.
+            let most = reasoning + 40 + WINDOW + 1;
+            let case = format!("{hops} calls, {result} tokens, {reasoning} kept, {short}");
+            assert!(read <= most, "{case}: read {read} of {}", next.len());
+        }
+    }
+}
+
+#[test]
+fn with_room_for_one_checkpoint_the_next_turn_gets_it() {
+    let mut engine = Engine::new(4, 1, false);
+    let (asked, _) = engine.chat_with_tools(4, 300);
+    let next = [asked, engine.text(40)].concat();
+    assert_eq!(engine.turn(&next, 5).1, 40 + WINDOW + 1);
+}
+
+#[test]
+fn the_same_request_again_keeps_what_followed_it() {
+    let mut engine = Engine::new(2, 3, false);
+    // Other chats, used longer ago.
+    for _ in 1..SLOTS {
+        let other = engine.text(300);
+        engine.turn(&other, 5);
+    }
+    let (asked, chat) = engine.chat_with_tools(5, 60);
+    let slot = engine.turn(&chat, 5).0;
+    let (copy, read) = engine.turn(&asked, 20);
+    assert_ne!(copy, slot, "took over the only copy of the chat");
+    assert_eq!(read, WINDOW + 1);
+    assert_eq!(engine.turn(&chat, 5), (slot, 1));
+
+    // The same goes for a chat that only starts like a much longer one.
+    let side = [chat[..300].to_vec(), engine.text(200)].concat();
+    let _ = engine.turn(&side, 5);
+    assert_eq!(engine.turn(&chat, 5), (slot, 1));
+}
+
+#[test]
+fn old_checkpoints_go_first_when_memory_runs_short() {
+    let mut engine = Engine::new(3, 3, false);
+    let (asked, _) = engine.chat_with_tools(5, 60);
+    let held = |e: &Engine| -> usize { e.pool.slots.iter().map(|s| s.checkpoints.len()).sum() };
+    assert!(held(&engine) > 1);
+    engine.shed();
+    // What stays is the one for the next turn.
+    assert_eq!(held(&engine), 1);
+    assert_eq!(engine.saved.spare_bytes(&engine.pool.slots), 0);
+    let slot = engine.pool.slots.iter().find(|s| !s.checkpoints.is_empty());
+    let kept = checkpoint::latest(slot.unwrap(), usize::MAX);
+    assert_eq!(kept, Some(asked.len() - 1 - WINDOW));
+    // Later there is room again.
+    engine.chat_with_tools(5, 60);
+    assert!(held(&engine) > 2);
 }
