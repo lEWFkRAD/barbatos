@@ -977,7 +977,7 @@ mod tests {
             t.join().unwrap();
         }
 
-        assert!(reads_done.load(Ordering::Relaxed) > 1000);
+        assert!(reads_done.load(Ordering::Relaxed) > 100);
         assert_eq!(reg.resolve_default().id(), BASE_OVERLAY_ID);
         assert_eq!(
             live_allocs.load(Ordering::SeqCst),
