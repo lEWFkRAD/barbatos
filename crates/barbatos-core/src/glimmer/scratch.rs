@@ -116,10 +116,13 @@ pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
 /// Round `x` up to the next multiple of `a` (`a == 0` leaves `x` unchanged).
 #[inline]
 pub fn round_up_usize(x: usize, a: usize) -> usize {
-    if a == 0 {
-        x
-    } else {
-        ((x + a - 1) / a) * a
+    match a.checked_sub(1) {
+        None => x,
+        Some(a_minus_one) => x
+            .checked_add(a_minus_one)
+            .and_then(|v| v.checked_div(a))
+            .map(|q| q.saturating_mul(a))
+            .unwrap_or(x),
     }
 }
 

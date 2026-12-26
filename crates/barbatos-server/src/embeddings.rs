@@ -44,6 +44,7 @@ pub trait Embedder: Send + Sync {
 ///
 /// Empty input yields a zero vector of the given dimension (callers that
 /// need a non-degenerate embedding should reject empty text first).
+#[allow(dead_code)]
 pub fn mean_pool(token_vectors: &[Vec<f32>], dims: usize) -> Vec<f32> {
     let mut acc = vec![0f32; dims];
     for v in token_vectors {
@@ -70,6 +71,7 @@ pub fn l2_normalize(v: &mut [f32]) {
     }
 }
 
+#[allow(dead_code)]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
@@ -77,6 +79,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 /// Rank `candidates` by cosine similarity to `query`, best first.
 /// Ties break by original candidate index for determinism.
+#[allow(dead_code)]
 pub fn nearest_neighbors(query: &[f32], candidates: &[Vec<f32>], k: usize) -> Vec<usize> {
     let mut scored: Vec<(usize, f32)> = candidates
         .iter()
@@ -330,6 +333,7 @@ impl EmbeddingsLane {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_embedder(config: EmbeddingsConfig, embedder: Arc<dyn Embedder>) -> Self {
         Self { config, embedder }
     }
@@ -348,6 +352,7 @@ impl EmbeddingsLane {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct EmbeddingsRequest {
     /// Single string or batch of strings.
     pub input: serde_json::Value,

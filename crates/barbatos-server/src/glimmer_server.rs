@@ -1645,10 +1645,7 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
 
 fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = body.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = body.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&body[..pos])
             .unwrap_or("")
             .trim()
@@ -1831,7 +1828,9 @@ fn vision_encode_sidecar(
         );
     }
     let floats: Vec<f32> = resp_body
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     Ok((counts, floats))

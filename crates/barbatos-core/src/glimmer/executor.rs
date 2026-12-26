@@ -802,15 +802,14 @@ pub fn commit_step(
                 let loop_hit = tok >= 0 && s.loop_guard.push_and_check(tok as u32).is_some();
                 let pos_now = s.pos;
                 let gen_len = s.generated.len();
-                let reason = stop_reason_for(tok, stop, gen_len, s.max_new_tokens).or_else(|| {
-                    if loop_hit {
+                let reason =
+                    stop_reason_for(tok, stop, gen_len, s.max_new_tokens).or(if loop_hit {
                         Some(GlimmerStopReason::LoopGuard)
                     } else if pos_now as usize >= max_ctx {
                         Some(GlimmerStopReason::ContextLimit)
                     } else {
                         None
-                    }
-                });
+                    });
                 if let Some(r) = reason {
                     s.state = GlimmerSlotState::Finished;
                     s.stop_reason = Some(r);
@@ -1408,13 +1407,13 @@ impl GlimmerSlotPool {
                 slot: s.slot_id,
                 matched_len: capped,
             };
-            if best_any.map_or(true, |b| capped > b.matched_len) {
+            if best_any.is_none_or(|b| capped > b.matched_len) {
                 best_any = Some(cand);
             }
             if let Some((committed, ring_cap, df2_win)) = df2_state {
                 if s.slot_id < committed.len()
                     && df2_ring_intact(committed[s.slot_id], capped, ring_cap, df2_win)
-                    && best_synced.map_or(true, |b| capped > b.matched_len)
+                    && best_synced.is_none_or(|b| capped > b.matched_len)
                 {
                     best_synced = Some(cand);
                 }
@@ -1527,7 +1526,7 @@ impl GlimmerPrefixDecision {
     /// (zero bytes copied), and a DFlash-2 ring can be reused the same way.
     #[inline]
     pub fn zero_copy(&self) -> bool {
-        self.donor.map_or(false, |d| d.slot == self.slot)
+        self.donor.is_some_and(|d| d.slot == self.slot)
     }
 }
 
@@ -1719,7 +1718,7 @@ impl GlimmerExecutorConfig {
         } else {
             self.max_rows
         };
-        want.min(GLIMMER_MAX_ROWS).max(1)
+        want.clamp(1, GLIMMER_MAX_ROWS)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1996,7 +1995,7 @@ impl GlimmerExecutor {
         )?;
         let slot = decision.slot;
         let start_pos = decision.start_pos;
-        let in_ring = dflash2_ring_slots.map_or(false, |rs| slot < rs);
+        let in_ring = dflash2_ring_slots.is_some_and(|rs| slot < rs);
 
         // Reuse target KV: zero-copy when the donor IS the target slot
         // (Finished self-reuse), otherwise D2D-copy the matched prefix. A

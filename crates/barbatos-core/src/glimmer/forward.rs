@@ -1096,7 +1096,7 @@ fn gqa_attention(
 
     if let Some(run_len) = fa2_verify_run_len {
         if run_len > 0
-            && rows % run_len == 0
+            && rows.is_multiple_of(run_len)
             && geom.head_dim == 128
             && geom.n_head == 16 * geom.n_head_kv
         {
@@ -1105,13 +1105,12 @@ fn gqa_attention(
             if !k_ptrs.is_null() && !v_ptrs.is_null() {
                 const FA2_PARTIAL_FLOATS: usize = 136;
                 let bytes_per_split = rows * geom.n_head * FA2_PARTIAL_FLOATS * 4;
-                let max_splits = if bytes_per_split > 0 {
-                    (scratch.gqa_splitk_scratch.bytes() / bytes_per_split)
-                        .min(128)
-                        .max(1)
-                } else {
-                    1
-                };
+                let max_splits = scratch
+                    .gqa_splitk_scratch
+                    .bytes()
+                    .checked_div(bytes_per_split)
+                    .unwrap_or(1)
+                    .clamp(1, 128);
                 let n_runs = rows / run_len;
                 return check_rc("barbatos_glimmer_fa2_verify_splitk_gate_f32", unsafe {
                     ffi::barbatos_glimmer_fa2_verify_splitk_gate_f32(
@@ -2226,7 +2225,7 @@ fn download_f32_region(
     bytes: usize,
     stream: &CudaStream,
 ) -> Result<Vec<f32>> {
-    if bytes % 4 != 0 {
+    if !bytes.is_multiple_of(4) {
         bail!("glimmer probe download: byte count {bytes} is not a multiple of 4");
     }
     if byte_offset + bytes > buf.bytes() {

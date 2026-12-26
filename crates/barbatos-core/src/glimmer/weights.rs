@@ -201,7 +201,7 @@ pub fn drop_36b_by_env() -> bool {
 /// Byte length of one NVFP4 weight row of `cols` values.
 #[inline]
 pub fn nvfp4_row_bytes(cols: usize) -> Result<usize> {
-    if cols == 0 || cols % GLIMMER_NVFP4_BLOCK_ELEMS != 0 {
+    if cols == 0 || !cols.is_multiple_of(GLIMMER_NVFP4_BLOCK_ELEMS) {
         bail!("NVFP4 row cols={cols} must be a positive multiple of {GLIMMER_NVFP4_BLOCK_ELEMS}");
     }
     Ok((cols / GLIMMER_NVFP4_BLOCK_ELEMS) * GLIMMER_NVFP4_BLOCK_BYTES)
@@ -279,7 +279,7 @@ impl GlimmerGeometry {
             rms_norm_eps: 1e-5,
             post_norm_eps: 1e-8,
             qk_scale_factor: 3.87,
-            output_multiplier: 0.19611613513818404,
+            output_multiplier: 0.196_116_13,
             final_logit_softcapping: 20.0,
             bos_token_id: 200_000,
             eos_token_id: 200_001,
@@ -386,14 +386,14 @@ impl GlimmerGeometry {
         if self.n_layers == 0 {
             bail!("glimmer geometry: n_layers must be > 0");
         }
-        if self.n_embd == 0 || self.n_embd % GLIMMER_NVFP4_BLOCK_ELEMS != 0 {
+        if self.n_embd == 0 || !self.n_embd.is_multiple_of(GLIMMER_NVFP4_BLOCK_ELEMS) {
             bail!(
                 "glimmer geometry: n_embd {} must be a positive multiple of {}",
                 self.n_embd,
                 GLIMMER_NVFP4_BLOCK_ELEMS
             );
         }
-        if self.n_ff == 0 || self.n_ff % GLIMMER_NVFP4_BLOCK_ELEMS != 0 {
+        if self.n_ff == 0 || !self.n_ff.is_multiple_of(GLIMMER_NVFP4_BLOCK_ELEMS) {
             bail!(
                 "glimmer geometry: n_ff {} must be a positive multiple of {}",
                 self.n_ff,
@@ -406,7 +406,7 @@ impl GlimmerGeometry {
         if self.head_dim == 0 || self.n_head == 0 || self.n_head_kv == 0 {
             bail!("glimmer geometry: n_head / n_head_kv / head_dim must be > 0");
         }
-        if self.n_head % self.n_head_kv != 0 {
+        if !self.n_head.is_multiple_of(self.n_head_kv) {
             bail!(
                 "glimmer geometry: n_head {} not divisible by n_head_kv {}",
                 self.n_head,

@@ -164,7 +164,7 @@ pub fn detect_uniform_fa2_run_len(slot_ids: &[i32], positions: &[i32]) -> Option
     while r0 < rows && slot_ids[r0] == s0 && positions[r0] == p0 + r0 as i32 {
         r0 += 1;
     }
-    if rows % r0 != 0 {
+    if !rows.is_multiple_of(r0) {
         return None;
     }
     let n_runs = rows / r0;
@@ -217,11 +217,10 @@ pub fn graph_key_for_batch(
     }
     match batch.sample_rows {
         None => {}
-        Some(sr) => {
-            if sr.len() != rows || sr.iter().enumerate().any(|(k, &r)| k != r) {
-                return None;
-            }
+        Some(sr) if sr.len() != rows || sr.iter().enumerate().any(|(k, &r)| k != r) => {
+            return None;
         }
+        Some(_) => {}
     }
     let fa2_run_len = if flags.use_fa2_verify {
         detect_uniform_fa2_run_len(batch.slot_ids, batch.positions).unwrap_or(0)

@@ -93,7 +93,7 @@ impl GlimmerKvFormat {
     pub fn global_tok_bytes(self, n_head_kv: usize, head_dim: usize) -> Result<u64> {
         let per_head = match self {
             Self::Nvfp4 => {
-                if head_dim % 16 != 0 {
+                if !head_dim.is_multiple_of(16) {
                     bail!("NVFP4 KV requires head_dim % 16 == 0 (got {head_dim})");
                 }
                 head_dim / 16 + head_dim / 2
@@ -611,7 +611,7 @@ fn alloc_zeroed_device(bytes: u64, stream: &CudaStream, what: &str) -> Result<De
 }
 
 fn upload_u64_table(values: &[u64], stream: &CudaStream, what: &str) -> Result<DeviceBuf> {
-    let bytes = values.len() * std::mem::size_of::<u64>();
+    let bytes = std::mem::size_of_val(values);
     let mut buf = DeviceBuf::alloc(bytes).with_context(|| format!("allocating {what}"))?;
     if !values.is_empty() {
         // SAFETY: u64 is plain-old-data with no padding.

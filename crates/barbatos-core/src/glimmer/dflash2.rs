@@ -306,7 +306,7 @@ pub struct Dflash2TensorExpectation {
 
 #[inline]
 pub fn df2_nvfp4_bytes(rows: usize, cols: usize) -> Result<usize> {
-    if rows == 0 || cols == 0 || cols % 64 != 0 {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(64) {
         bail!("dflash2 NVFP4 shape [{rows}, {cols}] must have cols % 64 == 0");
     }
     rows.checked_mul(cols / 64)
@@ -670,7 +670,7 @@ fn read_tensor_bytes(pack: &BasaltContainer, name: &str, expect: usize) -> Resul
 }
 
 fn bf16_raw_to_f32_bytes(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         bail!("BF16 raw byte length {} is odd", raw.len());
     }
     let mut out = Vec::with_capacity(raw.len() * 2);
@@ -1594,7 +1594,7 @@ impl GlimmerDflash2Runtime {
         }
         if pos_start
             .checked_add(n_tokens)
-            .map_or(true, |e| e > 1_000_000_000)
+            .is_none_or(|e| e > 1_000_000_000)
         {
             bail!("glimmer dflash2 commit_taps: position overflow");
         }
