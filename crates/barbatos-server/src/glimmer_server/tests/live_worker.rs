@@ -733,6 +733,8 @@ async fn an_idle_worker_ends_when_the_engine_stops() {
     };
     let rig = Rig::new(&tok, 1, 1, says(&tok, "hi"));
     let worker = rig.worker.lock().unwrap().take().unwrap();
+    // A worker that sees the flag before it first sleeps ends at once.
+    wait_for_worker(&worker, Duration::from_millis(300)).await;
     rig.engine.counters.shutdown.store(true, Ordering::Release);
     wait_for_worker(&worker, Duration::from_millis(100)).await;
     assert!(!worker.is_finished(), "nothing woke it");
